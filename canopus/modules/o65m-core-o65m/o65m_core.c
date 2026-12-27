@@ -45,7 +45,7 @@
 #include "motion_backdrop.h"
 
 #define O65M_CORE_MODULE_ID       "o65m_core"
-#define O65M_CORE_MODULE_VERSION  "1.5.2"
+#define O65M_CORE_MODULE_VERSION  "1.5.3"
 #define O65M_CORE_TICK_MS         500u
 
 #ifndef CANOPUS_TARGET_ID

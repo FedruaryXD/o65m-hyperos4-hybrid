@@ -16,7 +16,11 @@ from egmi_res_tool import LV_IMAGE_FLAGS_COMPRESSED, bkdr1313, encode_lvgl_v9_i8
 from liquid_glass_control_center import (  # noqa: E402
     extract_glyph_mask,
     infer_tile_mode,
+    parse_egmi_res,
+    parse_romfs,
     render_liquid_glass_tile,
+    restyle_common_battery_mask,
+    restyle_control_center_charge_icon,
     restyle_control_center_liquid_glass,
 )
 from port_q65_assets import decode_lvgl_v9_i8_body, decode_lvgl_v9_i8_to_pil  # noqa: E402
@@ -98,6 +102,81 @@ class LiquidGlassControlCenterTests(unittest.TestCase):
         self.assertTrue(18 <= pil_close.getpixel((64, 20))[3] <= 45)
         self.assertTrue(95 <= pil_open.getpixel((64, 20))[3] <= 140)
         self.assertEqual(infer_tile_mode(h_open, pil_open), "open")
+
+    def test_charge_white_strips_opaque_black_background(self) -> None:
+        img = Image.new("RGBA", (16, 20), (0, 0, 0, 255))
+        px = img.load()
+        px[8, 5] = (255, 255, 255, 255)
+        px[7, 5] = (128, 128, 128, 255)
+        px[9, 5] = (8, 8, 8, 255)
+
+        h_chg = bkdr1313("charge_white.bin")
+        entries = {h_chg: encode_lvgl_v9_i8(img, compress=False)}
+
+        staged = restyle_control_center_liquid_glass(entries)
+        self.assertIn(h_chg, staged)
+
+        dec = decode_lvgl_v9_i8_body(staged[h_chg])
+        self.assertIsNotNone(dec)
+        assert dec is not None
+        self.assertEqual(dec[:2], (16, 20))
+        self.assertEqual(dec[3], 0)
+
+        out = decode_lvgl_v9_i8_to_pil(staged[h_chg]).convert("RGBA")
+        opx = out.load()
+        opaque_black = sum(
+            1 for y in range(20) for x in range(16)
+            if opx[x, y][3] > 200 and max(opx[x, y][:3]) < 30
+        )
+        self.assertEqual(opaque_black, 0)
+        self.assertEqual(opx[0, 0], (0, 0, 0, 0))
+        self.assertEqual(opx[9, 5], (0, 0, 0, 0))
+        self.assertEqual(opx[8, 5][:3], (255, 255, 255))
+        self.assertGreater(opx[8, 5][3], 240)
+        self.assertEqual(opx[7, 5][:3], (255, 255, 255))
+        self.assertTrue(110 <= opx[7, 5][3] <= 145)
+
+    def test_charge_white_missing_returns_empty(self) -> None:
+        self.assertEqual(restyle_control_center_charge_icon({}), {})
+
+    def test_real_vela_app_charge_and_battery_assets_if_present(self) -> None:
+        app_path = Path("/Users/vvvv/redmiwatch5esim/3.110.078/vela_app.bin")
+        if not app_path.exists():
+            self.skipTest("Local 3.110.078 vela_app.bin not present")
+
+        _, root, _ = parse_romfs(app_path.read_bytes(), verify_checksums=False)
+
+        cc_rf = root.get_file("control_center.res")
+        self.assertIsNotNone(cc_rf)
+        assert cc_rf is not None
+        _, cc_entries = parse_egmi_res(cc_rf.data)
+        h_chg = bkdr1313("charge_white.bin")
+        chg_staged = restyle_control_center_charge_icon(cc_entries)
+        self.assertIn(h_chg, chg_staged)
+        chg_out = decode_lvgl_v9_i8_to_pil(chg_staged[h_chg]).convert("RGBA")
+        cpx = chg_out.load()
+        cw, ch = chg_out.size
+        self.assertEqual(
+            sum(1 for y in range(ch) for x in range(cw) if cpx[x, y][3] > 200 and max(cpx[x, y][:3]) < 30),
+            0,
+        )
+        self.assertEqual(cpx[0, 0][3], 0)
+        self.assertGreater(sum(1 for y in range(ch) for x in range(cw) if cpx[x, y][3] > 200), 60)
+
+        common_rf = root.get_file("common.res")
+        self.assertIsNotNone(common_rf)
+        assert common_rf is not None
+        _, cm_entries = parse_egmi_res(common_rf.data)
+        h_bat = bkdr1313("battery_around.bin")
+        bat_staged = restyle_common_battery_mask(cm_entries)
+        self.assertIn(h_bat, bat_staged)
+        bat_out = decode_lvgl_v9_i8_to_pil(bat_staged[h_bat]).convert("RGBA")
+        bpx = bat_out.load()
+        bw, bh = bat_out.size
+        self.assertEqual(
+            sum(1 for y in range(bh) for x in range(bw) if bpx[x, y][3] > 200 and max(bpx[x, y][:3]) < 30),
+            0,
+        )
 
 
 if __name__ == "__main__":

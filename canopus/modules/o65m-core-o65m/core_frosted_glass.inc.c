@@ -72,6 +72,21 @@
 #ifndef FW_CC_FUSION_PARENT_PTR
 #define FW_CC_FUSION_PARENT_PTR        0x61b8651cu /* cc_ui_struct+0x08 (fusion parent container) */
 #endif
+#ifndef FW_CC_STATUS_BAR_PTR
+#define FW_CC_STATUS_BAR_PTR           0x61b86518u /* cc_ui_base+0x04 (status bar container) */
+#endif
+#ifndef FW_CC_EDIT_WRAP_PTR
+#define FW_CC_EDIT_WRAP_PTR            0x61b86524u /* cc_ui_base+0x10 (edit button wrapper) */
+#endif
+#ifndef FW_CC_EDIT_BTN_PTR
+#define FW_CC_EDIT_BTN_PTR             0x61b86528u /* cc_ui_base+0x14 (edit button 160x62) */
+#endif
+#ifndef FW_LVX_BATTERY_CLASS
+#define FW_LVX_BATTERY_CLASS           0x612df51cu /* LvxBattery class descriptor */
+#endif
+#ifndef FW_STYLE_BAT_FONT
+#define FW_STYLE_BAT_FONT              0x61ba5284u /* stock LvxBattery MiSans Demibold style */
+#endif
 #ifndef FW_WF_ROOT_PTR
 #define FW_WF_ROOT_PTR                 0x61b9d220u /* active watchface root */
 #endif
@@ -151,8 +166,13 @@
 #define LV_FS_SEEK_END                 2u
 
 #define FG_ALIGN_CENTER                9u
+#define FG_ALIGN_LEFT_MID              7u
 #define FG_ALIGN_BOTTOM_MID            5u
 #define FG_ALIGN_TOP_MID               2u
+#define FG_STATE_PRESSED               0x20u
+#define FG_CHARGE_W                    16u
+#define FG_CHARGE_H                    20u
+#define FG_CHARGE_BYTES                (FG_CHARGE_W * FG_CHARGE_H * 4u)
 #define FG_FLAG_CLICKABLE              (1u << 1)
 #define FG_FLAG_SCROLLABLE             (1u << 4)
 #define FG_EVENT_ALL                   0u
@@ -355,6 +375,19 @@ typedef struct {
     uint8_t                          _pad_cc;
     fg_lv_image_dsc_t                cc_bg_dsc[2];
     uint8_t                          cc_bg_pixels[2][FG_CC_BG_BYTES] __attribute__((aligned(64)));
+
+    /* Control Center Liquid Glass battery pill & transparent charging icon */
+    void                            *cc_bat_obj;
+    void                            *cc_bat_body;
+    void                            *cc_bat_fill;
+    void                            *cc_bat_nub;
+    void                            *cc_bat_lbl;
+    uint8_t                          cc_bat_last_pct;
+    uint8_t                          cc_bat_last_chg;
+    uint8_t                          cc_charge_ready;
+    uint8_t                          _pad_bat;
+    fg_lv_image_dsc_t                cc_charge_dsc;
+    uint8_t                          cc_charge_pixels[FG_CHARGE_BYTES] __attribute__((aligned(64)));
 
     /* Buffers (zero malloc, static BSS; 52B pad + 12B hdr = 64B aligned pixels) */
     struct {
@@ -1464,8 +1497,287 @@ static void fg_on_cc_bg_delete(void *event)
     }
 }
 
+/* Exact 16x20 luminance-alpha map extracted from stock charge_white.bin */
+static const uint8_t k_fg_charge_alpha[FG_CHARGE_W * FG_CHARGE_H] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x8f, 0xff, 0x70, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xbf, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0xff, 0xff, 0xff, 0x90, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0xdf, 0xff, 0xff, 0xff, 0x4f, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xcf, 0xff, 0xff, 0xff, 0xff, 0x30, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x60, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x20, 0xef, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x8f, 0x00,
+    0x00, 0x00, 0x10, 0xdf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+    0x00, 0x00, 0xa0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80, 0x00,
+    0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x9f, 0x00, 0x00,
+    0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xdf, 0x10, 0x00, 0x00,
+    0x00, 0x90, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xef, 0x20, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0xbf, 0xff, 0xff, 0xff, 0xff, 0xff, 0x5f, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xff, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x30, 0xff, 0xff, 0xff, 0xff, 0xcf, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x50, 0xff, 0xff, 0xff, 0xdf, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x90, 0xff, 0xff, 0xff, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xbf, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x70, 0xff, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+static void fg_cc_charge_init_dsc(void)
+{
+    uint32_t i;
+    if (g_fg.cc_charge_ready) return;
+    for (i = 0u; i < FG_CHARGE_W * FG_CHARGE_H; i++) {
+        uint8_t a = k_fg_charge_alpha[i];
+        uint8_t *p = &g_fg.cc_charge_pixels[i * 4u];
+        if (a == 0u) {
+            p[0] = 0u;
+            p[1] = 0u;
+            p[2] = 0u;
+            p[3] = 0u;
+        } else {
+            p[0] = 0xFFu;
+            p[1] = 0xFFu;
+            p[2] = 0xFFu;
+            p[3] = a;
+        }
+    }
+    fg_dcache_clean_invalidate(g_fg.cc_charge_pixels, FG_CHARGE_BYTES);
+    g_fg.cc_charge_dsc.magic      = 0x19u;
+    g_fg.cc_charge_dsc.cf         = 0x10u; /* LV_COLOR_FORMAT_ARGB8888 (BGRA bytes) */
+    g_fg.cc_charge_dsc.flags      = 0u;
+    g_fg.cc_charge_dsc.w          = FG_CHARGE_W;
+    g_fg.cc_charge_dsc.h          = FG_CHARGE_H;
+    g_fg.cc_charge_dsc.stride     = FG_CHARGE_W * 4u;
+    g_fg.cc_charge_dsc.rsv2       = 0u;
+    g_fg.cc_charge_dsc.data_size  = FG_CHARGE_BYTES;
+    g_fg.cc_charge_dsc.data       = g_fg.cc_charge_pixels;
+    g_fg.cc_charge_dsc.reserved   = (const void *)0;
+    g_fg.cc_charge_dsc.reserved_2 = (const void *)0;
+    g_fg.cc_charge_ready          = 1u;
+}
+
+static void fg_on_cc_bat_delete(void *event)
+{
+    if (CALL_FW(fn_lv_event_get_code_t, FW_LV_EVENT_GET_CODE)(event) == FG_EVENT_DELETE) {
+        g_fg.cc_bat_obj      = (void *)0;
+        g_fg.cc_bat_body     = (void *)0;
+        g_fg.cc_bat_fill     = (void *)0;
+        g_fg.cc_bat_nub      = (void *)0;
+        g_fg.cc_bat_lbl      = (void *)0;
+        g_fg.cc_bat_last_pct = 0xFFu;
+        g_fg.cc_bat_last_chg = 0xFFu;
+    }
+}
+
+static void fg_cc_bat_fmt_pct(uint8_t pct, char out[8])
+{
+    uint32_t idx = 0u;
+    if (pct >= 100u) {
+        out[idx++] = '1';
+        out[idx++] = '0';
+        out[idx++] = '0';
+    } else if (pct >= 10u) {
+        out[idx++] = (char)('0' + (pct / 10u));
+        out[idx++] = (char)('0' + (pct % 10u));
+    } else {
+        out[idx++] = (char)('0' + pct);
+    }
+    out[idx] = '\0';
+}
+
+static void fg_cc_bg_sync_status_bar(void)
+{
+    void *status_bar;
+    uint32_t cnt;
+
+    status_bar = *(void * volatile *)(uintptr_t)FW_CC_STATUS_BAR_PTR;
+    if (!fg_ptr_valid(status_bar)) return;
+
+    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+        status_bar, FG_STYLE_BG_OPA, 0u, 0u);
+
+    cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(status_bar);
+
+    /* Child index 6: LvxBattery (64x34) -> Liquid Glass rounded pill + centered label */
+    if (cnt > 6u) {
+        void *bat = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(status_bar, 6);
+        if (fg_ptr_valid(bat) && *(const uint32_t *)bat == FW_LVX_BATTERY_CLASS) {
+            uint8_t pct, chg;
+
+            /* Mute stock LvxBattery sharp-corner draw & black stencil */
+            CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                bat, FG_STYLE_BG_OPA, 0u, 0u);
+            CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                bat, FG_STYLE_BG_OPA, 0u, 0x20000u);
+            *(void **)((uint8_t *)bat + 0x38u) = (void *)0; /* around_img */
+            *((uint8_t *)bat + 0x54u) = 0u;
+            *((uint8_t *)bat + 0x58u) = 0u;
+            *((uint8_t *)bat + 0x5cu) = 0u;
+            *((uint8_t *)bat + 0x60u) = 0u;
+            *((uint8_t *)bat + 0x61u) &= (uint8_t)~0x02u; /* disable stock uncentered text */
+
+            if (g_fg.cc_bat_obj != bat || !g_fg.cc_bat_body) {
+                void *body, *fill, *lbl, *nub;
+                body = CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(bat, (const void *)0);
+                if (fg_ptr_valid(body)) {
+                    CALL_FW(fn_lv_obj_remove_style_all_t, FW_LV_OBJ_REMOVE_STYLE_ALL)(body);
+                    CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(body, 54, 30);
+                    CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(body, FG_ALIGN_LEFT_MID, 2, 0);
+                    CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(body, FG_FLAG_CLICKABLE | FG_FLAG_SCROLLABLE);
+                    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                        body, FG_STYLE_RADIUS, 9u, 0u);
+                    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                        body, FG_STYLE_BG_COLOR, 0x6E737Du, 0u);
+                    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                        body, FG_STYLE_BG_OPA, 135u, 0u);
+                    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                        body, FG_STYLE_BORDER_WIDTH, 1u, 0u);
+                    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                        body, FG_STYLE_BORDER_COLOR, 0xFFFFFFu, 0u);
+                    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                        body, FG_STYLE_BORDER_OPA, 140u, 0u);
+                    CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
+                        body, (void *)fg_on_cc_bat_delete, FG_EVENT_DELETE, (void *)0);
+
+                    fill = CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(body, (const void *)0);
+                    if (fg_ptr_valid(fill)) {
+                        CALL_FW(fn_lv_obj_remove_style_all_t, FW_LV_OBJ_REMOVE_STYLE_ALL)(fill);
+                        CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(fill, 0, 26);
+                        CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(fill, FG_ALIGN_LEFT_MID, 2, 0);
+                        CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(fill, FG_FLAG_CLICKABLE | FG_FLAG_SCROLLABLE);
+                        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                            fill, FG_STYLE_RADIUS, 7u, 0u);
+                    } else {
+                        fill = (void *)0;
+                    }
+
+                    lbl = CALL_FW(fn_lv_label_create_t, FW_LV_LABEL_CREATE)(body, (const void *)0);
+                    if (fg_ptr_valid(lbl)) {
+                        CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(lbl, FG_FLAG_CLICKABLE | FG_FLAG_SCROLLABLE);
+                        CALL_FW(fn_lvx_style_apply_t, FW_LVX_STYLE_APPLY)(
+                            lbl, (const void *)(uintptr_t)FW_STYLE_BAT_FONT, 0xFFu, 0u);
+                        CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(lbl, FG_ALIGN_CENTER, 0, 0);
+                    } else {
+                        lbl = (void *)0;
+                    }
+
+                    nub = CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(bat, (const void *)0);
+                    if (fg_ptr_valid(nub)) {
+                        CALL_FW(fn_lv_obj_remove_style_all_t, FW_LV_OBJ_REMOVE_STYLE_ALL)(nub);
+                        CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(nub, 4, 10);
+                        CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(nub, FG_ALIGN_LEFT_MID, 57, 0);
+                        CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(nub, FG_FLAG_CLICKABLE | FG_FLAG_SCROLLABLE);
+                        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                            nub, FG_STYLE_RADIUS, 2u, 0u);
+                        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                            nub, FG_STYLE_BG_COLOR, 0xFFFFFFu, 0u);
+                        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                            nub, FG_STYLE_BG_OPA, 165u, 0u);
+                    } else {
+                        nub = (void *)0;
+                    }
+
+                    g_fg.cc_bat_obj      = bat;
+                    g_fg.cc_bat_body     = body;
+                    g_fg.cc_bat_fill     = fill;
+                    g_fg.cc_bat_lbl      = lbl;
+                    g_fg.cc_bat_nub      = nub;
+                    g_fg.cc_bat_last_pct = 0xFFu;
+                    g_fg.cc_bat_last_chg = 0xFFu;
+                }
+            }
+
+            pct = *((const uint8_t *)bat + 0x4cu);
+            if (pct > 100u) pct = 100u;
+            chg = *((const uint8_t *)bat + 0x61u) & 1u;
+
+            if (g_fg.cc_bat_obj == bat &&
+                (pct != g_fg.cc_bat_last_pct || chg != g_fg.cc_bat_last_chg)) {
+                uint32_t fill_w, fill_col, fill_opa, txt_col;
+                char buf[8];
+
+                fill_w = (pct == 0u) ? 0u : (((uint32_t)pct * 50u + 50u) / 100u);
+                if (pct > 0u && fill_w < 6u) fill_w = 6u;
+                if (fill_w > 50u) fill_w = 50u;
+
+                if (chg) {
+                    fill_col = 0x21BD3Au;
+                    fill_opa = 245u;
+                    txt_col  = 0xFFFFFFu;
+                } else if (pct <= 10u) {
+                    fill_col = 0xFF453Au;
+                    fill_opa = 245u;
+                    txt_col  = 0xFFFFFFu;
+                } else if (pct <= 20u) {
+                    fill_col = 0xFF9F0Au;
+                    fill_opa = 245u;
+                    txt_col  = 0xFFFFFFu;
+                } else {
+                    fill_col = 0xFFFFFFu;
+                    fill_opa = 235u;
+                    txt_col  = 0x000000u;
+                }
+
+                if (fg_ptr_valid(g_fg.cc_bat_fill)) {
+                    CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(g_fg.cc_bat_fill, (int32_t)fill_w, 26);
+                    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                        g_fg.cc_bat_fill, FG_STYLE_BG_COLOR, fill_col, 0u);
+                    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                        g_fg.cc_bat_fill, FG_STYLE_BG_OPA, (fill_w > 0u) ? fill_opa : 0u, 0u);
+                }
+                if (fg_ptr_valid(g_fg.cc_bat_lbl)) {
+                    fg_cc_bat_fmt_pct(pct, buf);
+                    CALL_FW(fn_lv_label_set_text_t, FW_LV_LABEL_SET_TEXT)(g_fg.cc_bat_lbl, buf);
+                    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                        g_fg.cc_bat_lbl, FG_STYLE_TEXT_COLOR, txt_col, 0u);
+                }
+                g_fg.cc_bat_last_pct = pct;
+                g_fg.cc_bat_last_chg = chg;
+            }
+        }
+    }
+
+    /* Child index 7: charging lightning bolt image -> replace opaque-black charge_white.bin */
+    if (cnt > 7u) {
+        void *chg_img = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(status_bar, 7);
+        if (fg_ptr_valid(chg_img)) {
+            const void *cur_src;
+            CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                chg_img, FG_STYLE_BG_OPA, 0u, 0u);
+            cur_src = *(const void * const *)((const uint8_t *)chg_img + 0x34u);
+            if (cur_src != (const void *)0 && cur_src != (const void *)&g_fg.cc_charge_dsc) {
+                fg_cc_charge_init_dsc();
+                CALL_FW(fn_lv_image_set_src_t, FW_LV_IMAGE_SET_SRC)(chg_img, &g_fg.cc_charge_dsc);
+            }
+        }
+    }
+}
+
 static void fg_cc_bg_detach(void)
 {
+    void *bat_obj  = g_fg.cc_bat_obj;
+    void *bat_body = g_fg.cc_bat_body;
+    void *bat_nub  = g_fg.cc_bat_nub;
+
+    g_fg.cc_bat_obj      = (void *)0;
+    g_fg.cc_bat_body     = (void *)0;
+    g_fg.cc_bat_fill     = (void *)0;
+    g_fg.cc_bat_lbl      = (void *)0;
+    g_fg.cc_bat_nub      = (void *)0;
+    g_fg.cc_bat_last_pct = 0xFFu;
+    g_fg.cc_bat_last_chg = 0xFFu;
+
+    if (!g_fg.cc_bg_in_delete) {
+        if (fg_ptr_valid(bat_body)) {
+            CALL_FW(fn_lv_obj_delete_t, FW_LV_OBJ_DELETE)(bat_body);
+        }
+        if (fg_ptr_valid(bat_nub)) {
+            CALL_FW(fn_lv_obj_delete_t, FW_LV_OBJ_DELETE)(bat_nub);
+        }
+        if (fg_ptr_valid(bat_obj)) {
+            *((uint8_t *)bat_obj + 0x61u) |= 0x02u;
+        }
+    }
+
     fg_cc_anim_stop(1);
     fg_cc_unhook_scroll();
     if (g_fg.cc_bg_img && !g_fg.cc_bg_in_delete) {
@@ -1512,6 +1824,8 @@ static void fg_cc_bg_style_children(void *cc_cont)
 {
     void *fusion_cont;
     void *fusion_parent;
+    void *edit_wrap;
+    void *edit_btn;
     uint32_t cnt, i;
     if (!fg_ptr_valid(cc_cont)) return;
 
@@ -1528,6 +1842,27 @@ static void fg_cc_bg_style_children(void *cc_cont)
     fusion_cont = *(void * volatile *)(uintptr_t)FW_CC_FUSION_CONT_PTR;
     if (fg_ptr_valid(fusion_cont)) {
         fg_cc_bg_apply_glass_pill(fusion_cont);
+    }
+
+    /* 1b. Bottom edit button wrapper (0x61b86524) & button (0x61b86528, 160x62) */
+    edit_wrap = *(void * volatile *)(uintptr_t)FW_CC_EDIT_WRAP_PTR;
+    if (fg_ptr_valid(edit_wrap)) {
+        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+            edit_wrap, FG_STYLE_BG_OPA, 0u, 0u);
+        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+            edit_wrap, FG_STYLE_BORDER_OPA, 0u, 0u);
+    }
+    edit_btn = *(void * volatile *)(uintptr_t)FW_CC_EDIT_BTN_PTR;
+    if (fg_ptr_valid(edit_btn)) {
+        fg_cc_bg_apply_glass_pill(edit_btn);
+        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+            edit_btn, FG_STYLE_RADIUS, 31u, 0u);
+        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+            edit_btn, FG_STYLE_BG_COLOR, 0xFFFFFFu, FG_STATE_PRESSED);
+        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+            edit_btn, FG_STYLE_BG_OPA, 84u, FG_STATE_PRESSED);
+        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+            edit_btn, FG_STYLE_BORDER_OPA, 140u, FG_STATE_PRESSED);
     }
 
     /* 2. Fallback: clear any full-width opaque wrapper band inside cc_cont */
@@ -1562,6 +1897,7 @@ static int fg_cc_bg_ensure_attached(void *cc_cont, void *cc_page)
             g_fg.cc_bg_styled_cnt = 0u;
         }
         fg_cc_bg_style_children(cc_cont);
+        fg_cc_bg_sync_status_bar();
         return 1;
     }
 
@@ -1597,6 +1933,7 @@ static int fg_cc_bg_ensure_attached(void *cc_cont, void *cc_page)
     g_fg.cc_bg_cont       = cc_cont;
     g_fg.cc_bg_styled_cnt = 0u;
     fg_cc_bg_style_children(cc_cont);
+    fg_cc_bg_sync_status_bar();
     g_fg.cc_bg_attach_ms  = fg_now_ms();
 
     /* Hook native scroll events on cc_page for zero-polling drag fade + spring entry */

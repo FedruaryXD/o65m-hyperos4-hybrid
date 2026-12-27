@@ -307,6 +307,45 @@ def render_liquid_glass_tile(glyph_mask: list[list[float]], mode: str = "close")
     return out
 
 
+def restyle_control_center_charge_icon(entries: Dict[int, bytes]) -> Dict[int, bytes]:
+    """Strip opaque black background from `control_center.res/charge_white.bin`.
+
+    Stock o65m `charge_white.bin` (16x20 I8) carries 172/320 opaque `#000000`
+    background pixels `(0, 0, 0, 255)` that blended into OS 3's pure-black
+    Control Center but render as a black square over the blurred watchface.
+    Convert pixel luminance into clean anti-aliased white alpha over transparent.
+    """
+    h_chg = bkdr1313("charge_white.bin")
+    raw = entries.get(h_chg)
+    if raw is None:
+        return {}
+    decoded = _decode_i8_body(raw)
+    if decoded is None:
+        return {}
+    w, h_px, _stride, flags, _body = decoded
+    img = _decode_i8_pil(raw)
+    if img is None:
+        return {}
+
+    from PIL import Image
+
+    rgba = img.convert("RGBA")
+    px = rgba.load()
+    out = Image.new("RGBA", (w, h_px), (0, 0, 0, 0))
+    opx = out.load()
+    for y in range(h_px):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            lum = max(r, g, b)
+            if lum >= 16:
+                opx[x, y] = (255, 255, 255, min(255, (lum * a) // 255))
+            else:
+                opx[x, y] = (0, 0, 0, 0)
+
+    compressed = flags == LV_IMAGE_FLAGS_COMPRESSED
+    return {h_chg: encode_lvgl_v9_i8(out, compress=compressed)}
+
+
 def restyle_control_center_liquid_glass(entries: Dict[int, bytes]) -> Dict[int, bytes]:
     """Convert all 128x128 circular Control Center tiles in `entries` to Liquid Glass I8.
 
@@ -330,6 +369,7 @@ def restyle_control_center_liquid_glass(entries: Dict[int, bytes]) -> Dict[int, 
         if chk is None or chk[:2] != (128, 128) or chk[3] != dec[3]:
             raise ValueError(f"Invalid Liquid Glass Control Center tile 0x{entry_hash:08x}")
         staged[entry_hash] = new_payload
+    staged.update(restyle_control_center_charge_icon(entries))
     return staged
 
 
