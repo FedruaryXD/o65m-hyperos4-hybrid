@@ -2,16 +2,16 @@ schema = 1
 
 [module]
 id = "vib_player"
-version = "1.1.0"
-version_code = 26
+version = "1.2.0"
+version_code = 27
 kind = "target"
 language = "rust"
 lifecycle = "resident-after-activation"
 canopus_abi = "2"
-description = "vibmusic (o65m speaker edition): local music player with lyrics & covers via mediad"
+description = "vibmusic (o65m speaker edition): local music player with /data auto-scan, lyrics & covers via mediad"
 
 [build]
-sources = ["vib_player-1.1.0.canopus"]
+sources = ["vib_player-1.2.0.canopus"]
 allowed_constants = [
   "0x61772d69",
 ]

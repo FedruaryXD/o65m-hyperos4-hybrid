@@ -50,7 +50,7 @@ python3 -m scripts.check_ota_base manifest.json 3.110.078_o65m_os4_code_slim.zip
 
 - `hrv_daemon.wasm`：独立沙箱 HRV 后台引擎（默认 `ch_mode=1` 单通道低功耗 PPG、可切 `ch:12` 双路融合；默认 `sched_mode=3` 节能策略：睡眠 `30 min` / 清醒 `60 min` 并保留 `10 min` DailyHR 整点搭便车对齐；息屏空闲态改用单路 `screen_status0` `poll()` 零唤醒等待，亮屏 `500 ms` 轮询，仅亮屏执行历史同步与每秒刷写 `live.json`，`ppg_open_err` 退避 `10 min`，息屏采样批读间隔 `400 ms`；仍严禁对多路传感器 latched uORB 使用 `poll()`）。
 - `cpu_freq`（v2.0.0，Canopus 商店独立模块）：已将原 `ui_boost.wasm` 的亮屏持续升频与 1.8 s 唤醒预提频完整迁移至 Canopus 原生模块（直接调用内核 `cpufreq_qos` + `CANOPUS_BUS_TOPIC_SCREEN`，息屏零唤醒、100% eSIM 安全），两款固件均不再内置 `ui_boost.wasm`。
-- `canopus_store_bridge.wasm`：监听 `canopus_store`（`v1.3.0`）暂存目录，经 `/dev/canopus` CPC2 协议完成模块安装、旧冲突模块自动清理、禁用/卸载与 `mass_install`；并承接表端 eSIM 增量固件 OTA 暂存（30% 电量门禁、`reqId` 竞态防重、分片 SHA-256 校验期间主动让出 CPU 防阻塞 UI/BLE、以及原子重命名落盘）。商店默认采用三级回退源：`store-cf.luomu-theend.xyz`（国内反代）→ `canopus-store-o65m.pages.dev`（Cloudflare Pages）→ GitHub Releases。
+- `canopus_store_bridge.wasm`：监听 `canopus_store`（`v1.2.6`）暂存目录，经 `/dev/canopus` CPC2 协议完成模块安装、旧冲突模块自动清理、禁用/卸载与 `mass_install`；并承接表端 eSIM 增量固件 OTA 暂存（30% 电量门禁、`reqId` 竞态防重、分片 SHA-256 校验期间主动让出 CPU 防阻塞 UI/BLE、以及原子重命名落盘）。商店默认采用三级回退源：`store-cf.luomu-theend.xyz`（国内反代）→ `canopus-store-o65m.pages.dev`（Cloudflare Pages）→ GitHub Releases。
 - `debug_agent.wasm` + [`debug_bridge/debug_server.py`](../debug_bridge/debug_server.py) + [`debug_quickapp/`](../debug_quickapp/)（v1.1.0）：经 `bt-net` 主动出站的按需唤醒反向 TCP `ap>` root 终端（开机默认待命休眠、零蓝牙唤醒，可通过快应用写入 `debug_cmd.txt` (`wake`/`sleep`) 一键切换并读取 `debug_status.json` 实时状态；可选 `auto_connect` 开启开机自连；活跃态息屏 `poll(-1)` 零唤醒挂起、亮屏 `5s×3 → 15s → 30s → 60s` 指数退避、连续 5 分钟不可达自动回休眠）。
 
 ## 三、Canopus `o65m` 原生模块开发
@@ -71,7 +71,7 @@ python3 -m scripts.check_ota_base manifest.json 3.110.078_o65m_os4_code_slim.zip
 - **全模块功耗、异常唤醒与收益比审计基线**：详见 [CANOPUS-POWER-WAKEUP-AUDIT.md](../analysis/CANOPUS-POWER-WAKEUP-AUDIT.md)。`sleep_h4` / `rec_export` 已实现空闲零轮询；后续新模块严禁无条件常驻打开传感器 uORB 或设置 `< 300 ms` 空转轮询。
 - **离线资源落盘机制（已移除 `ReFetch`）**：
   - `Canopus` 已移除慢速联网下载的 `ReFetch`，改由 `.canopus` `[resources]`（`STAGE_RES_*` 蓝牙 L2 直推）及支持 Lua 表盘机型的 `canopus package --installer` 8 KB 分块流式落盘承接。
-- **HyperOS 4 四合一核心引擎（`o65m_core v1.5.6`，统一取代已下架的独立 `frosted_glass` / `motion_vg` / `notify_bridge`）**：位于 [`canopus/modules/o65m-core-o65m/`](../canopus/modules/o65m-core-o65m/)，将三大核心基础能力与只读 HRV 状态合并为单个 Canopus ABI v2 模块，共享**单一 `500 ms` 亮屏定时器**并通过 C 内部函数直接调用（消除跨模块 `/tmp/motion_vg.abi` 跳转），同时保留导出 `/tmp/frosted_glass.abi` 与 `/tmp/motion_vg.abi` 向后兼容 `sleep_h4`。商店安装时由 `canopus_store_bridge` 自动经 CPC2（`CMD_DISABLE=4` / `CMD_REMOVE=5`）清理旧版独立模块，且模块内建运行时冲突退让保护（原三独立模块已从商店下架，源码目录仅保留归档）：
+- **HyperOS 4 四合一核心引擎（`o65m_core v1.5.0`，统一取代已下架的独立 `frosted_glass` / `motion_vg` / `notify_bridge`）**：位于 [`canopus/modules/o65m-core-o65m/`](../canopus/modules/o65m-core-o65m/)，将三大核心基础能力与只读 HRV 状态合并为单个 Canopus ABI v2 模块，共享**单一 `500 ms` 亮屏定时器**并通过 C 内部函数直接调用（消除跨模块 `/tmp/motion_vg.abi` 跳转），同时保留导出 `/tmp/frosted_glass.abi` 与 `/tmp/motion_vg.abi` 向后兼容 `sleep_h4`。商店安装时由 `canopus_store_bridge` 自动经 CPC2（`CMD_DISABLE=4` / `CMD_REMOVE=5`）清理旧版独立模块，且模块内建运行时冲突退让保护（原三独立模块已从商店下架，源码目录仅保留归档）：
   1. **Q12 实时液态玻璃子系统**（`core_frosted_glass.inc.c` + `o65m_frosted_glass.h`）：LVGL `S:` 白名单拦截 `gaussian_blur_1/2.bin` 与 `S:/frosted/{screen,card,light,heavy}.bin`（支持 `/data/no_frosted_sys` 开关）+ `/tmp/frosted_req.txt` → PNG 快应用桥接。详见 [O65M-FROSTED-GLASS-PIPELINE.md](../analysis/O65M-FROSTED-GLASS-PIPELINE.md)。
   2. **VelaMotion 60 FPS 硬件矢量与灵动胶囊子系统**（`core_motion_vg.inc.c` + `o65m_motion_vg.h`）：Vivante VG-Lite 矢量形变、可打断阻尼弹簧、`show_pill` / `show_pill_ex` / `update_pill_text` / `dismiss_pill`、`show_breath_viz` / `show_gauge_viz`；系统 uORB 充电/高心率监听默认关闭以保续航（可在面板开启）。**反馈 #1 修复说明（仅更新 `o65m_core` 模块与文档，无固件改动，无需重刷）**：
      - 媒体活态岛文本刷新：提取共用 `mvg_format_media_buffers()` 与 `mvg_refresh_media_island_text()`（展开态标题统一按 `9u` 截断，避开右上 `×` 按钮）；`mvg_poll_media_live_island()` 中 `track_changed` 同时比对 `media_last_title` 与 `media_last_artist`，切歌及 `MVG_MEDIA_STATE_PAUSED` 状态切换均同步刷新 `pill_sub_buf` / `pill_sub_label`（` · 正在播放` / ` · 已暂停` 与 `♪ ` / `‖ `）及 `pill_body_scroll` 可见性。
@@ -80,7 +80,6 @@ python3 -m scripts.check_ota_base manifest.json 3.110.078_o65m_os4_code_slim.zip
      - 媒体超级岛缺字方块修复（`o65m_core v1.4.5`）：移除 `mvg_format_media_buffers()` 中手表 MiSans 字体缺失的 `♪`（`U+266A`）与 `‖`（`U+2016`）前缀，直接配合左侧紫色圆点展示歌名（单行截断上限提升至 `10` 字符）。
      - 零遍历快应用 IPC 快路径（`o65m_core v1.4.6`，`version_code = 15`）：保持全目录 `opendir` 发现扫描为 `4.0 s`（`NB_SCAN_DIV = 8`）不变，同时在其余 `500 ms` 亮屏拍中仅对已追踪包（`g_nb.pkgs`）与内置 SDK 包（`com.canopus.store` / `com.hrv.o65m` / `com.dbg.o65m`）执行单次直查 `open("notify_cmd.json")`，消除 4 秒冷等且不增加 `opendir` 扫盘或息屏唤醒；配套 `o65m_core_sdk.js` 新增 `findCachedGlass()` 缓存预显与 `ACK_POLL_MS = 80 ms`，`canopus_store v1.2.2` 首帧即显示液态玻璃并无闪烁切换 ping-pong 槽位。
      - HyperOS 4 控制中心 60 FPS 动画管线与表盘毛玻璃（`o65m_core v1.4.13 ~ v1.5.0`，`version_code = 26`）：`v1.4.13 ~ v1.4.14` 禁用有缺陷的 `112×128` 负一屏小部件 `S:` 拦截（消除左上角蓝块花屏）、修复超级岛毛玻璃描述符缓存并清除切换时的黑色小胶囊重影；`v1.5.0` 复刻 HyperOS 4 控制中心 60 FPS 下拉/收起动画管线与表盘预渲染毛玻璃背景，配合 26 枚 Liquid Glass v2.1 控制中心瓦片与 `battery_around.bin` 边框修复，实现流畅且零花屏的桌面/控制中心体验。
-      - 无级系统音量联动与按需 GPS/NTP 对时（`o65m_core v1.5.1 ~ v1.5.6`，`version_code = 32`）：`v1.5.4` 暴露 100 级 Q8 无级系统音量同步能力，供 `video_player v2.2.0` 与 `music_player v1.3.1` 统一联动系统音量；`v1.5.5 ~ v1.5.6` 新增按需手动 GPS 对时（仅触发时开启定位，30 s 超时自动回退阿里云 NTP 并立即释放）。
      - 超级岛圆角毛玻璃裁切修复（`o65m_core v1.4.10`，`version_code = 19`）：修复 `pill_blur_img`（原全幅 `384×300` 不透明矩形）在部分渲染路径下未被父容器 `clip_corner` 裁切、导致超级岛呈现直角正方形并遮盖圆角描边的问题；新增纯整数 `mvg_render_pill_blur_rounded()`，按实时 `iw × ih` 与圆角 `ir` 从 `108×128` 缓存直接采样并写入 1 px 抗锯齿圆角 Alpha 掩膜，图像在 `inner` 内固定 `(0, 0)` 对齐，彻底杜绝溢出。同步在 `scripts/port_q65_assets.py` 为天气背景引入 `MEDIANCUT` + Floyd-Steinberg 抖动量化（消除天空色块断层）及分天气云层 Alpha 柔化/对比系数（`clear`: `0.65/r=1.6`，`cloudy`/`native`: `1.18/r=1.8`，其余: `1.0/r=1.4`，需下一版固件重打包生效）。
      - 零轮询系统版本追踪（`o65m_core v1.4.9`，`version_code = 18`）：新增 `core_fw_version.inc.c`，在激活及打开面板时按需只读 `/quickapp/.fw_version`（由 `o65m-pack --fw-tag/--fw-variant` 与 `scripts/release_ota.py` 写入，`tag=<tag>\nvariant=<variant>\n`，不计入 `/quickapp/.rom_rev` 哈希；当某档位的 7 个受控分区与上一已发布版本字节一致时，`release_ota.py` 保持上一版 `fw_tag` 以避免产生冗余 `*_code_slim.zip`）。旧版未标记固件回退扫描 `/etc/init.d/rcS`（`com.dbg.o65m/boot.sh` → `os4_private`、`/quickapp/u.sh` → `os4`）或 `/quickapp/.rom_rev`。
      - 静音状态轮询 4 字节栈对齐修复（`o65m_core v1.4.8`，`version_code = 17`）：`mvg_poll_system_status_island()` 中的 `mute_buf[8]` 增加 `__attribute__((aligned(4)))`，避免 `FW_SYS_STATE_GET`（`0x60b52d4c`）执行 `stm.w r4, {r0, r1}` 时在 Cortex-M55 上触发 `UNALIGNED UsageFault`。
@@ -95,13 +94,13 @@ python3 -m scripts.check_ota_base manifest.json 3.110.078_o65m_os4_code_slim.zip
   4. **内置 HRV 只读状态摘要**（`core_hrv_reader.inc.c`）：后台零轮询，仅在打开 `o65m_core` 面板时按需读取固件内置 `hrv_daemon.wasm` 落盘的 `/data/quickapp/files/com.hrv.o65m/hrv_history.jsonl` 最近一条完整 RMSSD 记录。读取器按守护进程的 384 字节行缓冲区处理跨块记录，忽略未写完的末行，并兼容 `bpm` 和旧版 `hr` 字段。
 - **HyperOS 4 风格原生前端与 Rust/音频扩展模块**（位于 `canopus/modules/`）：
   - `sleep-h4-o65m`（`sleep_h4 v2.1.0`）、`pressure-h4-o65m`（`pressure_h4 v1.1.0`）、`breath-h4-o65m`（`breath_h4 v1.1.0`）：共享 `h4_health_ui.h`，其中 `sleep_h4 v2.1.0` 解析原厂 `view_sleep_v1` + `<YYYYMMDD>_stage_for_ui`（含 7 天睡眠趋势与 V6 JSONL 快照导出）、流式切片 `hrv_history.jsonl` 聚合昨夜睡眠 HRV，并内置 60s 手动测量与本地 Docker (`POST /hrv-export/daemon-sync`) 局域网导出，空闲零轮询。
-  - `astrolink-o65m`（`astrolink v0.1.4`，Rust，`version_code = 50`）为快应用提供 BLE 设备发现和双向 L2CAP LE CoC 通信。注册前验证环形链表，空闲且关闭请求与事件处理完毕后暂停定时器。详见下方诊断说明。
-  - `music-player-o65m`（`music_player v1.3.1`，C）、`audio-probe-o65m`（`audio_probe v1.0.3`，C）与 `vib-player-o65m`（`vib_player v1.1.0`，Rust）：`music_player` 为面向 `o65m` 的原生扬声器音乐播放器（接入 `o65m_core` 100 级系统音量同步、表冠调音、LRC 歌词、超级岛控制与 `WatchMusic` HTTP 同步）；`audio_probe` 直调 `mediad`（`Music` / `InMedia1`）验证扬声器发声、硬浮点音量与淡出退出；`vib_player` 移植自 vibplayer，提供本地曲库、歌单、封面与 LRC 歌词。
-- **`bt-net` 明文 HTTP 高速传输与 TLS 卸载（`rec_export v1.4.1` + `rec_server.py`）**：
-  - `rec_export v1.4.1`（`canopus/modules/rec-export-o65m/`，表端入口名 **「录音与日志导出」**）通过 `task_create`（`0x605c8811`）+ `waitpid`（`0x605c569d`）+ `curl_main`（`0x60769255`）以 `prio = 60` 后台拉起明文 HTTP `curl -T` 上传：采用 `--limit-rate 100k` 稳态限速 + `-H "Expect:"` 跳过 `Expect: 100-continue` RTT 停顿 + `500 ms` 文件间冷却间隔 + `20 KB` 栈（防止 `bt-net` / NuttX IOB 耗尽重启；所有 `argv_curl` 字符串字面量严格保留在 `SHF_STRINGS` `.rodata.str1.1` 以通过 Canopus `elf-verifier`）；支持表端「修改电脑接收 IP」、基于 `failed_list.txt` 的「仅导出失败的录音」（`PUSH_FAILED` / `LIST_FAILED`）、`/upload_status/<name>?size=<N>` + `.part` 断点续传与动态 `--max-time`（300–7200 s）；`v1.4.0 ~ v1.4.1` 新增系统日志导出（`LIST_LOGS` / `PUSH_LOGS` /「一键高速导出系统日志」）、导出中「停止当前导出」取消按钮、「保存路径」提示与 `25 ms` BLE `GETM` 节流泵。
-  - 宿主机/Termux 零依赖中转 [`rec_export_server/rec_server.py`](../rec_export_server/rec_server.py) 除 `/upload/<name>` 与 `/files/<name>` 外，还提供 `/logs/`（`WatchLogs` 分类保存与浏览）、`/music/` 与 `/music_manifest.txt`（`WatchMusic` 音乐与 `.lrc` 同步）、`/videos/<name>`（`GET`/`HEAD` + `Accept-Ranges: bytes` / `206 Partial Content`）、`/videos.json` 与 `/proxy?url=<http_or_https_url>` TLS 卸载流式转发（默认仅允许 `127.0.0.1`/`::1` 回环访问以适配 Termux `bt-net`，局域网需显式传 `--allow-lan-proxy`）。
+  - `astrolink-o65m`（`astrolink v0.1.3`，Rust，`version_code = 49`）：为快应用提供 BLE 设备发现与双向 L2CAP LE CoC 通信；`v0.1.3` 修复 `qjs/legacy.rs` 在商店打开时因检测到活跃快应用返回 `-1104` 以及开机早启 `*D_FRAMEWORK == 0` 返回 `-1101` 的激活失败问题。
+  - `audio-probe-o65m`（`audio_probe v1.0.0`，C）与 `vib-player-o65m`（`vib_player v1.2.0`，Rust）：前者直调 `mediad`（`Music` / `InMedia1`）验证扬声器发声、硬浮点音量与淡出退出；后者移植自 vibplayer，提供本地曲库、歌单、封面、LRC 歌词与扬声器外放（VHAP 自动转 WAV + MP3/M4A/AAC/OGG/OPUS/WAV/FLAC（支持自动扫描 `/data` 音频文件））。
+- **`bt-net` 明文 HTTP 高速传输与 TLS 卸载（`rec_export v1.3.0` + `rec_server.py`）**：
+  - `rec_export v1.3.0`（`canopus/modules/rec-export-o65m/`）通过 `task_create`（`0x605c8811`）+ `waitpid`（`0x605c569d`）+ `curl_main`（`0x60769255`）以 `prio = 60` 后台拉起明文 HTTP `curl -T` 上传：采用 `--limit-rate 100k` 稳态限速 + `-H "Expect:"` 跳过 `Expect: 100-continue` RTT 停顿 + `500 ms` 文件间冷却间隔 + `20 KB` 栈（防止 `bt-net` / NuttX IOB 耗尽重启；所有 `argv_curl` 字符串字面量严格保留在 `SHF_STRINGS` `.rodata.str1.1` 以通过 Canopus `elf-verifier`），并在表端提供「修改电脑接收 IP」编辑子页与基于 `failed_list.txt` 持久化的「仅导出失败的录音」重试能力（同步支持 `PUSH_FAILED` / `LIST_FAILED` 蓝牙命令），并在 `v1.3.0` 中配合 `rec_server.py` `/upload_status/<name>?size=<N>` 与 `.part` + `Content-Range`（`curl -C <offset> -T`）实现大文件断点续传、已传秒过与动态 `--max-time`（300–7200 s）。
+  - 宿主机/Termux 零依赖中转 [`rec_export_server/rec_server.py`](../rec_export_server/rec_server.py) 除 `/upload/<name>` 与 `/files/<name>` 外，新增 `/videos/<name>`（`GET`/`HEAD` + `Accept-Ranges: bytes` / `206 Partial Content`）、`/videos.json` 与 `/proxy?url=<http_or_https_url>` TLS 卸载流式转发（默认仅允许 `127.0.0.1`/`::1` 回环访问以适配 Termux `bt-net`，局域网需显式传 `--allow-lan-proxy`）。
 
-### 2. 硬件视频播放器（`video_player v2.2.0`）跨应用调用、码流规范与在线视频客户端架构
+### 2. 硬件视频播放器（`video_player v2.1.9+`）跨应用调用、码流规范与在线视频客户端架构
 
 完整 IPC 协议与 JS SDK 参见 [`canopus/modules/video-player-o65m/README.md`](../canopus/modules/video-player-o65m/README.md) 与实战样例 [`iptv_quickapp/`](../iptv_quickapp/)。
 
@@ -206,7 +205,7 @@ cargo run -p canopus-cli -- package --manifest modules/sleep-h4-o65m/Canopus.tom
 
 - **统一 SDK 源文件**：`canopus/modules/o65m-core-o65m/quickapp_sdk/o65m_core_sdk.js`（直接复制到快应用 `src/common/` 即可；未安装 `o65m_core` 时所有接口自动优雅降级为 `{ ok: false }`，不抛异常）。
 - **新增原生 IPC 指令**：
-  - `op: "glass_capture"`：将实时模糊液态玻璃 PNG 渲染至调用方自己的 `internal://files/<out>`（严格限制单层文件名，防路径穿越）；SDK 交替使用 `*_0.png` / `*_1.png` 双槽位无查询串 URI 并经 `file.get` 校验文件存在且大小 `>= 68` 字节（异常时优雅回退纯黑背景），页面侧必须将 `<image class="glass-bg">` 置于常驻 `<div class="glass-layer">` 内作为 `<stack>` 第 0 个子节点，避免异步 `if` 挂载置顶遮挡触控（`canopus_store v1.3.0`、`debug_quickapp v1.3.1` 及 `hrv_quickapp` 均已同步修复，并修正商店卡片右侧与调试桥左上角圆角安全边距）。
+  - `op: "glass_capture"`：将实时模糊液态玻璃 PNG 渲染至调用方自己的 `internal://files/<out>`（严格限制单层文件名，防路径穿越）；SDK 交替使用 `*_0.png` / `*_1.png` 双槽位无查询串 URI 并经 `file.get` 校验文件存在且大小 `>= 68` 字节（异常时优雅回退纯黑背景），页面侧必须将 `<image class="glass-bg">` 置于常驻 `<div class="glass-layer">` 内作为 `<stack>` 第 0 个子节点，避免异步 `if` 挂载置顶遮挡触控（`canopus_store v1.2.6`、`debug_quickapp v1.3.1` 及 `hrv_quickapp` 均已同步修复，并修正商店卡片右侧与调试桥左上角圆角安全边距）。
   - `op: "motion_demo"`：触发原生 60 FPS VelaMotion VG-Lite 矢量形变演示（`mode`: `pill` | `morph` | `breath` | `gauge`）。
   - 超级岛 2.0 & 通知：`showIsland()`、`scheduleNotify()`、`startLiveCountdown()`、`startLiveStopwatch()`、`updateLive()`、`endLive()`、`updateMediaIsland()`、`clearMediaIsland()`、`consumePendingAction(router)`。
 - **三个官方参考样例**：
@@ -289,12 +288,3 @@ cargo run -p canopus-cli -- package --manifest modules/sleep-h4-o65m/Canopus.tom
 - `bg_lease` 不申请系统保活，也无法强制结束进程。仅 `hosted` 倒计时跨重启恢复，`lease` 随模块退出释放。副按钮取消计时后写入动作文件，由应用处理业务命令。计时结束不能证明业务已完成。
 - 在手表上交叉检查来电、系统通知、媒体切歌替换浮窗，检查 × 与副按钮命中区域、返回栈、熄屏后再次抬腕、安装途中切后台、手动采集冷启动停止与调试桥休眠确认。主机测试不覆盖固件触摸事件与真实功耗。
 - 仅在合并 `breath.res` 动画时启用 `deduplicate=True`。对其他应用全局去重会改变 ROMFS 中后续文件的偏移，放大按位置计算的 OTA 差分。新版 Lab 的 `breath.res` 随 ROM 分发。Pages 仍向旧设备提供同一份资源的兼容下载，不要从新版 ROM 删除该文件。
-
-### AstroLink 0.1.4 诊断与集成
-
-Hybrid 构建使用 Canopus 的 `feat/o65m` 分支。首次包含即时激活保护的合并提交为 [90cbe709](https://github.com/xxvinciaxx/Canopus/commit/90cbe709)。构建固件时需使用同一修订版生成的 Supervisor、配套商店桥接器和模块。仓库旧版预编译文件仅供历史参考。商店 1.3.0 使用请求编号关联操作，即使用户退出页面再返回，也只消费本次请求的响应。
-
-- `store_status.json` 中的 `result_state` 是操作结果，5 表示完成，6 表示失败，8 表示等待重启。`supervisor_error` 是管理器最近一次操作的错误，`activation_error` 是对应模块的激活记录。模块状态查询不会发出启用请求。
-- 模块返回 4011 或 4012 时检查时间服务。5100 和 5200 段分别用于计时器创建与后台启动错误。4101 至 4103 对应 Framework 地址、实现地址、虚表检查，4105 表示原生扩展链表无效。旧版 0.1.3 的计时器错误可能与 4105 重叠。
-- 模块自身的 AST1 状态依次包含标识、阶段、错误、细节。后两项按有符号整数解释。细节 105 表示注册完成，203 表示新启动的快应用已取得原生接口，204 表示已有绑定。-1200 至 -1203 检查上下文、运行时、应用和分发表，-1204 至 -1207 检查所有者、对象分配、方法定义和全局发布。
-- 激活失败没有可回退版本时取消自动加载。启动中断遗留的 `load.astrolink.dirty` 会触发 -28 隔离。该标记覆盖同步加载和激活阶段，后续快应用运行期间的故障需结合 Crash 日志定位。

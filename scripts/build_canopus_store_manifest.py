@@ -31,7 +31,7 @@ except ModuleNotFoundError:  # pragma: no cover
 MODULE_DISPLAY_META: dict[str, dict[str, object]] = {
     "o65m_core": {
         "title": "HyperOS 4 核心引擎（四合一）",
-        "description": "统一替代旧版独立液态玻璃与动效引擎：集成 HyperOS 4 60 FPS 控制中心动效与表盘毛玻璃、Q12 实时液态玻璃、VelaMotion 60 FPS 超级岛 2.0（本地音乐超级岛 ABI：实时歌词/进度条/展开态音量调节/双击直达全屏播放器）、快应用定时/倒计时通知桥与内置 HRV 状态面板；安装时自动清理旧版冲突模块，单定时器驱动更省电。",
+        "description": "统一替代旧版独立液态玻璃与动效引擎：集成 HyperOS 4 60 FPS 控制中心动效与表盘毛玻璃、Q12 实时液态玻璃、VelaMotion 60 FPS 超级岛 2.0、快应用定时/倒计时通知桥与内置 HRV 状态面板；安装时自动清理旧版冲突模块，单定时器驱动更省电。",
         "requires_uiboost": False,
         "order": 5,
     },
@@ -49,7 +49,7 @@ MODULE_DISPLAY_META: dict[str, dict[str, object]] = {
     },
     "astrolink": {
         "title": "Astrolink 蓝牙直连通信（测试）",
-        "description": "为快应用提供 BLE 设备发现与双向 L2CAP LE CoC 直连通道（诊断测试版，需配套固件和商店，实机待验证）。",
+        "description": "为快应用提供 BLE 设备发现与双向 L2CAP LE CoC 直连通道（o65m 静态适配版，激活后常驻内存）。",
         "requires_uiboost": False,
         "order": 40,
     },
@@ -95,12 +95,6 @@ MODULE_DISPLAY_META: dict[str, dict[str, object]] = {
         "requires_uiboost": False,
         "order": 96,
     },
-    "music_player": {
-        "title": "本地音乐播放器（扬声器原生）",
-        "description": "直连原厂 InMedia1 软件音量管线（Q8 256 档无极精调 + VolMedia1 临时 0 dB 满幅直通）驱动扬声器/蓝牙耳机播放 MP3/M4A/WAV/OGG/AAC/FLAC；支持全屏原生 LVGL 播放页（表冠滑轨调音、点按进度条跳转、三行同步歌词）、ID3v2/FLAC 标签解析、后台超级岛接管（歌词/进度条/展开态音量调节，需 o65m_core v1.5.2+）、随机播放、断点续播、睡眠定时、蓝牙耳机断连自动暂停、96 首分页曲库及 bt-net 一键同步歌曲与 .lrc 歌词。",
-        "requires_uiboost": False,
-        "order": 96,
-    },
     "audio_probe": {
         "title": "纯音频扬声器探针（测试用）",
         "description": "【测试用】直调 mediad 纯音频管线（Music / InMedia1），内置 440Hz 2秒测试 WAV 生成器，用于实机验证扬声器发声、硬浮点音量调节、暂停恢复与退出淡出。",
@@ -109,7 +103,7 @@ MODULE_DISPLAY_META: dict[str, dict[str, object]] = {
     },
     "vib_player": {
         "title": "VibMusic 本地播放器（测试用）",
-        "description": "【测试用】移植自 vibplayer 的 o65m 扬声器版：支持本地曲库、歌单、封面、LRC 歌词与手机插件导歌，通过 mediad 扬声器播放（兼容 VHAP 自动转 WAV 与原生 MP3/M4A/OGG/WAV）。",
+        "description": "【测试用】移植自 vibplayer 的 o65m 扬声器版：支持自动扫描 /data 下可播放音频文件（按后缀识别 MP3/M4A/AAC/OGG/OPUS/WAV/FLAC，免转码直放），同时兼容原有曲库、歌单、封面与 LRC 歌词。",
         "requires_uiboost": False,
         "order": 98,
     },
