@@ -723,6 +723,7 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx, struct canopus_ui
 static int vp_is_network_url(const char *s);
 
 static int32_t open_video_overlay(const char *path, const char *options, const struct vp_play_cfg *cfg);
+static const char *vp_state_str(void);
 static void vp_ipc_write_status(void);
 static void vp_restore_mpu_cacheable(void);
 static void on_async_exit_timer(void *t);
