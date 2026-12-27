@@ -97,7 +97,7 @@ MODULE_DISPLAY_META: dict[str, dict[str, object]] = {
     },
     "music_player": {
         "title": "本地音乐播放器（扬声器原生）",
-        "description": "直调原厂 mediad Music 音频流驱动手表扬声器发声：支持 MP3/M4A/WAV/OGG/AAC/FLAC 曲库扫描、100 档精确音量与持久化记忆、快进/快退 ±15s、顺序/单曲/列表循环与后台自动切歌、防休眠锁及 CanopusConnect 远程控制（与振动马达发声的 VibMusic 互不冲突）。",
+        "description": "直连原厂 InMedia1 软件音量管线（Q8 256 档无极精调 + VolMedia1 临时 0 dB 满幅直通，彻底绕开 compress0p 的 10% 分档限制）驱动扬声器播放 MP3/M4A/WAV/OGG/AAC/FLAC；支持同步 .lrc 歌词（主页实时歌词 + 全屏 5 行滚动歌词页）、曲库扫描、快进/快退 ±15s、顺序/单曲/列表循环与后台自动切歌、防休眠锁及 CanopusConnect 远程控制。",
         "requires_uiboost": False,
         "order": 96,
     },

@@ -2,13 +2,13 @@ schema = 1
 
 [module]
 id = "music_player"
-version = "1.0.1"
-version_code = 2
+version = "1.1.0"
+version_code = 3
 kind = "target"
 language = "c"
 lifecycle = "removable"
 canopus_abi = "2"
-description = "Native speaker music player for REDMI Watch 5 eSIM (o65m 3.110.078) via mediad Music stream with 100-step float volume, playlist, seek, loop modes, and background auto-next"
+description = "Native speaker music player for REDMI Watch 5 eSIM (o65m 3.110.078) via InMedia1 Q8 256-step stepless software volume with VolMedia1 unity gain, synced LRC lyrics, playlist, seek, loop modes, and background auto-next"
 
 [build]
 sources = ["music_player.c"]

@@ -1,35 +1,47 @@
 /*
- * music_player.c (v1.0.0) — Native Speaker Music Player for REDMI Watch 5 eSIM (o65m)
+ * music_player.c (v1.1.0) — Native Speaker Music Player for REDMI Watch 5 eSIM (o65m)
  *
  * Target: miwear.watch.o65m FW 3.110.078 (XRING T1 Cortex-M55 / NuttX FLAT)
  *
  * Architecture:
- *   - Uses verified Vela `mediad` "Music" stream (`media_player_open("Music")`)
- *     routing directly to the built-in watch speaker (`/dev/audio/pcm0p`).
+ *   - Opens `amovie_async@InMedia1` directly (fallback `Sport` -> `Music`) so
+ *     playback routes through software `af_volume` (`precision=fixed`, 256-step
+ *     Q8 gain) -> `VolMedia1` -> `amix@mix2` -> `/dev/audio/pcm0p`, bypassing
+ *     `InMedia0` (`/dev/audio/compress0p`), whose driver integer-divides volume
+ *     by 100 into only 11 coarse DSP levels (0..10).
+ *   - Temporarily sets serial `VolMedia1` (or `VolSport`) to unity gain (`1`)
+ *     via `media_graph_send_command()` after `prepare()`, never modifying
+ *     persistent `persist.media.MediaVolume`.
+ *   - Strictly monotonic 101-step perceptual Q8 volume table (`0%` = 0/256 mute,
+ *     `1%..100%` = 2/256..256/256 exact binary float32 values) guaranteeing every
+ *     single +1%/-1% tap changes actual output gain.
  *   - Reuses a single persistent `media_player` handle with `media_player_reset()`
  *     across track switches and replays (eliminating session/socket leaks).
- *   - 100-step (0%..100%, 1% granularity) exact IEEE-754 float32 software volume
- *     via hard-float trampoline applied after `media_player_prepare()`, with live
- *     `media_player_get_volume()` readback and persistent storage.
+ *   - Synced `.lrc` lyrics engine (zero libc/malloc, bounded .bss):
+ *     searches `<dir>/<stem>.lrc`, `<dir>/<stem>.LRC`, `/data/lyrics/<stem>.lrc`,
+ *     `/data/<stem>.lrc`, supports UTF-8 BOM, `[offset:±ms]`, multi-timestamp
+ *     lines, enhanced inline `<mm:ss.xx>` stripping, live main-page lyric line,
+ *     and a dedicated 5-line synced lyrics view (zero polling when UI is closed).
  *   - Scans `/data/music/`, `/data/`, and fallback built-in `/resource/misc/media/`
  *     for `.mp3`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.flac`, `.wav` tracks.
  *   - Supports Play/Pause, Prev/Next, Seek +/-15s, List/Single/Once loop modes
  *     with background-safe auto-next timer, wakelock for screen-off playback,
  *     and CanopusConnect BLE L2 remote control (`PING/LIST/PLAY/PAUSE/RESUME/
- *     NEXT/PREV/VOL/MODE/STOP/STATUS`).
- *   - Coexists cleanly alongside `vib_player` (vibration-motor audio path).
+ *     NEXT/PREV/VOL/MODE/STOP/STATUS/LYRIC`).
  */
 
+#ifndef MP_HOST_TEST
 #include "canopus_module_entry.h"
 #include "canopus_ui.h"
 #include "canopus_target_config.h"
 #include "canopus_veneer.h"
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
 
 #define MP_MODULE_ID       "music_player"
-#define MP_MODULE_VERSION  "1.0.0"
+#define MP_MODULE_VERSION  "1.1.0"
 #define MP_CFG_FILE        "player_cfg.bin"
 
 #define MP_MAX_TRACKS      48u
@@ -39,28 +51,36 @@
 #define MP_POLL_MS         500u
 #define MP_NUTTX_DTYPE_DIR 4u
 
+/* Synced LRC lyrics static limits (bounded .bss, zero malloc) */
+#define MP_LRC_MAX_LINES   192u
+#define MP_LRC_TEXT_POOL   10240u
+#define MP_LRC_READ_BUF    12288u
+#define MP_LRC_LINE_CAP    120u
+#define MP_LRC_MULTI_TS    16u
+
 /* Verified o65m 3.110.078 Thumb callable addresses (vela_ap.bin base 0x605C0000) */
-#define FW_MP_OPEN         0x60d8f3f1u
-#define FW_MP_CLOSE        0x60d8f451u
-#define FW_MP_SET_EV_CB    0x60d8f4adu
-#define FW_MP_PREPARE      0x60d8f4f9u
-#define FW_MP_RESET        0x60d8f651u
-#define FW_MP_START        0x60d8f77du
-#define FW_MP_STOP         0x60d8f7a5u
-#define FW_MP_PAUSE        0x60d8f7edu
-#define FW_MP_SEEK         0x60d8f80du
-#define FW_MP_GET_POS      0x60d8f8a9u
-#define FW_MP_GET_DUR      0x60d8f8e9u
-#define FW_MP_SET_VOL      0x60d8f929u
-#define FW_MP_GET_VOL      0x60d8f965u
+#define FW_MP_OPEN              0x60d8f3f1u
+#define FW_MP_CLOSE             0x60d8f451u
+#define FW_MP_SET_EV_CB         0x60d8f4adu
+#define FW_MP_PREPARE           0x60d8f4f9u
+#define FW_MP_RESET             0x60d8f651u
+#define FW_MP_START             0x60d8f77du
+#define FW_MP_STOP              0x60d8f7a5u
+#define FW_MP_PAUSE             0x60d8f7edu
+#define FW_MP_SEEK              0x60d8f80du
+#define FW_MP_GET_POS           0x60d8f8a9u
+#define FW_MP_GET_DUR           0x60d8f8e9u
+#define FW_MP_SET_VOL           0x60d8f929u
+#define FW_MP_GET_VOL           0x60d8f965u
+#define FW_MEDIA_GRAPH_SEND_CMD 0x60d8f39du
 
-#define FW_WL_CREATE       0x60f0498du
-#define FW_WL_ACQUIRE      0x60f04ae1u
-#define FW_WL_RELEASE      0x60f04badu
+#define FW_WL_CREATE            0x60f0498du
+#define FW_WL_ACQUIRE           0x60f04ae1u
+#define FW_WL_RELEASE           0x60f04badu
 
-#define FW_NUTTX_OPENDIR   0x605f5d05u
-#define FW_NUTTX_READDIR   0x605f5d6du
-#define FW_NUTTX_CLOSEDIR  0x605f5d41u
+#define FW_NUTTX_OPENDIR        0x605f5d05u
+#define FW_NUTTX_READDIR        0x605f5d6du
+#define FW_NUTTX_CLOSEDIR       0x605f5d41u
 
 typedef void *(*fn_mp_open_t)(const char *stream_type);
 typedef int   (*fn_mp_close_t)(void *h, int pending_stop);
@@ -70,6 +90,8 @@ typedef int   (*fn_mp_prepare_t)(void *h, const char *url, const char *options);
 typedef int   (*fn_mp_simple_t)(void *h);
 typedef int   (*fn_mp_seek_t)(void *h, uint32_t msec);
 typedef int   (*fn_mp_get_u32_t)(void *h, uint32_t *out);
+typedef int   (*fn_mg_send_cmd_t)(const char *target, const char *cmd, const char *arg,
+                                  char *res, int res_len);
 typedef void *(*fn_wl_create_t)(const char *name);
 typedef void  (*fn_wl_op_t)(void *wl);
 typedef void *(*fn_nuttx_opendir_t)(const char *name);
@@ -84,6 +106,7 @@ struct o65m_dirent {
 enum {
     MP_VIEW_MAIN    = 0u,
     MP_VIEW_LIBRARY = 1u,
+    MP_VIEW_LYRICS  = 2u,
 };
 
 enum {
@@ -91,6 +114,13 @@ enum {
     MP_MODE_LOOP_ONE = 1u,
     MP_MODE_ONCE     = 2u,
     MP_MODE_COUNT    = 3u,
+};
+
+enum {
+    MP_ROUTE_NONE     = 0u,
+    MP_ROUTE_INMEDIA1 = 1u, /* amovie_async@InMedia1 -> Q8 af_volume -> VolMedia1 -> pcm0p */
+    MP_ROUTE_SPORT    = 2u, /* Sport (InSport)      -> Q8 af_volume -> VolSport  -> pcm0p */
+    MP_ROUTE_OFFLOAD  = 3u, /* Music (InMedia0)     -> compress0p (11-step DSP fallback)  */
 };
 
 enum {
@@ -109,38 +139,64 @@ enum {
     EV_OPEN_LIB    = 13u,
     EV_RESCAN_LIB  = 14u,
     EV_LIB_BACK    = 15u,
+    EV_OPEN_LYRICS = 16u,
+    EV_LYRICS_BACK = 17u,
     EV_TRACK_BASE  = 100u, /* 100 .. 100 + MP_MAX_TRACKS - 1 */
 };
 
-/* Exact IEEE-754 float32 bit patterns for 0.00..1.00 (101 steps, zero libgcc) */
-/* Calibrated 101-step perceptual volume table (0%=mute, 1%..100% -> 0.08..1.00f, zero PA dead zone) */
+/*
+ * Strictly monotonic 101-step perceptual Q8 gain table (0..256) matching
+ * `af_volume` (`precision=fixed`, `volume_i = (int)(vol * 256.0 + 0.5)`).
+ * Curve: q8[0]=0, q8[p]=round(2 + 254 * (p/100)^1.65) with strict monotonicity.
+ * Every `k_vol_101_f32[p]` is an exact binary IEEE-754 float32 (`q8[p]/256.0f`).
+ */
+static const uint16_t k_vol_101_q8[101] = {
+      0u,   2u,   3u,   4u,   5u,   6u,   7u,   8u,   9u,  10u,
+     11u,  12u,  13u,  14u,  15u,  16u,  17u,  18u,  19u,  20u,
+     21u,  22u,  23u,  24u,  26u,  28u,  30u,  31u,  33u,  35u,
+     37u,  39u,  41u,  43u,  45u,  47u,  49u,  51u,  53u,  56u,
+     58u,  60u,  63u,  65u,  68u,  70u,  73u,  75u,  78u,  80u,
+     83u,  86u,  88u,  91u,  94u,  97u, 100u, 102u, 105u, 108u,
+    111u, 114u, 117u, 121u, 124u, 127u, 130u, 133u, 136u, 140u,
+    143u, 146u, 150u, 153u, 157u, 160u, 164u, 167u, 171u, 174u,
+    178u, 181u, 185u, 189u, 192u, 196u, 200u, 204u, 208u, 212u,
+    215u, 219u, 223u, 227u, 231u, 235u, 239u, 244u, 248u, 252u,
+    256u,
+};
+
 static const uint32_t k_vol_101_f32[101] = {
-    0x00000000u, 0x3da3d70au, 0x3da7a697u, 0x3dad8dd7u, 0x3db4a201u,
-    0x3dbc9a31u, 0x3dc54ea7u, 0x3dcea5a0u, 0x3dd88ccau, 0x3de2f64fu,
-    0x3dedd74du, 0x3df926ebu, 0x3e026eeau, 0x3e087ae6u, 0x3e0eb4bfu,
-    0x3e151a1fu, 0x3e1ba8fau, 0x3e225f7du, 0x3e293c07u, 0x3e303d20u,
-    0x3e376172u, 0x3e3ea7c5u, 0x3e460efcu, 0x3e4d960fu, 0x3e553c0bu,
-    0x3e5d0010u, 0x3e64e14bu, 0x3e6cdef8u, 0x3e74f85fu, 0x3e7d2cd6u,
-    0x3e82bdddu, 0x3e86f238u, 0x3e8b3336u, 0x3e8f8092u, 0x3e93da0bu,
-    0x3e983f63u, 0x3e9cb061u, 0x3ea12ccdu, 0x3ea5b471u, 0x3eaa471au,
-    0x3eaee49au, 0x3eb38cc0u, 0x3eb83f60u, 0x3ebcfc50u, 0x3ec1c367u,
-    0x3ec6947cu, 0x3ecb6f6bu, 0x3ed0540fu, 0x3ed54244u, 0x3eda39e9u,
-    0x3edf3adcu, 0x3ee444fdu, 0x3ee9582fu, 0x3eee7454u, 0x3ef3994eu,
-    0x3ef8c702u, 0x3efdfd55u, 0x3f019e16u, 0x3f0441b8u, 0x3f06e983u,
-    0x3f09956bu, 0x3f0c4565u, 0x3f0ef966u, 0x3f11b162u, 0x3f146d4eu,
-    0x3f172d21u, 0x3f19f0d0u, 0x3f1cb851u, 0x3f1f839bu, 0x3f2252a3u,
-    0x3f252562u, 0x3f27fbceu, 0x3f2ad5ddu, 0x3f2db389u, 0x3f3094c7u,
-    0x3f337991u, 0x3f3661deu, 0x3f394da6u, 0x3f3c3ce1u, 0x3f3f2f89u,
-    0x3f422596u, 0x3f451f00u, 0x3f481bc2u, 0x3f4b1bd2u, 0x3f4e1f2cu,
-    0x3f5125c9u, 0x3f542fa1u, 0x3f573cafu, 0x3f5a4cedu, 0x3f5d6054u,
-    0x3f6076deu, 0x3f639085u, 0x3f66ad45u, 0x3f69cd16u, 0x3f6ceff4u,
-    0x3f7015d8u, 0x3f733ebfu, 0x3f766aa1u, 0x3f79997bu, 0x3f7ccb47u,
+    0x00000000u, 0x3c000000u, 0x3c400000u, 0x3c800000u, 0x3ca00000u,
+    0x3cc00000u, 0x3ce00000u, 0x3d000000u, 0x3d100000u, 0x3d200000u,
+    0x3d300000u, 0x3d400000u, 0x3d500000u, 0x3d600000u, 0x3d700000u,
+    0x3d800000u, 0x3d880000u, 0x3d900000u, 0x3d980000u, 0x3da00000u,
+    0x3da80000u, 0x3db00000u, 0x3db80000u, 0x3dc00000u, 0x3dd00000u,
+    0x3de00000u, 0x3df00000u, 0x3df80000u, 0x3e040000u, 0x3e0c0000u,
+    0x3e140000u, 0x3e1c0000u, 0x3e240000u, 0x3e2c0000u, 0x3e340000u,
+    0x3e3c0000u, 0x3e440000u, 0x3e4c0000u, 0x3e540000u, 0x3e600000u,
+    0x3e680000u, 0x3e700000u, 0x3e7c0000u, 0x3e820000u, 0x3e880000u,
+    0x3e8c0000u, 0x3e920000u, 0x3e960000u, 0x3e9c0000u, 0x3ea00000u,
+    0x3ea60000u, 0x3eac0000u, 0x3eb00000u, 0x3eb60000u, 0x3ebc0000u,
+    0x3ec20000u, 0x3ec80000u, 0x3ecc0000u, 0x3ed20000u, 0x3ed80000u,
+    0x3ede0000u, 0x3ee40000u, 0x3eea0000u, 0x3ef20000u, 0x3ef80000u,
+    0x3efe0000u, 0x3f020000u, 0x3f050000u, 0x3f080000u, 0x3f0c0000u,
+    0x3f0f0000u, 0x3f120000u, 0x3f160000u, 0x3f190000u, 0x3f1d0000u,
+    0x3f200000u, 0x3f240000u, 0x3f270000u, 0x3f2b0000u, 0x3f2e0000u,
+    0x3f320000u, 0x3f350000u, 0x3f390000u, 0x3f3d0000u, 0x3f400000u,
+    0x3f440000u, 0x3f480000u, 0x3f4c0000u, 0x3f500000u, 0x3f540000u,
+    0x3f570000u, 0x3f5b0000u, 0x3f5f0000u, 0x3f630000u, 0x3f670000u,
+    0x3f6b0000u, 0x3f6f0000u, 0x3f740000u, 0x3f780000u, 0x3f7c0000u,
     0x3f800000u,
 };
 
 struct mp_track {
     char name[MP_NAME_MAX];
     char path[MP_PATH_MAX];
+};
+
+struct mp_lrc_line {
+    uint32_t time_ms;
+    uint16_t off;
+    uint16_t len;
 };
 
 struct mp_cfg_disk {
@@ -151,6 +207,435 @@ struct mp_cfg_disk {
 };
 #define MP_CFG_MAGIC 0x4d503031u /* "MP01" */
 
+/* Standalone LRC state so host unit tests can compile & verify without firmware ABI */
+struct mp_lrc_state {
+    uint8_t  loaded;
+    uint8_t  _pad;
+    uint16_t count;
+    uint32_t pool_used;
+    int32_t  cur_idx;
+    struct mp_lrc_line lines[MP_LRC_MAX_LINES];
+    char     pool[MP_LRC_TEXT_POOL];
+};
+
+static struct mp_lrc_state s_lrc;
+static char s_lrc_read_buf[MP_LRC_READ_BUF];
+
+/* ---- Minimal freestanding string helpers (zero libc) ---- */
+
+static uint32_t mp_strlen(const char *s)
+{
+    uint32_t n = 0u;
+    if (s == 0) return 0u;
+    while (s[n] != '\0') n++;
+    return n;
+}
+
+static uint32_t mp_append_str(char *dst, uint32_t pos, uint32_t cap, const char *src)
+{
+    uint32_t i = 0u;
+    if (dst == 0 || src == 0 || pos >= cap) return pos;
+    while (src[i] != '\0' && pos + 1u < cap) {
+        dst[pos++] = src[i++];
+    }
+    dst[pos] = '\0';
+    return pos;
+}
+
+/*
+ * Append UTF-8 string into dst without splitting multi-byte codepoints.
+ * Leaves room for "..." when truncated to <= max_bytes.
+ */
+static uint32_t mp_append_utf8_trunc(char *dst, uint32_t pos, uint32_t cap,
+                                     const char *src, uint32_t src_len,
+                                     uint32_t max_bytes)
+{
+    uint32_t limit;
+    uint32_t take;
+    uint32_t i;
+    if (dst == 0 || src == 0 || pos >= cap) return pos;
+    if (cap - 1u <= pos) return pos;
+    limit = cap - 1u - pos;
+    if (max_bytes < limit) limit = max_bytes;
+    if (src_len <= limit) {
+        for (i = 0u; i < src_len; i++) {
+            dst[pos++] = src[i];
+        }
+        dst[pos] = '\0';
+        return pos;
+    }
+    if (limit <= 3u) {
+        for (i = 0u; i < limit; i++) {
+            dst[pos++] = '.';
+        }
+        dst[pos] = '\0';
+        return pos;
+    }
+    take = limit - 3u;
+    while (take > 0u && (((uint8_t)src[take] & 0xC0u) == 0x80u)) {
+        take--;
+    }
+    for (i = 0u; i < take; i++) {
+        dst[pos++] = src[i];
+    }
+    dst[pos++] = '.';
+    dst[pos++] = '.';
+    dst[pos++] = '.';
+    dst[pos] = '\0';
+    return pos;
+}
+
+static uint32_t mp_append_u32(char *dst, uint32_t pos, uint32_t cap, uint32_t val)
+{
+    char tmp[12];
+    uint32_t n = 0u;
+    if (val == 0u) return mp_append_str(dst, pos, cap, "0");
+    while (val > 0u && n < (uint32_t)sizeof(tmp)) {
+        tmp[n++] = (char)('0' + (val % 10u));
+        val /= 10u;
+    }
+    while (n > 0u && pos + 1u < cap) {
+        dst[pos++] = tmp[--n];
+    }
+    if (pos < cap) dst[pos] = '\0';
+    return pos;
+}
+
+static uint32_t mp_append_mmss(char *dst, uint32_t pos, uint32_t cap, uint32_t ms)
+{
+    uint32_t total_sec = ms / 1000u;
+    uint32_t m = total_sec / 60u;
+    uint32_t s = total_sec % 60u;
+    pos = mp_append_u32(dst, pos, cap, m);
+    pos = mp_append_str(dst, pos, cap, ":");
+    if (s < 10u) pos = mp_append_str(dst, pos, cap, "0");
+    return mp_append_u32(dst, pos, cap, s);
+}
+
+/* ---- Synced LRC lyrics parser (zero libc, zero malloc) ---- */
+
+static void mp_lrc_clear(void)
+{
+    s_lrc.loaded = 0u;
+    s_lrc.count = 0u;
+    s_lrc.pool_used = 0u;
+    s_lrc.cur_idx = -1;
+}
+
+static int mp_is_digit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static int mp_is_ws(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r';
+}
+
+static int mp_ascii_eq_ci_n(const char *a, const char *b, uint32_t n)
+{
+    uint32_t i;
+    for (i = 0u; i < n; i++) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb) return 0;
+    }
+    return 1;
+}
+
+/*
+ * Parse LRC timestamp payload inside `[...]`:
+ * supports `mm:ss`, `mm:ss.x`, `mm:ss.xx`, `mm:ss.xxx`, `mm:ss:xx`.
+ * Returns 1 and writes `*out_ms` on success.
+ */
+static int mp_lrc_parse_ts(const char *p, uint32_t len, uint32_t *out_ms)
+{
+    uint32_t i = 0u;
+    uint32_t mins = 0u;
+    uint32_t secs = 0u;
+    uint32_t frac_ms = 0u;
+    uint32_t digits = 0u;
+
+    while (i < len && mp_is_digit(p[i])) {
+        mins = mins * 10u + (uint32_t)(p[i] - '0');
+        digits++;
+        i++;
+    }
+    if (digits == 0u || i >= len || p[i] != ':') return 0;
+    i++;
+
+    digits = 0u;
+    while (i < len && mp_is_digit(p[i])) {
+        secs = secs * 10u + (uint32_t)(p[i] - '0');
+        digits++;
+        i++;
+    }
+    if (digits == 0u || secs >= 60u) return 0;
+
+    if (i < len && (p[i] == '.' || p[i] == ':')) {
+        uint32_t fdigits = 0u;
+        uint32_t scale = 100u;
+        i++;
+        while (i < len && mp_is_digit(p[i])) {
+            if (fdigits < 3u) {
+                frac_ms += (uint32_t)(p[i] - '0') * scale;
+                scale /= 10u;
+            }
+            fdigits++;
+            i++;
+        }
+        if (fdigits == 0u) return 0;
+    }
+
+    if (i != len) return 0;
+    *out_ms = (mins * 60u + secs) * 1000u + frac_ms;
+    return 1;
+}
+
+/* Parse signed decimal integer (for `[offset:±NNN]`). */
+static int mp_lrc_parse_offset(const char *p, uint32_t len, int32_t *out_ms)
+{
+    uint32_t i = 0u;
+    int neg = 0;
+    uint32_t val = 0u;
+    uint32_t digits = 0u;
+
+    while (i < len && mp_is_ws(p[i])) i++;
+    if (i < len && (p[i] == '-' || p[i] == '+')) {
+        neg = (p[i] == '-');
+        i++;
+    }
+    while (i < len && mp_is_digit(p[i])) {
+        if (val < 10000000u) {
+            val = val * 10u + (uint32_t)(p[i] - '0');
+        }
+        digits++;
+        i++;
+    }
+    while (i < len && mp_is_ws(p[i])) i++;
+    if (digits == 0u || i != len) return 0;
+    *out_ms = neg ? -(int32_t)val : (int32_t)val;
+    return 1;
+}
+
+/* Copy cleaned lyric line (stripping inline `<mm:ss.xx>` tags) into dst. */
+static uint32_t mp_lrc_clean_text(char *dst, uint32_t cap, const char *src, uint32_t len)
+{
+    uint32_t s = 0u;
+    uint32_t e = len;
+    uint32_t out = 0u;
+    uint32_t i;
+
+    while (s < e && mp_is_ws(src[s])) s++;
+    while (e > s && mp_is_ws(src[e - 1u])) e--;
+
+    for (i = s; i < e && out + 1u < cap; ) {
+        if (src[i] == '<' && i + 1u < e && mp_is_digit(src[i + 1u])) {
+            uint32_t j = i + 1u;
+            while (j < e && src[j] != '>' && (mp_is_digit(src[j]) || src[j] == ':' || src[j] == '.')) {
+                j++;
+            }
+            if (j < e && src[j] == '>') {
+                i = j + 1u;
+                continue;
+            }
+        }
+        dst[out++] = src[i++];
+    }
+
+    while (out > 0u && mp_is_ws(dst[out - 1u])) out--;
+    /* Ensure we never cut in the middle of a UTF-8 sequence if truncated */
+    if (i < e && out > 0u) {
+        while (out > 0u && (((uint8_t)dst[out] & 0xC0u) == 0x80u)) {
+            out--;
+        }
+    }
+    dst[out] = '\0';
+    return out;
+}
+
+/*
+ * Parse LRC buffer into `s_lrc`.
+ * Supports UTF-8 BOM, `[offset:±ms]`, metadata tags, multi-timestamp chorus lines,
+ * inline enhanced-LRC `<mm:ss.xx>` tags, and stable ascending timestamp sort.
+ * Standard LRC offset rule: positive `[offset:+500]` shifts lyric display 500 ms
+ * earlier (`effective_ms = max(0, raw_ms - offset_ms)`).
+ */
+static void mp_parse_lrc(const char *buf, uint32_t len)
+{
+    uint32_t pos = 0u;
+    int32_t offset_ms = 0;
+    uint32_t line_ts[MP_LRC_MULTI_TS];
+    char clean[MP_LRC_LINE_CAP];
+    uint32_t i;
+
+    mp_lrc_clear();
+    if (buf == 0 || len == 0u) return;
+
+    /* Strip UTF-8 BOM */
+    if (len >= 3u &&
+        (uint8_t)buf[0] == 0xEFu &&
+        (uint8_t)buf[1] == 0xBBu &&
+        (uint8_t)buf[2] == 0xBFu) {
+        pos = 3u;
+    }
+
+    while (pos < len) {
+        uint32_t line_start = pos;
+        uint32_t line_end = pos;
+        uint32_t p;
+        uint32_t ts_count = 0u;
+        uint32_t clean_len;
+        uint16_t pool_off;
+
+        while (line_end < len && buf[line_end] != '\n') line_end++;
+        pos = (line_end < len) ? (line_end + 1u) : line_end;
+
+        p = line_start;
+        while (p < line_end && mp_is_ws(buf[p])) p++;
+
+        while (p < line_end && buf[p] == '[') {
+            uint32_t close = p + 1u;
+            uint32_t tlen;
+            uint32_t ts_ms = 0u;
+            while (close < line_end && buf[close] != ']') close++;
+            if (close >= line_end) break;
+
+            tlen = close - (p + 1u);
+            if (tlen >= 7u && mp_ascii_eq_ci_n(buf + p + 1u, "offset:", 7u)) {
+                int32_t parsed_off = 0;
+                if (mp_lrc_parse_offset(buf + p + 8u, tlen - 7u, &parsed_off)) {
+                    offset_ms = parsed_off;
+                }
+            } else if (mp_lrc_parse_ts(buf + p + 1u, tlen, &ts_ms)) {
+                if (ts_count < MP_LRC_MULTI_TS) {
+                    line_ts[ts_count++] = ts_ms;
+                }
+            } else if ((tlen >= 3u && mp_ascii_eq_ci_n(buf + p + 1u, "ti:", 3u)) ||
+                       (tlen >= 3u && mp_ascii_eq_ci_n(buf + p + 1u, "ar:", 3u)) ||
+                       (tlen >= 3u && mp_ascii_eq_ci_n(buf + p + 1u, "al:", 3u)) ||
+                       (tlen >= 3u && mp_ascii_eq_ci_n(buf + p + 1u, "by:", 3u)) ||
+                       (tlen >= 3u && mp_ascii_eq_ci_n(buf + p + 1u, "re:", 3u)) ||
+                       (tlen >= 3u && mp_ascii_eq_ci_n(buf + p + 1u, "ve:", 3u))) {
+                /* Skip standard LRC metadata line */
+                ts_count = 0u;
+                p = line_end;
+                break;
+            } else {
+                /* Unknown bracket tag: stop parsing leading tags */
+                break;
+            }
+            p = close + 1u;
+        }
+
+        if (ts_count == 0u || p >= line_end) continue;
+        clean_len = mp_lrc_clean_text(clean, MP_LRC_LINE_CAP, buf + p, line_end - p);
+        if (clean_len == 0u) continue;
+        if (s_lrc.count >= MP_LRC_MAX_LINES) break;
+        if (s_lrc.pool_used + clean_len + 1u > MP_LRC_TEXT_POOL) continue;
+
+        pool_off = (uint16_t)s_lrc.pool_used;
+        for (i = 0u; i < clean_len; i++) {
+            s_lrc.pool[s_lrc.pool_used++] = clean[i];
+        }
+        s_lrc.pool[s_lrc.pool_used++] = '\0';
+
+        for (i = 0u; i < ts_count && s_lrc.count < MP_LRC_MAX_LINES; i++) {
+            int64_t adj = (int64_t)line_ts[i] - (int64_t)offset_ms;
+            if (adj < 0) adj = 0;
+            s_lrc.lines[s_lrc.count].time_ms = (uint32_t)adj;
+            s_lrc.lines[s_lrc.count].off = pool_off;
+            s_lrc.lines[s_lrc.count].len = (uint16_t)clean_len;
+            s_lrc.count++;
+        }
+    }
+
+    /* Stable insertion sort by timestamp ascending */
+    for (i = 1u; i < (uint32_t)s_lrc.count; i++) {
+        struct mp_lrc_line key = s_lrc.lines[i];
+        uint32_t j = i;
+        while (j > 0u && s_lrc.lines[j - 1u].time_ms > key.time_ms) {
+            s_lrc.lines[j] = s_lrc.lines[j - 1u];
+            j--;
+        }
+        s_lrc.lines[j] = key;
+    }
+
+    s_lrc.loaded = (s_lrc.count > 0u) ? 1u : 0u;
+    s_lrc.cur_idx = -1;
+}
+
+/* Return index of active lyric line for `pos_ms`, or -1 if none/before first timestamp. */
+static int32_t mp_lrc_find_index(uint32_t pos_ms)
+{
+    int32_t lo = 0;
+    int32_t hi = (int32_t)s_lrc.count - 1;
+    int32_t ans = -1;
+    if (s_lrc.count == 0u) return -1;
+    if (pos_ms < s_lrc.lines[0].time_ms) return -1;
+    while (lo <= hi) {
+        int32_t mid = lo + (hi - lo) / 2;
+        if (s_lrc.lines[mid].time_ms <= pos_ms) {
+            ans = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return ans;
+}
+
+static const char *mp_lrc_line_text(int32_t idx, uint32_t *out_len)
+{
+    if (idx < 0 || idx >= (int32_t)s_lrc.count) {
+        if (out_len != 0) *out_len = 0u;
+        return "";
+    }
+    if (out_len != 0) *out_len = (uint32_t)s_lrc.lines[idx].len;
+    return &s_lrc.pool[s_lrc.lines[idx].off];
+}
+
+/* Build `<stem>` and `<dir>` from a full track path (no libc). */
+static void mp_split_dir_stem(const char *path,
+                              char *dir_out, uint32_t dir_cap,
+                              char *stem_out, uint32_t stem_cap)
+{
+    uint32_t plen = mp_strlen(path);
+    int32_t last_slash = -1;
+    int32_t last_dot = -1;
+    uint32_t i;
+    uint32_t name_start;
+    uint32_t stem_end;
+    uint32_t dpos = 0u;
+    uint32_t spos = 0u;
+
+    for (i = 0u; i < plen; i++) {
+        if (path[i] == '/') last_slash = (int32_t)i;
+    }
+    if (last_slash >= 0) {
+        for (i = 0u; i < (uint32_t)last_slash && dpos + 1u < dir_cap; i++) {
+            dir_out[dpos++] = path[i];
+        }
+        name_start = (uint32_t)last_slash + 1u;
+    } else {
+        name_start = 0u;
+    }
+    dir_out[dpos] = '\0';
+
+    for (i = name_start; i < plen; i++) {
+        if (path[i] == '.') last_dot = (int32_t)i;
+    }
+    stem_end = (last_dot > (int32_t)name_start) ? (uint32_t)last_dot : plen;
+    for (i = name_start; i < stem_end && spos + 1u < stem_cap; i++) {
+        stem_out[spos++] = path[i];
+    }
+    stem_out[spos] = '\0';
+}
+
+#ifndef MP_HOST_TEST
+
 static struct {
     const struct canopus_context_v1 *ctx;
     struct canopus_ui_context_v1    *ui_ctx;
@@ -158,9 +643,10 @@ static struct {
     uint8_t  ui_open;
     uint8_t  ui_view;
 
-    /* Persistent mediad "Music" handle & wakelock */
+    /* Persistent mediad handle, route & wakelock */
     void    *mp;
     void    *wl;
+    uint8_t  route;
     uint8_t  wl_held;
     uint8_t  playing;
     uint8_t  paused;
@@ -176,6 +662,8 @@ static struct {
     int32_t  poll_timer_id;
     uint32_t last_pos_ms;
     uint32_t last_dur_ms;
+    uint32_t ui_last_sec;
+    uint32_t lrc_track_idx;
 
     /* Scanned track library */
     uint32_t track_count;
@@ -184,27 +672,24 @@ static struct {
     struct mp_track tracks[MP_MAX_TRACKS];
 
     /* Scratch buffers in .bss */
-    char     ui_status_buf[80];
+    char     ui_status_buf[88];
     char     ui_prog_buf[48];
     char     ui_vol_buf[48];
     char     ui_mode_buf[48];
     char     ui_lib_sub[48];
+    char     ui_lrc_sub[56];
+    char     ui_lrc_line_buf[96];
+    char     ui_lrc_hdr_buf[96];
+    char     ui_lrc_rows[5][96];
+    char     lrc_dir_buf[MP_PATH_MAX];
+    char     lrc_stem_buf[MP_NAME_MAX];
+    char     lrc_path_buf[MP_PATH_MAX];
     char     cmd_buf[128];
     char     resp_buf[460];
 } s_pl;
 
 static int32_t render_ui(const struct canopus_context_v1 *ctx,
                          struct canopus_ui_context_v1 *ui);
-
-/* ---- Minimal freestanding string helpers (zero libc) ---- */
-
-static uint32_t mp_strlen(const char *s)
-{
-    uint32_t n = 0u;
-    if (s == 0) return 0u;
-    while (s[n] != '\0') n++;
-    return n;
-}
 
 static int mp_streq(const char *a, const char *b)
 {
@@ -244,33 +729,6 @@ static int mp_ends_with_ci(const char *s, const char *sfx)
     return 1;
 }
 
-static uint32_t mp_append_str(char *dst, uint32_t pos, uint32_t cap, const char *src)
-{
-    uint32_t i = 0u;
-    if (dst == 0 || src == 0 || pos >= cap) return pos;
-    while (src[i] != '\0' && pos + 1u < cap) {
-        dst[pos++] = src[i++];
-    }
-    dst[pos] = '\0';
-    return pos;
-}
-
-static uint32_t mp_append_u32(char *dst, uint32_t pos, uint32_t cap, uint32_t val)
-{
-    char tmp[12];
-    uint32_t n = 0u;
-    if (val == 0u) return mp_append_str(dst, pos, cap, "0");
-    while (val > 0u && n < (uint32_t)sizeof(tmp)) {
-        tmp[n++] = (char)('0' + (val % 10u));
-        val /= 10u;
-    }
-    while (n > 0u && pos + 1u < cap) {
-        dst[pos++] = tmp[--n];
-    }
-    if (pos < cap) dst[pos] = '\0';
-    return pos;
-}
-
 static uint32_t mp_append_i32(char *dst, uint32_t pos, uint32_t cap, int32_t val)
 {
     if (val < 0) {
@@ -278,17 +736,6 @@ static uint32_t mp_append_i32(char *dst, uint32_t pos, uint32_t cap, int32_t val
         return mp_append_u32(dst, pos, cap, (uint32_t)(-(val + 1)) + 1u);
     }
     return mp_append_u32(dst, pos, cap, (uint32_t)val);
-}
-
-static uint32_t mp_append_mmss(char *dst, uint32_t pos, uint32_t cap, uint32_t ms)
-{
-    uint32_t total_sec = ms / 1000u;
-    uint32_t m = total_sec / 60u;
-    uint32_t s = total_sec % 60u;
-    pos = mp_append_u32(dst, pos, cap, m);
-    pos = mp_append_str(dst, pos, cap, ":");
-    if (s < 10u) pos = mp_append_str(dst, pos, cap, "0");
-    return mp_append_u32(dst, pos, cap, s);
 }
 
 static uint32_t mp_parse_u32(const char *s)
@@ -303,7 +750,27 @@ static uint32_t mp_parse_u32(const char *s)
     return v;
 }
 
-/* ---- Hard-float volume trampoline (zero libgcc) ---- */
+/* ---- Route & hard-float Q8 volume control ---- */
+
+static const char *mp_route_short(uint8_t route)
+{
+    switch (route) {
+    case MP_ROUTE_INMEDIA1: return "PCM256";
+    case MP_ROUTE_SPORT:    return "Sport256";
+    case MP_ROUTE_OFFLOAD:  return "Offload10";
+    default:                return "未连接";
+    }
+}
+
+static const char *mp_route_id(uint8_t route)
+{
+    switch (route) {
+    case MP_ROUTE_INMEDIA1: return "pcm256";
+    case MP_ROUTE_SPORT:    return "sport";
+    case MP_ROUTE_OFFLOAD:  return "offload";
+    default:                return "none";
+    }
+}
 
 static int call_mp_set_volume_bits(void *handle, uint32_t f32_bits)
 {
@@ -332,6 +799,22 @@ static int call_mp_set_volume_bits(void *handle, uint32_t f32_bits)
     return (int)(intptr_t)r0;
 }
 
+/*
+ * Set the downstream serial policy volume filter (`VolMedia1` / `VolSport`)
+ * temporarily to unity gain (`1.0`, 0 dB headroom) without altering persistent
+ * `persist.media.MediaVolume`, so `media_player_set_volume()` drives the full
+ * 256-step Q8 range on Filter #1 (`volume=precision=fixed`).
+ */
+static void mp_apply_unity_filter_gain(void)
+{
+    fn_mg_send_cmd_t fn_mg_cmd = (fn_mg_send_cmd_t)(uintptr_t)FW_MEDIA_GRAPH_SEND_CMD;
+    if (s_pl.route == MP_ROUTE_INMEDIA1) {
+        (void)fn_mg_cmd("VolMedia1", "volume", "1", 0, 0);
+    } else if (s_pl.route == MP_ROUTE_SPORT) {
+        (void)fn_mg_cmd("VolSport", "volume", "1", 0, 0);
+    }
+}
+
 static void mp_apply_volume(void)
 {
     int rc;
@@ -339,6 +822,85 @@ static void mp_apply_volume(void)
     if (s_pl.mp == 0) return;
     rc = call_mp_set_volume_bits(s_pl.mp, k_vol_101_f32[s_pl.vol_pct]);
     s_pl.vol_readback_pct = (rc == 0) ? (int32_t)s_pl.vol_pct : -1;
+}
+
+/* ---- Lyrics file loader ---- */
+
+static int mp_try_load_lrc_file(const struct canopus_context_v1 *ctx, const char *path)
+{
+    int32_t fd;
+    uint32_t total = 0u;
+    int32_t n;
+
+    if (ctx == 0 || ctx->fs == 0 || ctx->fs->open == 0 ||
+        ctx->fs->read == 0 || ctx->fs->close == 0) {
+        return 0;
+    }
+    fd = ctx->fs->open(ctx, path, CANOPUS_FS_READ);
+    if (fd < 0) return 0;
+
+    while (total + 1u < MP_LRC_READ_BUF) {
+        uint32_t want = MP_LRC_READ_BUF - 1u - total;
+        n = ctx->fs->read(ctx, fd, s_lrc_read_buf + total, want);
+        if (n <= 0) break;
+        total += (uint32_t)n;
+    }
+    (void)ctx->fs->close(ctx, fd);
+    if (total == 0u) return 0;
+
+    s_lrc_read_buf[total] = '\0';
+    mp_parse_lrc(s_lrc_read_buf, total);
+    return (s_lrc.count > 0u) ? 1 : 0;
+}
+
+static void mp_load_lyrics_for_index(const struct canopus_context_v1 *ctx, uint32_t idx)
+{
+    uint32_t p;
+    if (idx >= s_pl.track_count) {
+        mp_lrc_clear();
+        s_pl.lrc_track_idx = 0xFFFFFFFFu;
+        return;
+    }
+    mp_lrc_clear();
+    s_pl.lrc_track_idx = idx;
+    if (ctx == 0) return;
+
+    mp_split_dir_stem(s_pl.tracks[idx].path,
+                      s_pl.lrc_dir_buf, (uint32_t)sizeof(s_pl.lrc_dir_buf),
+                      s_pl.lrc_stem_buf, (uint32_t)sizeof(s_pl.lrc_stem_buf));
+    if (s_pl.lrc_stem_buf[0] == '\0') return;
+
+    /* 1. <dir>/<stem>.lrc */
+    if (s_pl.lrc_dir_buf[0] != '\0') {
+        s_pl.lrc_path_buf[0] = '\0';
+        p = mp_append_str(s_pl.lrc_path_buf, 0u, sizeof(s_pl.lrc_path_buf), s_pl.lrc_dir_buf);
+        p = mp_append_str(s_pl.lrc_path_buf, p, sizeof(s_pl.lrc_path_buf), "/");
+        p = mp_append_str(s_pl.lrc_path_buf, p, sizeof(s_pl.lrc_path_buf), s_pl.lrc_stem_buf);
+        (void)mp_append_str(s_pl.lrc_path_buf, p, sizeof(s_pl.lrc_path_buf), ".lrc");
+        if (mp_try_load_lrc_file(ctx, s_pl.lrc_path_buf)) return;
+
+        /* 2. <dir>/<stem>.LRC */
+        s_pl.lrc_path_buf[0] = '\0';
+        p = mp_append_str(s_pl.lrc_path_buf, 0u, sizeof(s_pl.lrc_path_buf), s_pl.lrc_dir_buf);
+        p = mp_append_str(s_pl.lrc_path_buf, p, sizeof(s_pl.lrc_path_buf), "/");
+        p = mp_append_str(s_pl.lrc_path_buf, p, sizeof(s_pl.lrc_path_buf), s_pl.lrc_stem_buf);
+        (void)mp_append_str(s_pl.lrc_path_buf, p, sizeof(s_pl.lrc_path_buf), ".LRC");
+        if (mp_try_load_lrc_file(ctx, s_pl.lrc_path_buf)) return;
+    }
+
+    /* 3. /data/lyrics/<stem>.lrc */
+    s_pl.lrc_path_buf[0] = '\0';
+    p = mp_append_str(s_pl.lrc_path_buf, 0u, sizeof(s_pl.lrc_path_buf), "/data/lyrics/");
+    p = mp_append_str(s_pl.lrc_path_buf, p, sizeof(s_pl.lrc_path_buf), s_pl.lrc_stem_buf);
+    (void)mp_append_str(s_pl.lrc_path_buf, p, sizeof(s_pl.lrc_path_buf), ".lrc");
+    if (mp_try_load_lrc_file(ctx, s_pl.lrc_path_buf)) return;
+
+    /* 4. /data/<stem>.lrc */
+    s_pl.lrc_path_buf[0] = '\0';
+    p = mp_append_str(s_pl.lrc_path_buf, 0u, sizeof(s_pl.lrc_path_buf), "/data/");
+    p = mp_append_str(s_pl.lrc_path_buf, p, sizeof(s_pl.lrc_path_buf), s_pl.lrc_stem_buf);
+    (void)mp_append_str(s_pl.lrc_path_buf, p, sizeof(s_pl.lrc_path_buf), ".lrc");
+    (void)mp_try_load_lrc_file(ctx, s_pl.lrc_path_buf);
 }
 
 /* ---- Persistent config ---- */
@@ -441,6 +1003,7 @@ static void mp_scan_library(void)
 {
     s_pl.track_count = 0u;
     s_pl.has_user_tracks = 0u;
+    s_pl.lrc_track_idx = 0xFFFFFFFFu;
 
     /* 1. User music directories first */
     mp_scan_dir("/data/music", 1);
@@ -453,6 +1016,7 @@ static void mp_scan_library(void)
 
     if (s_pl.track_count == 0u) {
         s_pl.cur_index = 0u;
+        mp_lrc_clear();
     } else if (s_pl.cur_index >= s_pl.track_count) {
         s_pl.cur_index = 0u;
     }
@@ -489,11 +1053,14 @@ static void mp_stop_and_close(void)
         (void)fn_close(s_pl.mp, 0);
         s_pl.mp = 0;
     }
+    s_pl.route = MP_ROUTE_NONE;
     s_pl.playing = 0u;
     s_pl.paused = 0u;
     s_pl.need_auto_next = 0u;
     s_pl.last_pos_ms = 0u;
     s_pl.last_dur_ms = 0u;
+    s_pl.ui_last_sec = 0xFFFFFFFFu;
+    s_lrc.cur_idx = -1;
     mp_release_wakelock();
 }
 
@@ -513,13 +1080,34 @@ static int mp_ensure_handle(void)
             s_pl.paused = 0u;
             s_pl.last_pos_ms = 0u;
             s_pl.last_dur_ms = 0u;
+            s_pl.ui_last_sec = 0xFFFFFFFFu;
             return 0;
         }
         mp_stop_and_close();
     }
 
-    s_pl.mp = fn_open("Music");
-    if (s_pl.mp == 0) return -10;
+    /*
+     * Bypass `Music` -> `InMedia0` (`/dev/audio/compress0p`, 11-step DSP volume).
+     * Direct filter open picks `InMedia1` -> `af_volume` (256-step Q8 software gain).
+     */
+    s_pl.mp = fn_open("amovie_async@InMedia1");
+    if (s_pl.mp != 0) {
+        s_pl.route = MP_ROUTE_INMEDIA1;
+    } else {
+        s_pl.mp = fn_open("Sport");
+        if (s_pl.mp != 0) {
+            s_pl.route = MP_ROUTE_SPORT;
+        } else {
+            s_pl.mp = fn_open("Music");
+            if (s_pl.mp != 0) {
+                s_pl.route = MP_ROUTE_OFFLOAD;
+            }
+        }
+    }
+    if (s_pl.mp == 0) {
+        s_pl.route = MP_ROUTE_NONE;
+        return -10;
+    }
     (void)fn_cb(s_pl.mp, &s_pl, on_media_event);
     return 0;
 }
@@ -531,9 +1119,11 @@ static void mp_poll_progress(void)
     if (s_pl.mp == 0) return;
     if (s_pl.playing || s_pl.paused) {
         fn_mp_get_u32_t fn_pos = (fn_mp_get_u32_t)(uintptr_t)FW_MP_GET_POS;
-        fn_mp_get_u32_t fn_dur = (fn_mp_get_u32_t)(uintptr_t)FW_MP_GET_DUR;
         if (fn_pos(s_pl.mp, &pos_ms) == 0) s_pl.last_pos_ms = pos_ms;
-        if (fn_dur(s_pl.mp, &dur_ms) == 0) s_pl.last_dur_ms = dur_ms;
+        if (s_pl.last_dur_ms == 0u) {
+            fn_mp_get_u32_t fn_dur = (fn_mp_get_u32_t)(uintptr_t)FW_MP_GET_DUR;
+            if (fn_dur(s_pl.mp, &dur_ms) == 0) s_pl.last_dur_ms = dur_ms;
+        }
     }
 }
 
@@ -551,6 +1141,8 @@ static int mp_play_index(uint32_t idx)
     idx = idx % s_pl.track_count;
     s_pl.cur_index = idx;
     s_pl.need_auto_next = 0u;
+
+    mp_load_lyrics_for_index(s_pl.ctx, idx);
 
     mp_hold_wakelock();
     rc = mp_ensure_handle();
@@ -578,6 +1170,7 @@ static int mp_play_index(uint32_t idx)
         }
     }
 
+    mp_apply_unity_filter_gain();
     mp_apply_volume();
     rc = fn_start(s_pl.mp);
     s_pl.last_rc = rc;
@@ -591,6 +1184,8 @@ static int mp_play_index(uint32_t idx)
     s_pl.paused = 0u;
     s_pl.last_pos_ms = 0u;
     s_pl.last_dur_ms = 0u;
+    s_pl.ui_last_sec = 0u;
+    s_lrc.cur_idx = mp_lrc_find_index(0u);
     return 0;
 }
 
@@ -611,6 +1206,8 @@ static void mp_toggle_play_pause(void)
     } else if (s_pl.mp != 0 && s_pl.paused) {
         fn_mp_simple_t fn_start = (fn_mp_simple_t)(uintptr_t)FW_MP_START;
         mp_hold_wakelock();
+        mp_apply_unity_filter_gain();
+        mp_apply_volume();
         s_pl.last_rc = fn_start(s_pl.mp);
         if (s_pl.last_rc == 0) {
             s_pl.paused = 0u;
@@ -637,6 +1234,8 @@ static void mp_seek_delta(int32_t delta_ms)
     s_pl.last_rc = fn_seek(s_pl.mp, (uint32_t)target);
     if (s_pl.last_rc == 0) {
         s_pl.last_pos_ms = (uint32_t)target;
+        s_pl.ui_last_sec = s_pl.last_pos_ms / 1000u;
+        s_lrc.cur_idx = mp_lrc_find_index(s_pl.last_pos_ms);
     }
 }
 
@@ -647,7 +1246,7 @@ static void mp_refresh_ui_if_open(void)
     }
 }
 
-/* ---- Background timer for safe auto-next outside mediad callback thread ---- */
+/* ---- Background timer: auto-next always, live lyric/pos poll ONLY when UI open ---- */
 
 static void mp_on_poll_tick(const struct canopus_context_v1 *ctx,
                             int32_t timer_id, void *user_data)
@@ -656,23 +1255,47 @@ static void mp_on_poll_tick(const struct canopus_context_v1 *ctx,
     (void)timer_id;
     (void)user_data;
 
-    if (!s_pl.need_auto_next) return;
-    s_pl.need_auto_next = 0u;
-
-    if (s_pl.track_count == 0u) {
-        mp_release_wakelock();
+    if (s_pl.need_auto_next) {
+        s_pl.need_auto_next = 0u;
+        if (s_pl.track_count == 0u) {
+            mp_release_wakelock();
+            mp_refresh_ui_if_open();
+            return;
+        }
+        if (s_pl.play_mode == MP_MODE_LOOP_ONE) {
+            (void)mp_play_index(s_pl.cur_index);
+        } else if (s_pl.play_mode == MP_MODE_LOOP_ALL) {
+            (void)mp_play_index((s_pl.cur_index + 1u) % s_pl.track_count);
+        } else {
+            mp_release_wakelock();
+        }
         mp_refresh_ui_if_open();
         return;
     }
 
-    if (s_pl.play_mode == MP_MODE_LOOP_ONE) {
-        (void)mp_play_index(s_pl.cur_index);
-    } else if (s_pl.play_mode == MP_MODE_LOOP_ALL) {
-        (void)mp_play_index((s_pl.cur_index + 1u) % s_pl.track_count);
-    } else {
-        mp_release_wakelock();
+    /* Zero mediad polling / UI redraw when closed or paused */
+    if (!s_pl.ui_open || !s_pl.playing) return;
+
+    mp_poll_progress();
+    {
+        int32_t new_lrc = mp_lrc_find_index(s_pl.last_pos_ms);
+        uint32_t new_sec = s_pl.last_pos_ms / 1000u;
+        if (s_pl.ui_view == MP_VIEW_LYRICS) {
+            if (new_lrc != s_lrc.cur_idx || new_sec != s_pl.ui_last_sec) {
+                s_lrc.cur_idx = new_lrc;
+                s_pl.ui_last_sec = new_sec;
+                mp_refresh_ui_if_open();
+            }
+        } else if (s_pl.ui_view == MP_VIEW_MAIN) {
+            if (new_lrc != s_lrc.cur_idx ||
+                (s_pl.ui_last_sec == 0xFFFFFFFFu) ||
+                (new_sec / 2u) != (s_pl.ui_last_sec / 2u)) {
+                s_lrc.cur_idx = new_lrc;
+                s_pl.ui_last_sec = new_sec;
+                mp_refresh_ui_if_open();
+            }
+        }
     }
-    mp_refresh_ui_if_open();
 }
 
 static void mp_start_poll_timer(const struct canopus_context_v1 *ctx)
@@ -797,6 +1420,27 @@ static void mp_on_connect_msg(const struct canopus_context_v1 *ctx,
         mp_stop_and_close();
         mp_send_text(ctx, "OK STOPPED");
         mp_refresh_ui_if_open();
+    } else if (mp_streq(s_pl.cmd_buf, "LYRIC")) {
+        if (s_lrc.count == 0u) {
+            mp_send_text(ctx, "LYRIC NONE");
+        } else {
+            uint32_t pos = 0u;
+            uint32_t lyr_len = 0u;
+            int32_t cur = mp_lrc_find_index(s_pl.last_pos_ms);
+            s_lrc.cur_idx = cur;
+            s_pl.resp_buf[0] = '\0';
+            pos = mp_append_str(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), "LYRIC ");
+            pos = mp_append_i32(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), cur);
+            pos = mp_append_str(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), "/");
+            pos = mp_append_u32(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), (uint32_t)s_lrc.count);
+            if (cur >= 0) {
+                const char *txt = mp_lrc_line_text(cur, &lyr_len);
+                pos = mp_append_str(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), " ");
+                (void)mp_append_utf8_trunc(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf),
+                                           txt, lyr_len, 120u);
+            }
+            mp_send_text(ctx, s_pl.resp_buf);
+        }
     } else if (mp_streq(s_pl.cmd_buf, "STATUS")) {
         uint32_t pos = 0u;
         const char *st = s_pl.playing ? "playing" : (s_pl.paused ? "paused" : "stopped");
@@ -809,8 +1453,14 @@ static void mp_on_connect_msg(const struct canopus_context_v1 *ctx,
         pos = mp_append_u32(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), s_pl.track_count);
         pos = mp_append_str(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), " vol=");
         pos = mp_append_u32(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), s_pl.vol_pct);
+        pos = mp_append_str(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), " q8=");
+        pos = mp_append_u32(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), (uint32_t)k_vol_101_q8[s_pl.vol_pct]);
         pos = mp_append_str(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), " mode=");
         pos = mp_append_u32(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), s_pl.play_mode);
+        pos = mp_append_str(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), " route=");
+        pos = mp_append_str(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), mp_route_id(s_pl.route));
+        pos = mp_append_str(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), " lrc=");
+        pos = mp_append_u32(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), (uint32_t)s_lrc.count);
         if (s_pl.track_count > 0u) {
             pos = mp_append_str(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf), " ");
             (void)mp_append_str(s_pl.resp_buf, pos, (uint32_t)sizeof(s_pl.resp_buf),
@@ -852,19 +1502,169 @@ static int32_t add_action(const struct canopus_context_v1 *ctx, struct canopus_u
     return ctx->ui->action_row(tree, key, &props);
 }
 
+static int32_t add_text(const struct canopus_context_v1 *ctx, struct canopus_ui_tree_v1 *tree,
+                        uint32_t key, const char *text, uint32_t style)
+{
+    if (ctx->ui->text != 0) {
+        struct canopus_ui_text_props_v1 props = {
+            sizeof(props), text, mp_strlen(text), style
+        };
+        return ctx->ui->text(tree, key, &props);
+    }
+    return add_status(ctx, tree, key,
+                      (style == CANOPUS_UI_TEXT_TITLE) ? "▶" : " ", text);
+}
+
+static void mp_format_main_lyric(void)
+{
+    s_pl.ui_lrc_line_buf[0] = '\0';
+    if (s_lrc.count == 0u) {
+        (void)mp_append_str(s_pl.ui_lrc_line_buf, 0u, sizeof(s_pl.ui_lrc_line_buf),
+                            "未找到同名 .lrc");
+        return;
+    }
+    if (s_lrc.cur_idx < 0) {
+        (void)mp_append_str(s_pl.ui_lrc_line_buf, 0u, sizeof(s_pl.ui_lrc_line_buf),
+                            "♪ ...");
+        return;
+    }
+    {
+        uint32_t lyr_len = 0u;
+        const char *txt = mp_lrc_line_text(s_lrc.cur_idx, &lyr_len);
+        (void)mp_append_utf8_trunc(s_pl.ui_lrc_line_buf, 0u, sizeof(s_pl.ui_lrc_line_buf),
+                                   txt, lyr_len, 84u);
+    }
+}
+
+static int32_t render_lyrics_ui(const struct canopus_context_v1 *ctx,
+                                struct canopus_ui_context_v1 *ui)
+{
+    struct canopus_ui_tree_v1 *tree = 0;
+    uint32_t pos = 0u;
+    uint8_t has_tracks = (s_pl.track_count > 0u) ? 1u : 0u;
+    int32_t rc;
+    int32_t i;
+
+    s_pl.ui_lrc_hdr_buf[0] = '\0';
+    if (has_tracks) {
+        pos = mp_append_utf8_trunc(s_pl.ui_lrc_hdr_buf, 0u, sizeof(s_pl.ui_lrc_hdr_buf),
+                                   s_pl.tracks[s_pl.cur_index].name,
+                                   mp_strlen(s_pl.tracks[s_pl.cur_index].name), 48u);
+    } else {
+        pos = mp_append_str(s_pl.ui_lrc_hdr_buf, 0u, sizeof(s_pl.ui_lrc_hdr_buf), "无音频");
+    }
+    pos = mp_append_str(s_pl.ui_lrc_hdr_buf, pos, sizeof(s_pl.ui_lrc_hdr_buf), " · ");
+    pos = mp_append_mmss(s_pl.ui_lrc_hdr_buf, pos, sizeof(s_pl.ui_lrc_hdr_buf), s_pl.last_pos_ms);
+    pos = mp_append_str(s_pl.ui_lrc_hdr_buf, pos, sizeof(s_pl.ui_lrc_hdr_buf), "/");
+    (void)mp_append_mmss(s_pl.ui_lrc_hdr_buf, pos, sizeof(s_pl.ui_lrc_hdr_buf), s_pl.last_dur_ms);
+
+    rc = ctx->ui->tree_begin(ui, &tree);
+    if (rc != CANOPUS_UI_OK || tree == 0) return rc;
+
+    {
+        struct canopus_ui_navigation_page_props_v1 page = {
+            sizeof(page), "同步歌词", mp_strlen("同步歌词")
+        };
+        rc = ctx->ui->navigation_page(tree, 2u, &page);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_section_props_v1 sec = {
+            sizeof(sec), s_pl.ui_lrc_hdr_buf, mp_strlen(s_pl.ui_lrc_hdr_buf)
+        };
+        rc = ctx->ui->section(tree, 60u, &sec);
+    }
+
+    if (rc == CANOPUS_UI_OK) {
+        if (s_lrc.count == 0u) {
+            rc = add_text(ctx, tree, 61u, "未找到同名 .lrc 歌词文件", CANOPUS_UI_TEXT_TITLE);
+            if (rc == CANOPUS_UI_OK) {
+                rc = add_text(ctx, tree, 62u,
+                              "支持位置: /data/music/<歌名>.lrc 或 /data/lyrics/<歌名>.lrc",
+                              CANOPUS_UI_TEXT_DESCRIPTION);
+            }
+        } else {
+            int32_t cur = s_lrc.cur_idx;
+            int32_t start = (cur < 0) ? 0 : (cur - 1);
+            if (start < 0) start = 0;
+            if (cur < 0) {
+                rc = add_text(ctx, tree, 61u, "♪ 等待歌词...", CANOPUS_UI_TEXT_TITLE);
+                for (i = 0; i < 4 && (start + i) < (int32_t)s_lrc.count && rc == CANOPUS_UI_OK; i++) {
+                    uint32_t lyr_len = 0u;
+                    const char *txt = mp_lrc_line_text(start + i, &lyr_len);
+                    s_pl.ui_lrc_rows[i][0] = '\0';
+                    (void)mp_append_utf8_trunc(s_pl.ui_lrc_rows[i], 0u,
+                                               sizeof(s_pl.ui_lrc_rows[i]), txt, lyr_len, 84u);
+                    rc = add_text(ctx, tree, 62u + (uint32_t)i, s_pl.ui_lrc_rows[i],
+                                  CANOPUS_UI_TEXT_DESCRIPTION);
+                }
+            } else {
+                for (i = 0; i < 5 && (start + i) < (int32_t)s_lrc.count && rc == CANOPUS_UI_OK; i++) {
+                    int32_t idx = start + i;
+                    uint32_t lyr_len = 0u;
+                    uint32_t rp = 0u;
+                    const char *txt = mp_lrc_line_text(idx, &lyr_len);
+                    s_pl.ui_lrc_rows[i][0] = '\0';
+                    if (idx == cur) {
+                        rp = mp_append_str(s_pl.ui_lrc_rows[i], 0u,
+                                           sizeof(s_pl.ui_lrc_rows[i]), "▶ ");
+                    }
+                    (void)mp_append_utf8_trunc(s_pl.ui_lrc_rows[i], rp,
+                                               sizeof(s_pl.ui_lrc_rows[i]), txt, lyr_len, 80u);
+                    rc = add_text(ctx, tree, 61u + (uint32_t)i, s_pl.ui_lrc_rows[i],
+                                  (idx == cur) ? CANOPUS_UI_TEXT_TITLE : CANOPUS_UI_TEXT_DESCRIPTION);
+                }
+            }
+        }
+    }
+    if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
+
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_section_props_v1 sec = {
+            sizeof(sec), "播放控制", mp_strlen("播放控制")
+        };
+        rc = ctx->ui->section(tree, 70u, &sec);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = add_action(ctx, tree, 71u,
+                        s_pl.playing ? "暂停播放" : (s_pl.paused ? "继续播放" : "开始播放"),
+                        "扬声器播放 / 暂停", EV_PLAY_PAUSE, has_tracks);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = add_action(ctx, tree, 72u, "下一曲", "切换下一首音频", EV_NEXT, has_tracks);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = add_action(ctx, tree, 73u, "上一曲", "切换上一首音频", EV_PREV, has_tracks);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = add_action(ctx, tree, 74u, "返回播放器", "回到控制主页", EV_LYRICS_BACK, 1u);
+    }
+    if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
+    if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
+
+    if (rc != CANOPUS_UI_OK) {
+        ctx->ui->tree_abort(tree);
+        return rc;
+    }
+    return ctx->ui->tree_commit(tree);
+}
+
 static int32_t render_library_ui(const struct canopus_context_v1 *ctx,
                                  struct canopus_ui_context_v1 *ui)
 {
     struct canopus_ui_tree_v1 *tree = 0;
     uint32_t i;
+    uint32_t show_count = s_pl.track_count;
     int32_t rc = ctx->ui->tree_begin(ui, &tree);
     if (rc != CANOPUS_UI_OK || tree == 0) return rc;
+
+    /* Respect CANOPUS_UI_MAX_NODES=32: page(1) + section(1) + 2 actions + <=28 tracks */
+    if (show_count > 28u) show_count = 28u;
 
     {
         struct canopus_ui_navigation_page_props_v1 page = {
             sizeof(page), "本地曲库", mp_strlen("本地曲库")
         };
-        rc = ctx->ui->navigation_page(tree, 1u, &page);
+        rc = ctx->ui->navigation_page(tree, 3u, &page);
     }
     if (rc == CANOPUS_UI_OK) {
         const char *sec_title = s_pl.has_user_tracks
@@ -882,7 +1682,7 @@ static int32_t render_library_ui(const struct canopus_context_v1 *ctx,
     if (rc == CANOPUS_UI_OK) {
         rc = add_action(ctx, tree, 52u, "返回播放器", "回到控制主页", EV_LIB_BACK, 1u);
     }
-    for (i = 0u; i < s_pl.track_count && rc == CANOPUS_UI_OK; i++) {
+    for (i = 0u; i < show_count && rc == CANOPUS_UI_OK; i++) {
         const char *sub = (i == s_pl.cur_index && (s_pl.playing || s_pl.paused))
             ? (s_pl.playing ? "正在播放" : "已暂停")
             : s_pl.tracks[i].path;
@@ -913,6 +1713,9 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
     if (s_pl.ui_view == MP_VIEW_LIBRARY) {
         return render_library_ui(ctx, ui);
     }
+    if (s_pl.ui_view == MP_VIEW_LYRICS) {
+        return render_lyrics_ui(ctx, ui);
+    }
 
     s_pl.ui_status_buf[0] = '\0';
     pos = 0u;
@@ -925,6 +1728,11 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
     }
     pos = mp_append_str(s_pl.ui_status_buf, pos, sizeof(s_pl.ui_status_buf),
                         mp_mode_label(s_pl.play_mode));
+    if (s_pl.route != MP_ROUTE_NONE) {
+        pos = mp_append_str(s_pl.ui_status_buf, pos, sizeof(s_pl.ui_status_buf), " · ");
+        pos = mp_append_str(s_pl.ui_status_buf, pos, sizeof(s_pl.ui_status_buf),
+                            mp_route_short(s_pl.route));
+    }
     if (s_pl.last_rc < 0) {
         pos = mp_append_str(s_pl.ui_status_buf, pos, sizeof(s_pl.ui_status_buf), " rc=");
         (void)mp_append_i32(s_pl.ui_status_buf, pos, sizeof(s_pl.ui_status_buf), s_pl.last_rc);
@@ -946,12 +1754,12 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
     s_pl.ui_vol_buf[0] = '\0';
     pos = 0u;
     pos = mp_append_u32(s_pl.ui_vol_buf, pos, sizeof(s_pl.ui_vol_buf), s_pl.vol_pct);
-    pos = mp_append_str(s_pl.ui_vol_buf, pos, sizeof(s_pl.ui_vol_buf), "%");
-    if (s_pl.vol_readback_pct >= 0) {
-        pos = mp_append_str(s_pl.ui_vol_buf, pos, sizeof(s_pl.ui_vol_buf), " (读回 ");
-        pos = mp_append_i32(s_pl.ui_vol_buf, pos, sizeof(s_pl.ui_vol_buf), s_pl.vol_readback_pct);
-        (void)mp_append_str(s_pl.ui_vol_buf, pos, sizeof(s_pl.ui_vol_buf), "%)");
-    }
+    pos = mp_append_str(s_pl.ui_vol_buf, pos, sizeof(s_pl.ui_vol_buf), "% (Q8 ");
+    pos = mp_append_u32(s_pl.ui_vol_buf, pos, sizeof(s_pl.ui_vol_buf),
+                        (uint32_t)k_vol_101_q8[s_pl.vol_pct]);
+    (void)mp_append_str(s_pl.ui_vol_buf, pos, sizeof(s_pl.ui_vol_buf), "/256)");
+
+    mp_format_main_lyric();
 
     s_pl.ui_mode_buf[0] = '\0';
     pos = mp_append_str(s_pl.ui_mode_buf, 0u, sizeof(s_pl.ui_mode_buf), "当前: ");
@@ -965,9 +1773,20 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
     (void)mp_append_str(s_pl.ui_lib_sub, pos, sizeof(s_pl.ui_lib_sub),
                         s_pl.has_user_tracks ? " 首本地歌曲" : " 首系统示例");
 
+    s_pl.ui_lrc_sub[0] = '\0';
+    if (s_lrc.count > 0u) {
+        pos = mp_append_str(s_pl.ui_lrc_sub, 0u, sizeof(s_pl.ui_lrc_sub), "共 ");
+        pos = mp_append_u32(s_pl.ui_lrc_sub, pos, sizeof(s_pl.ui_lrc_sub), (uint32_t)s_lrc.count);
+        (void)mp_append_str(s_pl.ui_lrc_sub, pos, sizeof(s_pl.ui_lrc_sub), " 句 (点此查看)");
+    } else {
+        (void)mp_append_str(s_pl.ui_lrc_sub, 0u, sizeof(s_pl.ui_lrc_sub),
+                            "放同名 .lrc 到 /data/music");
+    }
+
     rc = ctx->ui->tree_begin(ui, &tree);
     if (rc != CANOPUS_UI_OK || tree == 0) return rc;
 
+    /* 22 nodes total (strictly <= CANOPUS_UI_MAX_NODES=32) */
     {
         struct canopus_ui_navigation_page_props_v1 page = {
             sizeof(page), "音乐播放器", mp_strlen("音乐播放器")
@@ -976,7 +1795,7 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
     }
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_section_props_v1 sec = {
-            sizeof(sec), "扬声器 Music 直通", mp_strlen("扬声器 Music 直通")
+            sizeof(sec), "扬声器 · 256 档无极精调", mp_strlen("扬声器 · 256 档无极精调")
         };
         rc = ctx->ui->section(tree, 2u, &sec);
     }
@@ -984,6 +1803,7 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
     if (rc == CANOPUS_UI_OK) rc = add_status(ctx, tree, 4u, "播放状态", s_pl.ui_status_buf);
     if (rc == CANOPUS_UI_OK) rc = add_status(ctx, tree, 5u, "播放进度", s_pl.ui_prog_buf);
     if (rc == CANOPUS_UI_OK) rc = add_status(ctx, tree, 6u, "100档音量", s_pl.ui_vol_buf);
+    if (rc == CANOPUS_UI_OK) rc = add_status(ctx, tree, 7u, "实时歌词", s_pl.ui_lrc_line_buf);
     if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
 
     if (rc == CANOPUS_UI_OK) {
@@ -998,40 +1818,43 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
                         "扬声器播放 / 暂停", EV_PLAY_PAUSE, has_tracks);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 12u, "下一曲", "切换下一首音频", EV_NEXT, has_tracks);
+        rc = add_action(ctx, tree, 12u, "同步歌词", s_pl.ui_lrc_sub, EV_OPEN_LYRICS, 1u);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 13u, "上一曲", "切换上一首音频", EV_PREV, has_tracks);
+        rc = add_action(ctx, tree, 13u, "下一曲", "切换下一首音频", EV_NEXT, has_tracks);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 14u, "选歌 / 曲库列表", s_pl.ui_lib_sub, EV_OPEN_LIB, 1u);
+        rc = add_action(ctx, tree, 14u, "上一曲", "切换上一首音频", EV_PREV, has_tracks);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 15u, "快进 +15 秒", "跳转进度", EV_SEEK_FWD, can_seek);
+        rc = add_action(ctx, tree, 15u, "选歌 / 曲库列表", s_pl.ui_lib_sub, EV_OPEN_LIB, 1u);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 16u, "快退 -15 秒", "回退进度", EV_SEEK_BACK, can_seek);
+        rc = add_action(ctx, tree, 16u, "快进 +15 秒", "跳转进度", EV_SEEK_FWD, can_seek);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 17u, "播放模式", s_pl.ui_mode_buf, EV_CYCLE_MODE, 1u);
+        rc = add_action(ctx, tree, 17u, "快退 -15 秒", "回退进度", EV_SEEK_BACK, can_seek);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 18u, "音量 +1% (精调)", "100 档连续浮点", EV_VOL_UP1, 1u);
+        rc = add_action(ctx, tree, 18u, "播放模式", s_pl.ui_mode_buf, EV_CYCLE_MODE, 1u);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 19u, "音量 -1% (精调)", "100 档连续浮点", EV_VOL_DOWN1, 1u);
+        rc = add_action(ctx, tree, 19u, "音量 +1% (精调)", "逐级 Q8 增益", EV_VOL_UP1, 1u);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 20u, "音量 +10%", "快速调大", EV_VOL_UP10, 1u);
+        rc = add_action(ctx, tree, 20u, "音量 -1% (精调)", "逐级 Q8 增益", EV_VOL_DOWN1, 1u);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 21u, "音量 -10%", "快速调小", EV_VOL_DOWN10, 1u);
+        rc = add_action(ctx, tree, 21u, "音量 +10%", "快速调大", EV_VOL_UP10, 1u);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 22u, "刷新播放进度", "手动读取当前时间", EV_REFRESH_POS, can_seek);
+        rc = add_action(ctx, tree, 22u, "音量 -10%", "快速调小", EV_VOL_DOWN10, 1u);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 23u, "停止并释放", "关闭扬声器会话", EV_STOP, 1u);
+        rc = add_action(ctx, tree, 23u, "刷新播放进度", "读取当前时间", EV_REFRESH_POS, can_seek);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = add_action(ctx, tree, 24u, "停止并释放", "关闭扬声器会话", EV_STOP, 1u);
     }
     if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
     if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
@@ -1051,8 +1874,17 @@ static int32_t ui_on_open(const struct canopus_context_v1 *ctx,
     s_pl.ui_ctx = ui;
     s_pl.ui_open = 1u;
     s_pl.ui_view = MP_VIEW_MAIN;
+    s_pl.ui_last_sec = 0xFFFFFFFFu;
     if (s_pl.track_count == 0u) {
         mp_scan_library();
+    }
+    if (s_pl.track_count > 0u && s_pl.lrc_track_idx != s_pl.cur_index) {
+        mp_load_lyrics_for_index(ctx, s_pl.cur_index);
+    }
+    if (s_pl.playing || s_pl.paused) {
+        mp_poll_progress();
+        s_lrc.cur_idx = mp_lrc_find_index(s_pl.last_pos_ms);
+        s_pl.ui_last_sec = s_pl.last_pos_ms / 1000u;
     }
     return render_ui(ctx, ui);
 }
@@ -1136,6 +1968,8 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
         break;
     case EV_REFRESH_POS:
         mp_poll_progress();
+        s_lrc.cur_idx = mp_lrc_find_index(s_pl.last_pos_ms);
+        s_pl.ui_last_sec = s_pl.last_pos_ms / 1000u;
         break;
     case EV_OPEN_LIB:
         mp_scan_library();
@@ -1143,9 +1977,24 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
         break;
     case EV_RESCAN_LIB:
         mp_scan_library();
+        if (s_pl.track_count > 0u) {
+            mp_load_lyrics_for_index(ctx, s_pl.cur_index);
+        }
         break;
     case EV_LIB_BACK:
+    case EV_LYRICS_BACK:
         s_pl.ui_view = MP_VIEW_MAIN;
+        break;
+    case EV_OPEN_LYRICS:
+        if (s_pl.track_count > 0u && s_pl.lrc_track_idx != s_pl.cur_index) {
+            mp_load_lyrics_for_index(ctx, s_pl.cur_index);
+        }
+        if (s_pl.playing || s_pl.paused) {
+            mp_poll_progress();
+            s_lrc.cur_idx = mp_lrc_find_index(s_pl.last_pos_ms);
+            s_pl.ui_last_sec = s_pl.last_pos_ms / 1000u;
+        }
+        s_pl.ui_view = MP_VIEW_LYRICS;
         break;
     default:
         return CANOPUS_UI_ERR_ARGUMENT;
@@ -1158,7 +2007,7 @@ static int32_t ui_on_back(const struct canopus_context_v1 *ctx,
                           struct canopus_ui_context_v1 *ui, void *user_data)
 {
     (void)user_data;
-    if (s_pl.ui_view == MP_VIEW_LIBRARY) {
+    if (s_pl.ui_view == MP_VIEW_LIBRARY || s_pl.ui_view == MP_VIEW_LYRICS) {
         s_pl.ui_view = MP_VIEW_MAIN;
         (void)render_ui(ctx, ui);
         return 0;
@@ -1197,6 +2046,8 @@ static int32_t mod_prepare(const struct canopus_context_v1 *ctx)
         s_pl.vol_readback_pct = -1;
         s_pl.play_mode = MP_MODE_LOOP_ALL;
         s_pl.poll_timer_id = -1;
+        s_pl.ui_last_sec = 0xFFFFFFFFu;
+        s_pl.lrc_track_idx = 0xFFFFFFFFu;
         s_pl.inited = 1u;
     }
     s_pl.ctx = ctx;
@@ -1261,3 +2112,5 @@ static const struct canopus_module_descriptor_v1 s_descriptor = {
 };
 
 CANOPUS_MODULE_ENTRY(s_descriptor)
+
+#endif /* !MP_HOST_TEST */
