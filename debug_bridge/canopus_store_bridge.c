@@ -132,6 +132,8 @@ struct screen_ev_s {
 #define OTA_MAX_BYTES     (25u * 1024u * 1024u)
 #define FW_VERSION_PATH   "/quickapp/.fw_version"
 #define FW_ROM_REV_PATH   "/quickapp/.rom_rev"
+#define PREINSTALL_MANIFEST_PATH  "/quickapp/preinstall_modules.txt"
+#define PREINSTALL_SEEDED_DB_PATH "/data/canopus/preinstall_seeded.db"
 
 #define MAX_TRACKED       32
 #define COPY_BUF_SIZE     8192
@@ -143,6 +145,7 @@ struct installed_rec {
 };
 
 static struct installed_rec g_installed[MAX_TRACKED];
+static struct installed_rec g_seeded[MAX_TRACKED];
 static uint8_t g_copy_buf[COPY_BUF_SIZE];
 static uint8_t g_tar_hdr[512];
 static uint8_t g_req_buf[CPC2_HEADER_SIZE + 128];
@@ -1617,8 +1620,10 @@ static void finish_install_cpc2(const char *id, const char *ver, const char *src
     }
     (void)prune_missing_installed();
 
-    /* Free staged package/bundle */
-    unlink(src_path);
+    /* Free staged package/bundle (skip for read-only ROMFS preinstalled packages) */
+    if (src_path && src_path[0]) {
+        unlink(src_path);
+    }
 
     record_installed(id, ver);
     save_installed_db();
@@ -2148,6 +2153,175 @@ static void process_install_cmd(void) {
     finish_install_cpc2(id, ver, src_path);
 }
 
+static int find_seeded_idx(const char *id) {
+    for (int i = 0; i < MAX_TRACKED; i++) {
+        if (g_seeded[i].used && c_streq(g_seeded[i].id, id)) return i;
+    }
+    return -1;
+}
+
+static void record_seeded(const char *id, const char *ver) {
+    int idx = find_seeded_idx(id);
+    if (idx < 0) {
+        for (int i = 0; i < MAX_TRACKED; i++) {
+            if (!g_seeded[i].used) { idx = i; break; }
+        }
+    }
+    if (idx < 0) return;
+    g_seeded[idx].used = 1;
+    c_strcpy_n(g_seeded[idx].id, sizeof(g_seeded[idx].id), id);
+    c_strcpy_n(g_seeded[idx].ver, sizeof(g_seeded[idx].ver), ver);
+}
+
+static void load_seeded_db(void) {
+    for (int i = 0; i < MAX_TRACKED; i++) g_seeded[i].used = 0;
+    int fd = open(PREINSTALL_SEEDED_DB_PATH, O_RDONLY, NULL);
+    if (fd < 0) return;
+    int n = read(fd, g_db_buf, sizeof(g_db_buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    g_db_buf[n] = '\0';
+
+    const char *cur = g_db_buf;
+    while (*cur) {
+        char id[32];
+        char ver[24];
+        next_token(&cur, id, sizeof(id));
+        if (!id[0]) break;
+        next_token(&cur, ver, sizeof(ver));
+        if (!ver[0]) break;
+        if (is_safe_id(id) && is_safe_ver(ver)) {
+            record_seeded(id, ver);
+        }
+    }
+}
+
+static void save_seeded_db(void) {
+    uint32_t p = 0;
+    uint32_t cap = sizeof(g_db_buf);
+    g_db_buf[0] = '\0';
+    for (int i = 0; i < MAX_TRACKED; i++) {
+        if (!g_seeded[i].used) continue;
+        p = append_str(g_db_buf, p, cap, g_seeded[i].id);
+        p = append_str(g_db_buf, p, cap, " ");
+        p = append_str(g_db_buf, p, cap, g_seeded[i].ver);
+        p = append_str(g_db_buf, p, cap, "\n");
+    }
+    ensure_inbox_dirs();
+    uint32_t mode = 0666u;
+    int fd = open(PREINSTALL_SEEDED_DB_PATH, O_WRONLY | O_CREAT | O_TRUNC, &mode);
+    if (fd >= 0) {
+        if (p > 0) write(fd, g_db_buf, p);
+        close(fd);
+    }
+}
+
+static int is_safe_romfs_pkg_path(const char *s) {
+    static const char prefix[] = "/quickapp/";
+    uint32_t plen = 10u;
+    uint32_t n = c_strlen(s);
+    if (n <= plen + 8u || n >= 160u) return 0;
+    for (uint32_t i = 0; i < plen; i++) {
+        if (s[i] != prefix[i]) return 0;
+    }
+    return is_safe_filename(s + plen);
+}
+
+/* One-time out-of-the-box seeding for ROMFS-bundled Canopus modules listed in
+ * /quickapp/preinstall_modules.txt (`<id> <version> /quickapp/preinstall_<id>.canopus`).
+ * Respects subsequent user uninstalls/updates via /data/canopus/preinstall_seeded.db. */
+static void install_preinstalled_modules(void) {
+    int fd = open(PREINSTALL_MANIFEST_PATH, O_RDONLY, NULL);
+    if (fd < 0) return;
+
+    char manifest[2048];
+    int n = read(fd, manifest, sizeof(manifest) - 1u);
+    close(fd);
+    if (n <= 0) return;
+    manifest[n] = '\0';
+
+    load_seeded_db();
+    int seeded_dirty = 0;
+
+    const char *cur = manifest;
+    while (*cur) {
+        char id[32];
+        char ver[24];
+        char pkg_path[160];
+
+        next_token(&cur, id, sizeof(id));
+        if (!id[0]) break;
+        if (id[0] == '#') {
+            while (*cur && *cur != '\n') cur++;
+            continue;
+        }
+        next_token(&cur, ver, sizeof(ver));
+        next_token(&cur, pkg_path, sizeof(pkg_path));
+        if (!ver[0] || !pkg_path[0]) break;
+
+        if (!is_safe_id(id) || !is_safe_ver(ver) || !is_safe_romfs_pkg_path(pkg_path)) {
+            log_str("store_bridge: preinstall skip invalid entry ");
+            log_str(id);
+            log_str("\n");
+            continue;
+        }
+
+        if (find_seeded_idx(id) >= 0) {
+            continue;
+        }
+
+        if (module_exists_on_disk(id)) {
+            log_str("store_bridge: preinstall already present ");
+            log_str(id);
+            log_str("\n");
+            record_seeded(id, ver);
+            seeded_dirty = 1;
+            continue;
+        }
+
+        char ko_path[192];
+        char cmi_path[192];
+        uint32_t p = 0;
+        p = append_str(ko_path, p, sizeof(ko_path), INBOX_DIR);
+        p = append_str(ko_path, p, sizeof(ko_path), id);
+        append_str(ko_path, p, sizeof(ko_path), ".ko.next");
+
+        p = 0;
+        p = append_str(cmi_path, p, sizeof(cmi_path), INBOX_DIR);
+        p = append_str(cmi_path, p, sizeof(cmi_path), id);
+        append_str(cmi_path, p, sizeof(cmi_path), ".cmi.next");
+
+        log_str("store_bridge: preinstalling ");
+        log_str(id);
+        log_str(" ");
+        log_str(ver);
+        log_str("\n");
+
+        g_request_id[0] = 0;
+        g_supervisor_error = g_activation_error = g_module_state = g_module_version = 0;
+        g_module_flags = 0u;
+
+        ensure_inbox_dirs();
+        int ext_rc = extract_canopus_pkg(pkg_path, id, ko_path, cmi_path);
+        if (ext_rc < 0) {
+            log_str("store_bridge: preinstall unpack failed rc=");
+            log_int(ext_rc);
+            log_str("\n");
+            continue;
+        }
+
+        finish_install_cpc2(id, ver, NULL);
+        if (find_installed_idx(id) >= 0) {
+            record_seeded(id, ver);
+            seeded_dirty = 1;
+        }
+    }
+
+    if (seeded_dirty) {
+        save_seeded_db();
+    }
+}
+
 static void drain_screen_ev(int fd, int *screen_on) {
     struct screen_ev_s ev;
     for (int i = 0; i < 8; i++) {
@@ -2172,7 +2346,8 @@ int main(void) {
     migrate_from_status_json();
     (void)prune_missing_installed();
     save_installed_db();
-    log_str("store_bridge: v1.3.0 ready (persistent DB + probe + disable/remove)\n");
+    install_preinstalled_modules();
+    log_str("store_bridge: v1.4.0 ready (persistent DB + preinstall + probe + disable/remove)\n");
     write_status_json("", "", 1, 0, "ready");
 
     int fd_screen = open(SCREEN_TOPIC, O_RDONLY | O_NONBLOCK, NULL);

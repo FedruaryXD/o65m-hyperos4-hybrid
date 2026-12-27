@@ -490,7 +490,7 @@ def render_release_notes(
 ### 中文下载指南（精简为 2 款 HyperOS 4 杂交固件）
 
 - 两款固件均默认内置 **HyperOS 4 全套视听与原生 App 资源 + 低功耗 HRV（`hrv_daemon.wasm` + `HRV监测` 快应用）+ 完整 GNSS/GPS 修复（零值过滤 + 海拔刷新 + EPO 修复）+ Canopus 插件商店 + 精简预装**。
-- **绝大多数用户直接选**：`3.110.078_o65m_os4.zip`（100% 原厂调频、无调试后门，eSIM 与续航最稳）。
+- **绝大多数用户直接选**：`3.110.078_o65m_os4.zip`（100% 原厂调频、无调试后门，已开箱内置**模块商店快应用 + `o65m_core` + `video_player` 后端**，eSIM 与续航最稳）。
 - **首次安装、跨档、来源版本未列出或不确定当前分区内容**时，请直接刷入目标档全量包。
 - **商店精简与资产收口**：`vglite_demo` 已正式下架（由 `o65m_core` 内置矢量动效演示替代）；原 9 个底层开发运行时文件已合并为单个 **`o65m_dev_runtime.zip`**。
 
@@ -504,7 +504,7 @@ def render_release_notes(
 
 | 全量固件包 | 同档增量包（需核对代码和资源基线） | 核心特性与定位 | 适合人群 |
 | :--- | :--- | :--- | :--- |
-| `3.110.078_o65m_os4.zip` | {slim_label('os4')} | 原厂调频与 16ms 触控 / 无调试后门 / **26 枚 HyperOS 4 液态玻璃控制中心瓦片 + 829 枚零解压热图标 + 255KB 字体缓存 + 深度续航治理（AP 深睡解锁 + `offline_log`/DVFS/RIL 日志静音）** | **公开主力版（90% 用户推荐）**：最稳最省电且极致流畅 |
+| `3.110.078_o65m_os4.zip` | {slim_label('os4')} | 原厂调频与 16ms 触控 / 无调试后门 / **26 枚 HyperOS 4 液态玻璃控制中心瓦片 + 829 枚零解压热图标 + 255KB 字体缓存 + 深度续航治理（AP 深睡解锁 + `offline_log`/DVFS/RIL 日志静音） + 开箱内置模块商店快应用 & `o65m_core` / `video_player` 后端** | **公开主力版（90% 用户推荐）**：最稳最省电且极致流畅 |
 | `3.110.078_o65m_os4_private.zip` | {slim_label('os4_private')} | 主力版全部特性 + **Tileview 零透明混合 + 激进遥测裁剪** + `boot.sh` 调试钩子 + 骑行心率广播（亮屏调频改由商店 `cpu_freq v2.0.0` 按需开启） | **极客满血版**：兼顾续航、流畅与调试能力 |
 
 #### 2. Canopus 模块商店（推荐：表端一键下载、校验并安装插件）
@@ -549,7 +549,7 @@ docker pull ghcr.io/xxvinciaxx/redmiwatch5-hrv-server:latest
 
 ### Firmware Variants (2 HyperOS 4 Hybrid Builds — Former Lab Merged)
 Both variants include HyperOS 4 hybrid assets (829 zero-decompression hot-UI/widget icons + 255KB FreeType cache + built-in 2.97 MiB OS 4 `breath.res`), built-in low-power HRV, full GNSS/GPS fixes, Canopus plugin runtime, and debloating:
-- `3.110.078_o65m_os4.zip`{slim_label('os4', ' + ')} — Primary daily driver (stock CPU frequency & 16ms touch poll, no debug hook, 255KB FT cache, 829 uncompressed hot icons, AP deep-sleep & kmsg/offline_log/DVFS/RIL power optimization)
+- `3.110.078_o65m_os4.zip`{slim_label('os4', ' + ')} — Primary daily driver (stock CPU frequency & 16ms touch poll, no debug hook, 255KB FT cache, 829 uncompressed hot icons, AP deep-sleep & kmsg/offline_log/DVFS/RIL power optimization, preinstalled Canopus Store QuickApp + `o65m_core` & `video_player` modules)
 - `3.110.078_o65m_os4_private.zip`{slim_label('os4_private', ' + ')} — Power-user full-featured build (tileview opa skip, telemetry removal, `boot.sh` debug hook, cycling HR broadcast; stock 16ms touch poll & full low-power suite; optional wake boost via standalone `cpu_freq v2.0.0`)
 
 ### Canopus Modules Included

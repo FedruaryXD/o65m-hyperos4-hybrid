@@ -831,6 +831,7 @@ pub struct RomfsTransformOptions {
     pub canopus_i18n_path: Option<PathBuf>,
     pub canopus_init_wasm_path: Option<PathBuf>,
     pub canopus_store_bridge_wasm_path: Option<PathBuf>,
+    pub preinstall_modules: Vec<PathBuf>,
     pub fw_tag: Option<String>,
     pub fw_variant: Option<String>,
     pub prune_orphans: bool,
@@ -851,11 +852,44 @@ impl Default for RomfsTransformOptions {
             canopus_i18n_path: None,
             canopus_init_wasm_path: None,
             canopus_store_bridge_wasm_path: None,
+            preinstall_modules: Vec::new(),
             fw_tag: None,
             fw_variant: None,
             prune_orphans: true,
         }
     }
+}
+
+fn parse_preinstall_module_filename(path: &Path) -> Result<(String, String)> {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("Invalid preinstall module path: {}", path.display()))?;
+    let stem = fname.strip_suffix(".canopus").ok_or_else(|| {
+        anyhow!(
+            "Preinstall module must end with .canopus: {}",
+            path.display()
+        )
+    })?;
+    let (id, ver) = stem.rsplit_once('-').ok_or_else(|| {
+        anyhow!(
+            "Preinstall module filename must be <id>-<version>.canopus: {fname}"
+        )
+    })?;
+    let valid_id = !id.is_empty()
+        && id.len() <= 31
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let valid_ver = !ver.is_empty()
+        && ver.len() <= 23
+        && ver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
+    if !valid_id || !valid_ver {
+        bail!("Invalid module id or version in preinstall filename: {fname}");
+    }
+    Ok((id.to_string(), ver.to_string()))
 }
 
 pub fn transform_quickapp_romfs(
@@ -1155,6 +1189,40 @@ pub fn transform_quickapp_romfs(
         }
     }
 
+    if !opts.preinstall_modules.is_empty() {
+        if opts.canopus_supervisor_path.is_none() || opts.canopus_store_bridge_wasm_path.is_none() {
+            bail!("preinstall_modules requires canopus_supervisor_path and canopus_store_bridge_wasm_path");
+        }
+        let mut manifest_lines = String::new();
+        let mut seen_ids = HashSet::new();
+        for mod_path in &opts.preinstall_modules {
+            let (id, ver) = parse_preinstall_module_filename(mod_path)?;
+            if !seen_ids.insert(id.clone()) {
+                bail!("Duplicate preinstall module id: {id}");
+            }
+            let pkg_data = fs::read(mod_path)?;
+            if pkg_data.len() < 512 {
+                bail!(
+                    "Invalid .canopus package (too small: {} B): {}",
+                    pkg_data.len(),
+                    mod_path.display()
+                );
+            }
+            let romfs_name = format!("preinstall_{id}.canopus");
+            let len = pkg_data.len();
+            root.set_file(&romfs_name, pkg_data, false);
+            manifest_lines.push_str(&format!("{id} {ver} /quickapp/{romfs_name}\n"));
+            notes.push(format!(
+                "  + Embedded preinstall Canopus module: {id} v{ver} -> /quickapp/{romfs_name} ({len} B)"
+            ));
+        }
+        let mlen = manifest_lines.len();
+        root.set_file("preinstall_modules.txt", manifest_lines.into_bytes(), false);
+        notes.push(format!(
+            "  + Generated /quickapp/preinstall_modules.txt ({mlen} B)"
+        ));
+    }
+
     if opts.ui_boost_wasm_path.is_some()
         || opts.hrv_daemon_wasm_path.is_some()
         || opts.canopus_supervisor_path.is_some()
@@ -1172,6 +1240,7 @@ pub fn transform_quickapp_romfs(
                 "canopus_i18n.bin",
                 "cpc_boot_init.wasm",
                 "canopus_store_bridge.wasm",
+                "preinstall_modules.txt",
             ] {
                 if let Some(f) = root.get_file(name) {
                     rev_inputs.push((name, f.data.clone()));
@@ -1386,5 +1455,21 @@ mod tests {
             b"tag=v2.1.10\nvariant=os4\n"
         );
         assert_eq!(parsed_root.get_file(".rom_rev").unwrap().data, rev_before);
+    }
+
+    #[test]
+    fn test_parse_preinstall_module_filename() {
+        let (id, ver) =
+            parse_preinstall_module_filename(Path::new("/tmp/o65m_core-1.5.7.canopus")).unwrap();
+        assert_eq!(id, "o65m_core");
+        assert_eq!(ver, "1.5.7");
+
+        let (id2, ver2) =
+            parse_preinstall_module_filename(Path::new("video_player-2.2.0.canopus")).unwrap();
+        assert_eq!(id2, "video_player");
+        assert_eq!(ver2, "2.2.0");
+
+        assert!(parse_preinstall_module_filename(Path::new("bad_name.zip")).is_err());
+        assert!(parse_preinstall_module_filename(Path::new("no_version.canopus")).is_err());
     }
 }

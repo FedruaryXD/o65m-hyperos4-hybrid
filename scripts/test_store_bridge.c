@@ -741,6 +741,78 @@ static void test_activation_diagnostics(void) {
     truncated_query = 0;
 }
 
+
+static void test_preinstalled_modules(void) {
+    reset_vfs();
+    mass_mode = 1;
+    disk[0] = disk[1] = disk[2] = disk[3] = NULL;
+    for (int i = 0; i < MAX_TRACKED; ++i) {
+        g_installed[i].used = 0;
+        g_seeded[i].used = 0;
+    }
+
+    /* Put two valid .canopus TAR packages and the ROMFS manifest in VFS */
+    const char *manifest =
+        "# preinstalled modules\n"
+        "o65m_core 1.5.7 /quickapp/preinstall_o65m_core.canopus\n"
+        "video_player 2.2.0 /quickapp/preinstall_video_player.canopus\n";
+    int m_idx = 0;
+    vfiles[m_idx].used = 1;
+    c_strcpy_n(vfiles[m_idx].path, sizeof(vfiles[m_idx].path), PREINSTALL_MANIFEST_PATH);
+    vfiles[m_idx].len = (uint32_t)strlen(manifest);
+    memcpy(vfiles[m_idx].data, manifest, vfiles[m_idx].len);
+
+    uint8_t pkg_tar[2560];
+    memset(pkg_tar, 0, sizeof(pkg_tar));
+    strcpy((char *)pkg_tar, TAR_ELF_PATH);
+    strcpy((char *)pkg_tar + 1024, TAR_CMI_PATH);
+    pkg_tar[124] = pkg_tar[1024 + 124] = '1';
+
+    vfiles[1].used = 1;
+    c_strcpy_n(vfiles[1].path, sizeof(vfiles[1].path), "/quickapp/preinstall_o65m_core.canopus");
+    vfiles[1].len = sizeof(pkg_tar);
+    memcpy(vfiles[1].data, pkg_tar, sizeof(pkg_tar));
+
+    vfiles[2].used = 1;
+    c_strcpy_n(vfiles[2].path, sizeof(vfiles[2].path), "/quickapp/preinstall_video_player.canopus");
+    vfiles[2].len = sizeof(pkg_tar);
+    memcpy(vfiles[2].data, pkg_tar, sizeof(pkg_tar));
+
+    /* 1) First boot: o65m_core fresh install, video_player already on disk (not clobbered) */
+    disk[0] = INBOX_DIR "video_player.ko";
+    disk[1] = INBOX_DIR "video_player.cmi";
+    results[CMD_INSTALL] = RESULT_COMPLETED;
+    results[CMD_ENABLE] = RESULT_COMPLETED;
+    results[CMD_ACTIVATE] = RESULT_COMPLETED;
+    results[CMD_NATIVE_STAGE] = RESULT_COMPLETED;
+    command_count = 0;
+    install_preinstalled_modules();
+
+    assert(find_installed_idx("o65m_core") >= 0);
+    assert(c_streq(g_installed[find_installed_idx("o65m_core")].ver, "1.5.7"));
+    /* video_player was already on disk -> marked seeded without running CMD_INSTALL */
+    assert(find_installed_idx("video_player") < 0);
+    assert(find_seeded_idx("o65m_core") >= 0);
+    assert(find_seeded_idx("video_player") >= 0);
+    /* Must never attempt to unlink read-only /quickapp/ packages */
+    assert(!was_unlinked("/quickapp/preinstall_o65m_core.canopus"));
+    assert(!was_unlinked("/quickapp/preinstall_video_player.canopus"));
+    int sidx = find_vfile(PREINSTALL_SEEDED_DB_PATH);
+    assert(sidx >= 0);
+    assert(strstr((const char *)vfiles[sidx].data, "o65m_core 1.5.7"));
+    assert(strstr((const char *)vfiles[sidx].data, "video_player 2.2.0"));
+
+    /* 2) Second boot after user uninstalls o65m_core: must NOT force-reinstall */
+    g_installed[find_installed_idx("o65m_core")].used = 0;
+    disk[0] = disk[1] = NULL;
+    command_count = 0;
+    install_preinstalled_modules();
+    assert(command_count == 0);
+    assert(find_installed_idx("o65m_core") < 0);
+
+    mass_mode = 0;
+}
+
 int main(void) {
     const char *ko[] = {INBOX_DIR "motion_vg.ko", INBOX_DIR "motion_vg.ko.b", INBOX_DIR "motion_vg.ko.c"};
     const char *cmi[] = {INBOX_DIR "motion_vg.cmi", INBOX_DIR "motion_vg.cmi.b", INBOX_DIR "motion_vg.cmi.c"};
@@ -802,6 +874,7 @@ int main(void) {
     test_mass_install();
     test_ota_stage_and_clear();
     test_activation_diagnostics();
+    test_preinstalled_modules();
     printf("test_store_bridge: all tests passed\n");
     return 0;
 }

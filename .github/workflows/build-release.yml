@@ -87,6 +87,18 @@ jobs:
           name: hrv-quickapp-rpk
           path: in_rpk
 
+      - name: Download built Canopus Store RPK
+        uses: actions/download-artifact@v7
+        with:
+          name: canopus-store-rpk
+          path: in_store_rpk
+
+      - name: Download built Canopus modules
+        uses: actions/download-artifact@v7
+        with:
+          name: canopus-modules
+          path: in_canopus_modules
+
       - name: Fetch stock 3.110.078.zip
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -138,10 +150,19 @@ jobs:
       - name: Patch & repack 2 HyperOS 4 base firmware variants in parallel + cycling watchface
         run: |
           RPK_FILE=$(ls in_rpk/*.rpk | head -n 1)
+          STORE_RPK_FILE=$(ls in_store_rpk/*.rpk | head -n 1)
+          O65M_CORE_PKG=$(ls in_canopus_modules/o65m_core-*.canopus | head -n 1)
+          VIDEO_PLAYER_PKG=$(ls in_canopus_modules/video_player-*.canopus | head -n 1)
+          test -f "$STORE_RPK_FILE"
+          test -f "$O65M_CORE_PKG"
+          test -f "$VIDEO_PLAYER_PKG"
           tools/o65m-pack/target/release/o65m-pack build-all \
             3.110.078.zip \
             -o out \
             --rpk "$RPK_FILE" \
+            --store-rpk "$STORE_RPK_FILE" \
+            --preinstall-module "$O65M_CORE_PKG" \
+            --preinstall-module "$VIDEO_PLAYER_PKG" \
             --hrv-daemon out/hrv_daemon.wasm \
             --canopus-supervisor out_canopus_supervisor/canopus_supervisor.elf \
             --canopus-icon canopus/manager_icon.bin \
@@ -222,32 +243,20 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: Stage in-place firmware, watchface & HRV RPK for release
+      - name: Stage in-place firmware, watchface, QuickApps & Canopus modules for release
         if: env.TAG != ''
         run: |
           mkdir -p release_assets
           mv out/* release_assets/
           cp in_rpk/*.rpk release_assets/
-
-      - name: Download Canopus Store RPK artifact
-        if: env.TAG != ''
-        uses: actions/download-artifact@v7
-        with:
-          name: canopus-store-rpk
-          path: release_assets
+          cp in_store_rpk/*.rpk release_assets/
+          cp in_canopus_modules/*.canopus release_assets/
 
       - name: Download Debug Bridge RPK artifact
         if: env.TAG != ''
         uses: actions/download-artifact@v7
         with:
           name: debug-quickapp-rpk
-          path: release_assets
-
-      - name: Download Canopus module artifact
-        if: env.TAG != ''
-        uses: actions/download-artifact@v7
-        with:
-          name: canopus-modules
           path: release_assets
 
       - name: Bundle dev runtime archive & verify Canopus modules
