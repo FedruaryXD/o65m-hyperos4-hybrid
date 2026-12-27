@@ -145,6 +145,9 @@
 #ifndef FW_MEDIA_GET_VOLUME
 #define FW_MEDIA_GET_VOLUME            0x609f9b15u /* Pure RAM read *(uint8_t *)(0x61b89da0+0x380) */
 #endif
+#ifndef FW_MEDIA_GRAPH_SEND_CMD
+#define FW_MEDIA_GRAPH_SEND_CMD        0x60d8f39du /* media_graph_send_command(target, cmd, arg, res, res_len) */
+#endif
 #ifndef FW_SYS_STATE_GET
 #define FW_SYS_STATE_GET               0x60b52d4du /* sys_state_get(uint8_t out[8], uint32_t key): key 4 = mute (2=muted) */
 #endif
@@ -187,6 +190,8 @@ typedef uint32_t (*fn_lv_indev_get_gesture_dir_t)(const void *);
 typedef int     (*fn_open_page_t)(void *);
 typedef int32_t (*fn_screen_get_brightness_t)(void);
 typedef uint32_t (*fn_media_get_volume_t)(void);
+typedef int (*fn_mvg_media_graph_cmd_t)(const char *target, const char *cmd,
+                                        const char *arg, char *res, int res_len);
 typedef void    (*fn_sys_state_get_t)(uint8_t *, uint32_t);
 
 #define MVG_FRAME_MS                   16u   /* 60 FPS target */
@@ -324,6 +329,7 @@ typedef struct {
     void                            *pill_vol_lbl;
     uint8_t                          pill_media_vol_valid;
     uint8_t                          pill_media_vol_pct;
+    uint8_t                          sys_vol_pct; /* System-wide 100-step Q8 media volume (0..100) */
     char                             pill_vol_buf[24];
     uint8_t                          pill_is_media_mode;
     uint8_t                          pill_backdrop_valid;
@@ -2922,6 +2928,86 @@ static int32_t mvg_api_show_breath_viz(uint32_t inhale_ms, uint32_t hold_ms,
 static int32_t mvg_api_show_gauge_viz(const char *title, uint32_t hero_pct, uint32_t accent_rgb,
                                       const uint8_t bars_4[4], const uint32_t colors_rgb_4[4]);
 
+/* Strictly monotonic 101-step perceptual Q8 gain table (0=mute, 1..100 -> 2..256/256).
+ * Shared across VolMedia1, VolMedia2, VolSport, VolRing0, VolAlarm0 (af_volume precision=fixed). */
+static const uint16_t k_mvg_vol_101_q8[101] = {
+      0u,   2u,   3u,   4u,   5u,   6u,   7u,   8u,   9u,  10u,
+     11u,  12u,  13u,  14u,  15u,  16u,  17u,  18u,  19u,  20u,
+     21u,  22u,  23u,  24u,  26u,  28u,  30u,  31u,  33u,  35u,
+     37u,  39u,  41u,  43u,  45u,  47u,  49u,  51u,  53u,  56u,
+     58u,  60u,  63u,  65u,  68u,  70u,  73u,  75u,  78u,  80u,
+     83u,  86u,  88u,  91u,  94u,  97u, 100u, 102u, 105u, 108u,
+    111u, 114u, 117u, 121u, 124u, 127u, 130u, 133u, 136u, 140u,
+    143u, 146u, 150u, 153u, 157u, 160u, 164u, 167u, 171u, 174u,
+    178u, 181u, 185u, 189u, 192u, 196u, 200u, 204u, 208u, 212u,
+    215u, 219u, 223u, 227u, 231u, 235u, 239u, 244u, 248u, 252u,
+    256u,
+};
+
+static void mvg_format_q8_str(uint16_t q8, char out[8])
+{
+    uint32_t v10k;
+    if (q8 == 0u) {
+        out[0] = '0'; out[1] = '.'; out[2] = '0'; out[3] = '0'; out[4] = '0'; out[5] = '0'; out[6] = '\0';
+        return;
+    }
+    if (q8 >= 256u) {
+        out[0] = '1'; out[1] = '.'; out[2] = '0'; out[3] = '0'; out[4] = '0'; out[5] = '0'; out[6] = '\0';
+        return;
+    }
+    v10k = ((uint32_t)q8 * 10000u + 128u) >> 8;
+    if (v10k > 9999u) v10k = 9999u;
+    out[0] = '0';
+    out[1] = '.';
+    out[2] = (char)('0' + ((v10k / 1000u) % 10u));
+    out[3] = (char)('0' + ((v10k / 100u) % 10u));
+    out[4] = (char)('0' + ((v10k / 10u) % 10u));
+    out[5] = (char)('0' + (v10k % 10u));
+    out[6] = '\0';
+}
+
+static int32_t mvg_api_set_media_volume(uint32_t pct, uint32_t node_mask)
+{
+    fn_mvg_media_graph_cmd_t fn_cmd = (fn_mvg_media_graph_cmd_t)(uintptr_t)FW_MEDIA_GRAPH_SEND_CMD;
+    char vstr[8];
+    int32_t rc = 0;
+
+    if (pct > 100u) pct = 100u;
+    if (node_mask == 0u) node_mask = O65M_VOL_MASK_ALL_MEDIA;
+    mvg_format_q8_str(k_mvg_vol_101_q8[pct], vstr);
+
+    if (node_mask & O65M_VOL_MASK_MEDIA1) {
+        int r = fn_cmd("VolMedia1", "volume", vstr, (char *)0, 0);
+        if (r < 0 && rc == 0) rc = (int32_t)r;
+    }
+    if (node_mask & O65M_VOL_MASK_MEDIA2) {
+        int r = fn_cmd("VolMedia2", "volume", vstr, (char *)0, 0);
+        if (r < 0 && rc == 0) rc = (int32_t)r;
+    }
+    if (node_mask & O65M_VOL_MASK_SPORT) {
+        int r = fn_cmd("VolSport", "volume", vstr, (char *)0, 0);
+        if (r < 0 && rc == 0) rc = (int32_t)r;
+    }
+    if (node_mask & O65M_VOL_MASK_RING) {
+        int r = fn_cmd("VolRing0", "volume", vstr, (char *)0, 0);
+        if (r < 0 && rc == 0) rc = (int32_t)r;
+    }
+    if (node_mask & O65M_VOL_MASK_ALARM) {
+        int r = fn_cmd("VolAlarm0", "volume", vstr, (char *)0, 0);
+        if (r < 0 && rc == 0) rc = (int32_t)r;
+    }
+
+    if ((node_mask & O65M_VOL_MASK_ALL_MEDIA) != 0u) {
+        g_mvg.sys_vol_pct = (uint8_t)pct;
+    }
+    return rc;
+}
+
+static uint32_t mvg_api_get_media_volume(void)
+{
+    return (uint32_t)g_mvg.sys_vol_pct;
+}
+
 static const o65m_mvg_api_v1_t s_mvg_api_v1 = {
     O65M_MVG_ABI_MAGIC,
     O65M_MVG_ABI_VERSION,
@@ -2938,6 +3024,8 @@ static const o65m_mvg_api_v1_t s_mvg_api_v1 = {
     mvg_api_dismiss_pill,
     mvg_api_update_media_island,
     mvg_api_clear_media_island,
+    mvg_api_set_media_volume,
+    mvg_api_get_media_volume,
 };
 
 static void mvg_publish_abi(void)
@@ -3807,7 +3895,10 @@ static void mvg_poll_ipc(const struct canopus_context_v1 *ctx, int32_t timer_id,
     char req[192];
     int32_t n;
     uint32_t ms = 2200u;
-    const char *text = "VelaMotion";
+    const char *text = (const char *)0;
+    uint32_t vol_req = 0u;
+    uint32_t vol_mask = O65M_VOL_MASK_ALL_MEDIA;
+    uint8_t  has_vol = 0u;
     char *p;
     char st[128];
     uint32_t pos = 0u;
@@ -3831,6 +3922,13 @@ static void mvg_poll_ipc(const struct canopus_context_v1 *ctx, int32_t timer_id,
         if (p[0] == 'm' && p[1] == 's' && p[2] == '=') {
             ms = mvg_parse_u32(p + 3);
             while (*p && *p != ' ' && *p != '\n' && *p != '\r') p++;
+        } else if (p[0] == 'v' && p[1] == 'o' && p[2] == 'l' && p[3] == '=') {
+            vol_req = mvg_parse_u32(p + 4);
+            has_vol = 1u;
+            while (*p && *p != ' ' && *p != '\n' && *p != '\r') p++;
+        } else if (p[0] == 'm' && p[1] == 'a' && p[2] == 's' && p[3] == 'k' && p[4] == '=') {
+            vol_mask = mvg_parse_u32(p + 5);
+            while (*p && *p != ' ' && *p != '\n' && *p != '\r') p++;
         } else if (p[0] == 't' && p[1] == 'e' && p[2] == 'x' && p[3] == 't' && p[4] == '=') {
             text = p + 5;
             /* Rest of line is pill text */
@@ -3842,13 +3940,29 @@ static void mvg_poll_ipc(const struct canopus_context_v1 *ctx, int32_t timer_id,
         }
     }
 
-    int32_t pill_rc = mvg_api_show_pill(text, ms);
+    int32_t pill_rc = 0;
+    if (has_vol) {
+        (void)mvg_api_set_media_volume(vol_req, vol_mask);
+        if (text != (const char *)0) {
+            pill_rc = mvg_api_show_pill(text, ms);
+        } else {
+            char vmsg[32];
+            uint32_t vp = mvg_append_str(vmsg, 0u, sizeof(vmsg), "媒体音量 ");
+            vp = mvg_append_u32(vmsg, vp, sizeof(vmsg), (uint32_t)g_mvg.sys_vol_pct);
+            (void)mvg_append_str(vmsg, vp, sizeof(vmsg), "%");
+            pill_rc = mvg_api_show_pill(vmsg, 1200u);
+        }
+    } else {
+        pill_rc = mvg_api_show_pill(text ? text : "VelaMotion", ms);
+    }
     g_mvg.ipc_count++;
     pos = mvg_append_str(st, 0u, sizeof(st), pill_rc == 0 ?
                          "{\"ok\":1,\"ipc\":" : "{\"ok\":0,\"ipc\":");
     pos = mvg_append_u32(st, pos, sizeof(st), g_mvg.ipc_count);
     pos = mvg_append_str(st, pos, sizeof(st), ",\"frosted\":");
     pos = mvg_append_u32(st, pos, sizeof(st), mvg_api_has_frosted_glass());
+    pos = mvg_append_str(st, pos, sizeof(st), ",\"vol\":");
+    pos = mvg_append_u32(st, pos, sizeof(st), (uint32_t)g_mvg.sys_vol_pct);
     pos = mvg_append_str(st, pos, sizeof(st), "}");
     (void)mvg_write_file_all(O65M_MVG_STATUS_PATH, st, pos);
 }
@@ -3864,6 +3978,7 @@ static void mvg_subsys_ensure_init(const struct canopus_context_v1 *ctx)
         g_mvg.fd_hr              = -1;
         g_mvg.prev_charging      = -1;
         g_mvg.screen_on          = 1u;
+        g_mvg.sys_vol_pct        = 80u;
         /* Default OFF for power & uORB sleep hygiene; user can toggle ON in panel */
         g_mvg.sys_events_enabled        = 0u;
         /* Pure-RAM System Notification -> HyperIsland interception: default ON (zero polling) */

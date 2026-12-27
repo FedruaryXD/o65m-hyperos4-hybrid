@@ -411,7 +411,20 @@ typedef struct {
      * Callers must check o65m_mvg_has_media_island(api) before invoking. */
     int32_t (*update_media_island)(const o65m_mvg_media_opts_t *opts);
     int32_t (*clear_media_island)(uint32_t pill_id);
+
+    /* System-wide 100-step Q8 software volume service (added in o65m_core v1.5.4).
+     * Callers must check o65m_mvg_has_media_volume(api) before invoking. */
+    int32_t  (*set_media_volume)(uint32_t pct, uint32_t node_mask);
+    uint32_t (*get_media_volume)(void);
 } o65m_mvg_api_v1_t;
+
+#define O65M_VOL_MASK_MEDIA1    (1u << 0) /* VolMedia1 (InMedia1 / music_player) */
+#define O65M_VOL_MASK_MEDIA2    (1u << 1) /* VolMedia2 (Video0 / video_player) */
+#define O65M_VOL_MASK_SPORT     (1u << 2) /* VolSport  (InSport) */
+#define O65M_VOL_MASK_RING      (1u << 3) /* VolRing0  (Ringtone / Notify) */
+#define O65M_VOL_MASK_ALARM     (1u << 4) /* VolAlarm0 (Alarm) */
+#define O65M_VOL_MASK_ALL_MEDIA (O65M_VOL_MASK_MEDIA1 | O65M_VOL_MASK_MEDIA2 | O65M_VOL_MASK_SPORT)
+#define O65M_VOL_MASK_ALL       (O65M_VOL_MASK_ALL_MEDIA | O65M_VOL_MASK_RING | O65M_VOL_MASK_ALARM)
 
 static inline int o65m_mvg_has_pill_ex(const o65m_mvg_api_v1_t *api)
 {
@@ -437,6 +450,14 @@ static inline int o65m_mvg_has_media_island(const o65m_mvg_api_v1_t *api)
             api->struct_size >= (uint32_t)(offsetof(o65m_mvg_api_v1_t, clear_media_island) + sizeof(api->clear_media_island)) &&
             api->update_media_island != 0 &&
             api->clear_media_island != 0);
+}
+
+static inline int o65m_mvg_has_media_volume(const o65m_mvg_api_v1_t *api)
+{
+    return (api != (const o65m_mvg_api_v1_t *)0 &&
+            api->struct_size >= (uint32_t)(offsetof(o65m_mvg_api_v1_t, get_media_volume) + sizeof(api->get_media_volume)) &&
+            api->set_media_volume != 0 &&
+            api->get_media_volume != 0);
 }
 
 typedef struct {

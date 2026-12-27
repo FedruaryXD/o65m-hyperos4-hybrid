@@ -45,7 +45,7 @@
 #include "motion_backdrop.h"
 
 #define O65M_CORE_MODULE_ID       "o65m_core"
-#define O65M_CORE_MODULE_VERSION  "1.5.3"
+#define O65M_CORE_MODULE_VERSION  "1.5.4"
 #define O65M_CORE_TICK_MS         500u
 
 #ifndef CANOPUS_TARGET_ID
@@ -118,6 +118,8 @@ enum {
     CORE_EV_TEST_MEDIA_ISLAND  = 112u,
     CORE_EV_TOGGLE_STATUS_ISLAND = 113u,
     CORE_EV_TOGGLE_CC_BLUR = 114u,
+    CORE_EV_SYS_VOL_UP5    = 115u,
+    CORE_EV_SYS_VOL_DOWN5  = 116u,
 };
 
 static int32_t core_add_switch(const struct canopus_context_v1 *ctx,
@@ -323,6 +325,22 @@ static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
         };
         rc = ctx->ui->section(tree, 16u, &sec);
     }
+    {
+        char vol_detail[48];
+        uint32_t vp = fg_append_str(vol_detail, 0u, sizeof(vol_detail), "当前 ");
+        vp = fg_append_u32(vol_detail, vp, sizeof(vol_detail), (uint32_t)g_mvg.sys_vol_pct);
+        (void)fg_append_str(vol_detail, vp, sizeof(vol_detail), "% (Q8 媒体/视频/运动)");
+        if (rc == CANOPUS_UI_OK) {
+            rc = core_add_action(ctx, tree, 33u,
+                                 "100级系统音量 +5%", vol_detail,
+                                 CORE_EV_SYS_VOL_UP5);
+        }
+        if (rc == CANOPUS_UI_OK) {
+            rc = core_add_action(ctx, tree, 34u,
+                                 "100级系统音量 -5%", vol_detail,
+                                 CORE_EV_SYS_VOL_DOWN5);
+        }
+    }
     if (rc == CANOPUS_UI_OK) {
         rc = core_add_action(ctx, tree, 29u,
                              "媒体超级岛演示", "上一首 / 暂停 / 下一首",
@@ -409,6 +427,12 @@ static int32_t core_ui_on_event(const struct canopus_context_v1 *ctx,
     } else if (event->event_id == CORE_EV_TOGGLE_STATUS_ISLAND) {
         g_mvg.status_island_enabled = g_mvg.status_island_enabled ? 0u : 1u;
         g_mvg.status_island_inited = 0u;
+    } else if (event->event_id == CORE_EV_SYS_VOL_UP5) {
+        uint32_t v = (g_mvg.sys_vol_pct + 5u > 100u) ? 100u : (uint32_t)(g_mvg.sys_vol_pct + 5u);
+        (void)mvg_api_set_media_volume(v, O65M_VOL_MASK_ALL_MEDIA);
+    } else if (event->event_id == CORE_EV_SYS_VOL_DOWN5) {
+        uint32_t v = (g_mvg.sys_vol_pct >= 5u) ? (uint32_t)(g_mvg.sys_vol_pct - 5u) : 0u;
+        (void)mvg_api_set_media_volume(v, O65M_VOL_MASK_ALL_MEDIA);
     } else if (event->event_id == CORE_EV_TEST_MEDIA_ISLAND) {
         const uint8_t *info = CALL_FW(fn_get_active_music_info_t, FW_GET_ACTIVE_MUSIC_INFO)();
         int has_real = (mvg_ptr_valid(info) && info[1] != '\0');

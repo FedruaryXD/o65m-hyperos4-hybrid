@@ -20,9 +20,11 @@
 
 #include "canopus_module_entry.h"
 #include "canopus_ui.h"
+#define O65M_MVG_CLIENT_ONLY 1
+#include "../o65m-core-o65m/o65m_motion_vg.h"
 
 #define VP_MODULE_ID      "video_player"
-#define VP_MODULE_VERSION "2.1.10"
+#define VP_MODULE_VERSION "2.2.0"
 
 #ifndef CANOPUS_TARGET_ID
 #define CANOPUS_TARGET_ID "redmi-watch-5-esim-3.110.078"
@@ -826,18 +828,59 @@ static int32_t vp_flush_display_vtun(void)
         "devsink@display", "flush", "eos", 0, 0);
 }
 
+/* Strictly monotonic 101-step perceptual Q8 gain table (0=mute, 1..100 -> 2..256/256),
+ * matching music_player & o65m_core v1.5.4. Used as fallback if o65m_core is absent. */
+static const uint16_t k_vp_vol_101_q8[101] = {
+      0u,   2u,   3u,   4u,   5u,   6u,   7u,   8u,   9u,  10u,
+     11u,  12u,  13u,  14u,  15u,  16u,  17u,  18u,  19u,  20u,
+     21u,  22u,  23u,  24u,  26u,  28u,  30u,  31u,  33u,  35u,
+     37u,  39u,  41u,  43u,  45u,  47u,  49u,  51u,  53u,  56u,
+     58u,  60u,  63u,  65u,  68u,  70u,  73u,  75u,  78u,  80u,
+     83u,  86u,  88u,  91u,  94u,  97u, 100u, 102u, 105u, 108u,
+    111u, 114u, 117u, 121u, 124u, 127u, 130u, 133u, 136u, 140u,
+    143u, 146u, 150u, 153u, 157u, 160u, 164u, 167u, 171u, 174u,
+    178u, 181u, 185u, 189u, 192u, 196u, 200u, 204u, 208u, 212u,
+    215u, 219u, 223u, 227u, 231u, 235u, 239u, 244u, 248u, 252u,
+    256u,
+};
+
+static void vp_format_q8_str(uint16_t q8, char out[8])
+{
+    uint32_t v10k;
+    if (q8 == 0u) {
+        out[0] = '0'; out[1] = '.'; out[2] = '0'; out[3] = '0'; out[4] = '0'; out[5] = '0'; out[6] = '\0';
+        return;
+    }
+    if (q8 >= 256u) {
+        out[0] = '1'; out[1] = '.'; out[2] = '0'; out[3] = '0'; out[4] = '0'; out[5] = '0'; out[6] = '\0';
+        return;
+    }
+    v10k = ((uint32_t)q8 * 10000u + 128u) >> 8;
+    if (v10k > 9999u) v10k = 9999u;
+    out[0] = '0';
+    out[1] = '.';
+    out[2] = (char)('0' + ((v10k / 1000u) % 10u));
+    out[3] = (char)('0' + ((v10k / 100u) % 10u));
+    out[4] = (char)('0' + ((v10k / 10u) % 10u));
+    out[5] = (char)('0' + (v10k % 10u));
+    out[6] = '\0';
+}
+
 static void vp_apply_volume(uint32_t pct)
 {
-    const char *vstr = "0.80";
+    const o65m_mvg_api_v1_t *mvg;
+    char vstr[8];
     if (pct > 100u) pct = 100u;
     g_vp.volume_pct = pct;
-    if (pct == 0u)       vstr = "0.00";
-    else if (pct <= 20u) vstr = "0.20";
-    else if (pct <= 40u) vstr = "0.40";
-    else if (pct <= 60u) vstr = "0.60";
-    else if (pct <= 80u) vstr = "0.80";
-    else                 vstr = "1.00";
 
+    /* Prefer o65m_core v1.5.4+ unified 100-step Q8 volume service so system state stays synced */
+    mvg = o65m_mvg_discover_api(g_vp.ctx);
+    if (o65m_mvg_has_media_volume(mvg)) {
+        (void)mvg->set_media_volume(pct, O65M_VOL_MASK_ALL_MEDIA);
+        return;
+    }
+
+    vp_format_q8_str(k_vp_vol_101_q8[pct], vstr);
     (void)CALL_FW(fn_media_graph_send_cmd_t, FW_MEDIA_GRAPH_SEND_CMD)(
         "VolMedia2", "volume", vstr, 0, 0);
 }
@@ -1174,7 +1217,7 @@ static void on_overlay_click(void *event)
         return;
     }
     if (ud == BTN_ID_VOL_DOWN) {
-        uint32_t v = (g_vp.volume_pct >= 20u) ? (g_vp.volume_pct - 20u) : 0u;
+        uint32_t v = (g_vp.volume_pct >= 5u) ? (g_vp.volume_pct - 5u) : 0u;
         vp_apply_volume(v);
         g_vp.hud_idle_ticks = 0u;
         vp_update_hud_now();
@@ -1182,7 +1225,7 @@ static void on_overlay_click(void *event)
         return;
     }
     if (ud == BTN_ID_VOL_UP) {
-        uint32_t v = (g_vp.volume_pct <= 80u) ? (g_vp.volume_pct + 20u) : 100u;
+        uint32_t v = (g_vp.volume_pct <= 95u) ? (g_vp.volume_pct + 5u) : 100u;
         vp_apply_volume(v);
         g_vp.hud_idle_ticks = 0u;
         vp_update_hud_now();
@@ -2251,7 +2294,10 @@ static void vp_ipc_dispatch(const char *json, const char *dir_path,
         cfg.loop_enabled = g_vp.default_loop;
         if (vp_json_get_i32(json, "loop", &v)) cfg.loop_enabled = (v != 0) ? 1u : 0u;
 
-        cfg.volume_pct = g_vp.volume_pct;
+        {
+            const o65m_mvg_api_v1_t *mvg = o65m_mvg_discover_api(g_vp.ctx);
+            cfg.volume_pct = o65m_mvg_has_media_volume(mvg) ? mvg->get_media_volume() : g_vp.volume_pct;
+        }
         if (vp_json_get_i32(json, "volume", &v) && v >= 0 && v <= 100) cfg.volume_pct = (uint32_t)v;
 
         cfg.touch_pass = 0u;

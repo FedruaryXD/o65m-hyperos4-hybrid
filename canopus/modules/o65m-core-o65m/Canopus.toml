@@ -2,8 +2,8 @@ schema = 1
 
 [module]
 id = "o65m_core"
-version = "1.5.3"
-version_code = 29
+version = "1.5.4"
+version_code = 30
 kind = "target"
 language = "c"
 lifecycle = "removable"
@@ -78,6 +78,7 @@ allowed_constants = [
   "0x609b6fad",
   "0x609b6f19",
   "0x609af3f5",
+  "0x60d8f39d",
 ]
 
 [targets]

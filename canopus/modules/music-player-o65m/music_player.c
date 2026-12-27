@@ -48,7 +48,7 @@
 #include <stdint.h>
 
 #define MP_MODULE_ID       "music_player"
-#define MP_MODULE_VERSION  "1.3.0"
+#define MP_MODULE_VERSION  "1.3.1"
 #define MP_CFG_FILE        "player_cfg.bin"
 #define MP_SYNC_CFG_FILE   "sync_url.txt"
 #define MP_SYNC_TMP_PATH   "/data/canopus/mp_sync.tmp"
@@ -1202,6 +1202,7 @@ static struct {
     uint8_t  paused;
     uint8_t  play_mode;
     uint8_t  vol_pct;
+    uint8_t  core_last_vol;
     uint8_t  cfg_dirty;
     int32_t  vol_readback_pct;
     int      last_rc;
@@ -1419,20 +1420,77 @@ static int call_mp_set_volume_bits(void *handle, uint32_t f32_bits)
  * `persist.media.MediaVolume`, so `media_player_set_volume()` drives the full
  * 256-step Q8 range on Filter #1 (`volume=precision=fixed`).
  */
+static void mp_fs_sync_vol_ui(void);
+
 static void mp_apply_unity_filter_gain(void)
 {
-    fn_mg_send_cmd_t fn_mg_cmd = (fn_mg_send_cmd_t)(uintptr_t)FW_MEDIA_GRAPH_SEND_CMD;
-    if (s_pl.route == MP_ROUTE_INMEDIA1) {
-        (void)fn_mg_cmd("VolMedia1", "volume", "1", 0, 0);
-    } else if (s_pl.route == MP_ROUTE_SPORT) {
-        (void)fn_mg_cmd("VolSport", "volume", "1", 0, 0);
+    const o65m_mvg_api_v1_t *mvg = o65m_mvg_discover_api(s_pl.ctx);
+    if (mvg != 0 && o65m_mvg_has_media_volume(mvg)) {
+        /*
+         * When o65m_core v1.5.4+ owns the system 100-step Q8 volume on
+         * VolMedia1/VolSport, keep Filter #1 (media_player) at unity gain
+         * (1.0f) so there is zero double-attenuation and external volume
+         * changes in o65m_core or video_player take effect immediately.
+         */
+        if (s_pl.mp != 0 &&
+            (s_pl.route == MP_ROUTE_INMEDIA1 || s_pl.route == MP_ROUTE_SPORT)) {
+            (void)call_mp_set_volume_bits(s_pl.mp, k_vol_101_f32[100]);
+        }
+        return;
+    }
+    {
+        fn_mg_send_cmd_t fn_mg_cmd = (fn_mg_send_cmd_t)(uintptr_t)FW_MEDIA_GRAPH_SEND_CMD;
+        if (s_pl.route == MP_ROUTE_INMEDIA1) {
+            (void)fn_mg_cmd("VolMedia1", "volume", "1", 0, 0);
+        } else if (s_pl.route == MP_ROUTE_SPORT) {
+            (void)fn_mg_cmd("VolSport", "volume", "1", 0, 0);
+        }
+    }
+}
+
+static void mp_sync_vol_from_core(const struct canopus_context_v1 *ctx)
+{
+    const o65m_mvg_api_v1_t *mvg = o65m_mvg_discover_api(ctx);
+    uint32_t cv;
+    if (mvg == 0 || !o65m_mvg_has_media_volume(mvg)) return;
+    cv = mvg->get_media_volume();
+    if (cv > 100u) cv = 100u;
+    if (s_pl.core_last_vol == 255u) {
+        s_pl.core_last_vol = (uint8_t)cv;
+        return;
+    }
+    if ((uint8_t)cv != s_pl.core_last_vol) {
+        s_pl.core_last_vol = (uint8_t)cv;
+        s_pl.vol_pct = (uint8_t)cv;
+        s_pl.vol_readback_pct = (int32_t)cv;
+        s_pl.cfg_dirty = 1u;
+        s_pl.island_dirty = 1u;
+        if (s_pl.mp != 0 && s_pl.route == MP_ROUTE_OFFLOAD) {
+            (void)call_mp_set_volume_bits(s_pl.mp, k_vol_101_f32[s_pl.vol_pct]);
+        }
+        if (s_pl.fs_open) {
+            mp_fs_sync_vol_ui();
+        }
     }
 }
 
 static void mp_apply_volume(void)
 {
+    const o65m_mvg_api_v1_t *mvg;
     int rc;
     if (s_pl.vol_pct > 100u) s_pl.vol_pct = 100u;
+    mvg = o65m_mvg_discover_api(s_pl.ctx);
+    if (mvg != 0 && o65m_mvg_has_media_volume(mvg)) {
+        int32_t mrc = mvg->set_media_volume((uint32_t)s_pl.vol_pct, O65M_VOL_MASK_ALL_MEDIA);
+        s_pl.core_last_vol = s_pl.vol_pct;
+        if (s_pl.mp != 0 && s_pl.route == MP_ROUTE_OFFLOAD) {
+            rc = call_mp_set_volume_bits(s_pl.mp, k_vol_101_f32[s_pl.vol_pct]);
+            s_pl.vol_readback_pct = (rc == 0) ? (int32_t)s_pl.vol_pct : -1;
+        } else {
+            s_pl.vol_readback_pct = (mrc == 0) ? (int32_t)s_pl.vol_pct : -1;
+        }
+        return;
+    }
     if (s_pl.mp == 0) return;
     rc = call_mp_set_volume_bits(s_pl.mp, k_vol_101_f32[s_pl.vol_pct]);
     s_pl.vol_readback_pct = (rc == 0) ? (int32_t)s_pl.vol_pct : -1;
@@ -1853,6 +1911,7 @@ static int mp_play_index(uint32_t idx)
         }
     }
 
+    mp_sync_vol_from_core(s_pl.ctx);
     mp_apply_unity_filter_gain();
     mp_apply_volume();
     rc = fn_start(s_pl.mp);
@@ -1903,6 +1962,7 @@ static void mp_toggle_play_pause(void)
     } else if (s_pl.mp != 0 && s_pl.paused) {
         fn_mp_simple_t fn_start = (fn_mp_simple_t)(uintptr_t)FW_MP_START;
         mp_hold_wakelock();
+        mp_sync_vol_from_core(s_pl.ctx);
         mp_apply_unity_filter_gain();
         mp_apply_volume();
         s_pl.last_rc = fn_start(s_pl.mp);
@@ -2992,6 +3052,8 @@ static void mp_on_fg_tick(const struct canopus_context_v1 *ctx,
     (void)timer_id;
     (void)user_data;
 
+    mp_sync_vol_from_core(ctx);
+
     if (s_pl.sync_need_rescan) {
         s_pl.sync_need_rescan = 0u;
         mp_scan_library();
@@ -3789,6 +3851,7 @@ static int32_t ui_on_open(const struct canopus_context_v1 *ctx,
                           struct canopus_ui_context_v1 *ui, void *user_data)
 {
     (void)user_data;
+    mp_sync_vol_from_core(ctx);
     s_pl.ctx = ctx;
     s_pl.ui_ctx = ui;
     s_pl.ui_open = 1u;
@@ -4025,6 +4088,7 @@ static int32_t mod_prepare(const struct canopus_context_v1 *ctx)
 {
     if (!s_pl.inited) {
         s_pl.vol_pct = 80u;
+        s_pl.core_last_vol = 255u;
         s_pl.vol_readback_pct = -1;
         s_pl.play_mode = MP_MODE_LOOP_ALL;
         s_pl.poll_timer_id = -1;
@@ -4050,6 +4114,13 @@ static int32_t mod_activate(const struct canopus_context_v1 *ctx)
 {
     (void)mod_prepare(ctx);
     mp_load_cfg(ctx);
+    {
+        const o65m_mvg_api_v1_t *mvg = o65m_mvg_discover_api(ctx);
+        if (mvg != 0 && o65m_mvg_has_media_volume(mvg)) {
+            (void)mvg->set_media_volume((uint32_t)s_pl.vol_pct, O65M_VOL_MASK_ALL_MEDIA);
+            s_pl.core_last_vol = s_pl.vol_pct;
+        }
+    }
     mp_scan_library();
     mp_start_poll_timer(ctx);
     if (ctx != 0 && ctx->ui != 0 && ctx->ui->set_entry != 0) {
