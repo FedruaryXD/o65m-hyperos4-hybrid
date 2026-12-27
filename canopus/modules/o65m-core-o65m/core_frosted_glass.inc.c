@@ -8,6 +8,10 @@
 #define FG_ENABLE_WIDGET_GLASS_PATH "/data/enable_widget_glass"
 #define FG_NO_CC_BLUR_PATH          "/data/no_cc_blur"
 #define FG_NO_CC_ANIM_PATH          "/data/no_cc_anim"
+#define FG_NO_WIDGET_PAGE_BLUR_PATH "/data/no_widget_page_blur"
+#define FG_NO_LAUNCHER_BLUR_PATH    "/data/no_launcher_blur"
+#define FG_NO_NOTIFY_BLUR_PATH      "/data/no_notify_blur"
+#define FG_MAX_WG_PAGES             8u
 #define FG_WIDGET_CORNER_R  14u /* scaled ~40px OS4 radius on 112x128 canvas */
 
 #ifndef CANOPUS_TARGET_ID
@@ -375,6 +379,26 @@ typedef struct {
     uint8_t                          _pad_cc;
     fg_lv_image_dsc_t                cc_bg_dsc[2];
     uint8_t                          cc_bg_pixels[2][FG_CC_BG_BYTES] __attribute__((aligned(64)));
+
+    /* Shared Watchface Liquid Glass extended to Widget Pages & Main Menu (0 extra RAM!) */
+    uint32_t                         wg_blur_enabled;
+    uint8_t                          wg_bg_in_delete;
+    uint8_t                          _pad_wg[3];
+    void                            *wg_bg_img[FG_MAX_WG_PAGES];
+    void                            *wg_bg_parent[FG_MAX_WG_PAGES];
+
+    uint32_t                         launcher_blur_enabled;
+    uint32_t                         launcher_seen_ms;
+    uint8_t                          launcher_bg_in_delete;
+    uint8_t                          _pad_ln[3];
+    void                            *launcher_bg_img;
+    void                            *launcher_scr;
+
+    uint32_t                         notify_blur_enabled;
+    uint8_t                          notify_bg_in_delete;
+    uint8_t                          _pad_nt[3];
+    void                            *notify_bg_img;
+    void                            *notify_bg_parent;
 
     /* Control Center Liquid Glass battery pill & transparent charging icon */
     void                            *cc_bat_obj;
@@ -966,6 +990,10 @@ static void *fg_fs_open_cb(fg_lv_fs_drv_t *drv, const char *path, uint32_t mode)
 {
     uint8_t variant = fg_match_virtual_path(path);
     uint32_t i;
+
+    if (path && fg_contains(path, "/app/launcher/")) {
+        g_fg.launcher_seen_ms = fg_now_ms();
+    }
 
     if (variant == FG_VAR_NONE) {
         return g_fg.orig_open_cb ? g_fg.orig_open_cb(drv, path, mode) : (void *)0;
@@ -1946,6 +1974,250 @@ static int fg_cc_bg_ensure_attached(void *cc_cont, void *cc_page)
     return 1;
 }
 
+static void fg_make_fullscreen_wrappers_transparent(void *root, void *skip_img)
+{
+    uint32_t cnt, i;
+    if (!fg_ptr_valid(root)) return;
+    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+        root, FG_STYLE_BG_OPA, 0u, 0u);
+    cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(root);
+    if (cnt > 24u) cnt = 24u;
+    for (i = 0u; i < cnt; i++) {
+        void *ch = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(root, (int32_t)i);
+        int32_t x1, y1, x2, y2, w, h;
+        if (!fg_ptr_valid(ch) || ch == skip_img) continue;
+        x1 = *(const int32_t *)((const uint8_t *)ch + 0x1cu);
+        y1 = *(const int32_t *)((const uint8_t *)ch + 0x20u);
+        x2 = *(const int32_t *)((const uint8_t *)ch + 0x24u);
+        y2 = *(const int32_t *)((const uint8_t *)ch + 0x28u);
+        w = x2 - x1 + 1;
+        h = y2 - y1 + 1;
+        /* Only clear full-screen opaque wrapper containers; leave all cards/icons untouched */
+        if (w >= 420 && h >= 480) {
+            CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                ch, FG_STYLE_BG_OPA, 0u, 0u);
+        }
+    }
+}
+
+static void *fg_create_shared_blur_img(void *parent, void (*on_del_cb)(void *), void *ud)
+{
+    void *img = CALL_FW(fn_lv_image_create_t, FW_LV_IMAGE_CREATE)(parent, (const void *)0);
+    if (!img) return (void *)0;
+    CALL_FW(fn_lv_obj_remove_style_all_t, FW_LV_OBJ_REMOVE_STYLE_ALL)(img);
+    CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(img, (int32_t)FG_SCREEN_W, (int32_t)FG_SCREEN_H);
+    CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(img, FG_ALIGN_CENTER, 0, 0);
+    CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(img, FG_FLAG_CLICKABLE);
+    CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(img, FG_FLAG_SCROLLABLE);
+    CALL_FW(fn_lv_image_set_src_t, FW_LV_IMAGE_SET_SRC)(img, &g_fg.cc_bg_dsc[g_fg.cc_bg_slot]);
+    CALL_FW(fn_lv_image_set_inner_align_t, FW_LV_IMAGE_SET_INNER_ALIGN)(img, FG_IMAGE_ALIGN_STRETCH);
+    CALL_FW(fn_lv_obj_move_to_index_t, FW_LV_OBJ_MOVE_TO_INDEX)(img, 0);
+    if (on_del_cb) {
+        CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
+            img, (void *)on_del_cb, FG_EVENT_DELETE, ud);
+    }
+    return img;
+}
+
+static void fg_on_wg_bg_delete_slot(void *event)
+{
+    uint32_t idx;
+    void *cur, *orig;
+    if (g_fg.wg_bg_in_delete || !fg_ptr_valid(event)) return;
+    /* LVGL v9 lv_event_t: current_target @ +0x00, original_target @ +0x04 */
+    cur  = *(void * const *)event;
+    orig = *((void * const *)event + 1);
+    for (idx = 0u; idx < FG_MAX_WG_PAGES; idx++) {
+        if (g_fg.wg_bg_img[idx] &&
+            (g_fg.wg_bg_img[idx] == cur || g_fg.wg_bg_img[idx] == orig)) {
+            g_fg.wg_bg_img[idx]    = (void *)0;
+            g_fg.wg_bg_parent[idx] = (void *)0;
+        }
+    }
+}
+
+static void fg_wg_bg_detach_all(void)
+{
+    uint32_t i;
+    if (g_fg.wg_bg_in_delete) return;
+    g_fg.wg_bg_in_delete = 1u;
+    for (i = 0u; i < FG_MAX_WG_PAGES; i++) {
+        void *img = g_fg.wg_bg_img[i];
+        g_fg.wg_bg_img[i]    = (void *)0;
+        g_fg.wg_bg_parent[i] = (void *)0;
+        if (fg_ptr_valid(img)) {
+            CALL_FW(fn_lv_obj_delete_t, FW_LV_OBJ_DELETE)(img);
+        }
+    }
+    g_fg.wg_bg_in_delete = 0u;
+}
+
+static void fg_on_launcher_bg_delete(void *event)
+{
+    (void)event;
+    if (g_fg.launcher_bg_in_delete) return;
+    g_fg.launcher_bg_img = (void *)0;
+    g_fg.launcher_scr    = (void *)0;
+}
+
+static void fg_launcher_bg_detach(void)
+{
+    if (g_fg.launcher_bg_img && !g_fg.launcher_bg_in_delete) {
+        void *img = g_fg.launcher_bg_img;
+        g_fg.launcher_bg_in_delete = 1u;
+        g_fg.launcher_bg_img       = (void *)0;
+        g_fg.launcher_scr          = (void *)0;
+        CALL_FW(fn_lv_obj_delete_t, FW_LV_OBJ_DELETE)(img);
+        g_fg.launcher_bg_in_delete = 0u;
+    }
+}
+
+static void fg_wg_bg_sync_tiles(void *cc_page)
+{
+    void *tileview;
+    uint32_t cnt, i, s;
+
+    if (!g_fg.wg_blur_enabled || !g_fg.cc_bg_valid) return;
+    tileview = CALL_FW(fn_lv_obj_get_parent_t, FW_LV_OBJ_GET_PARENT)(cc_page);
+    if (!fg_ptr_valid(tileview)) return;
+
+    cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(tileview);
+    if (cnt > 24u) cnt = 24u;
+
+    /* Prune any tracked widget tile that is no longer a child of tileview */
+    for (s = 0u; s < FG_MAX_WG_PAGES; s++) {
+        if (!g_fg.wg_bg_parent[s]) continue;
+        {
+            int found = 0;
+            for (i = 0u; i < cnt; i++) {
+                if (CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(tileview, (int32_t)i) == g_fg.wg_bg_parent[s]) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                g_fg.wg_bg_img[s]    = (void *)0;
+                g_fg.wg_bg_parent[s] = (void *)0;
+            }
+        }
+    }
+
+    /* Attach shared watchface blur backdrop to every right-side horizontal widget tile (x1 >= 432, y1 == 0) */
+    for (i = 0u; i < cnt; i++) {
+        void *tile = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(tileview, (int32_t)i);
+        int32_t tx1, ty1;
+        int already = 0;
+        uint32_t free_slot = FG_MAX_WG_PAGES;
+
+        if (!fg_ptr_valid(tile) || tile == cc_page) continue;
+        tx1 = *(const int32_t *)((const uint8_t *)tile + 0x1cu);
+        ty1 = *(const int32_t *)((const uint8_t *)tile + 0x20u);
+        if (ty1 != 0 || tx1 < (int32_t)FG_SCREEN_W) continue;
+
+        for (s = 0u; s < FG_MAX_WG_PAGES; s++) {
+            if (g_fg.wg_bg_parent[s] == tile && fg_ptr_valid(g_fg.wg_bg_img[s])) {
+                already = 1;
+                fg_make_fullscreen_wrappers_transparent(tile, g_fg.wg_bg_img[s]);
+                break;
+            }
+            if (!g_fg.wg_bg_parent[s] && free_slot == FG_MAX_WG_PAGES) {
+                free_slot = s;
+            }
+        }
+        if (!already && free_slot < FG_MAX_WG_PAGES) {
+            void *img = fg_create_shared_blur_img(tile, fg_on_wg_bg_delete_slot, (void *)(uintptr_t)free_slot);
+            if (img) {
+                g_fg.wg_bg_img[free_slot]    = img;
+                g_fg.wg_bg_parent[free_slot] = tile;
+                fg_make_fullscreen_wrappers_transparent(tile, img);
+            }
+        }
+    }
+}
+
+static void fg_launcher_bg_sync(void *home_scr, void *act_scr)
+{
+    uint32_t now;
+    if (!g_fg.launcher_blur_enabled || !g_fg.cc_bg_valid) return;
+    if (!fg_ptr_valid(act_scr) || act_scr == home_scr) return;
+
+    now = fg_now_ms();
+    if (act_scr == g_fg.launcher_scr && fg_ptr_valid(g_fg.launcher_bg_img)) {
+        fg_make_fullscreen_wrappers_transparent(act_scr, g_fg.launcher_bg_img);
+        return;
+    }
+
+    if (g_fg.launcher_seen_ms != 0u && (now - g_fg.launcher_seen_ms) < 2500u) {
+        void *img;
+        fg_launcher_bg_detach();
+        img = fg_create_shared_blur_img(act_scr, fg_on_launcher_bg_delete, (void *)0);
+        if (img) {
+            g_fg.launcher_bg_img = img;
+            g_fg.launcher_scr    = act_scr;
+            fg_make_fullscreen_wrappers_transparent(act_scr, img);
+        }
+    }
+}
+
+static void fg_on_notify_bg_delete(void *event)
+{
+    (void)event;
+    if (g_fg.notify_bg_in_delete) return;
+    g_fg.notify_bg_img    = (void *)0;
+    g_fg.notify_bg_parent = (void *)0;
+}
+
+static void fg_notify_bg_detach(void)
+{
+    if (g_fg.notify_bg_img && !g_fg.notify_bg_in_delete) {
+        void *img = g_fg.notify_bg_img;
+        g_fg.notify_bg_in_delete = 1u;
+        g_fg.notify_bg_img       = (void *)0;
+        g_fg.notify_bg_parent    = (void *)0;
+        CALL_FW(fn_lv_obj_delete_t, FW_LV_OBJ_DELETE)(img);
+        g_fg.notify_bg_in_delete = 0u;
+    }
+}
+
+static void fg_notify_bg_sync_tile(void *cc_page)
+{
+    void *tileview;
+    uint32_t cnt, i;
+
+    if (!g_fg.notify_blur_enabled || !g_fg.cc_bg_valid) return;
+    tileview = CALL_FW(fn_lv_obj_get_parent_t, FW_LV_OBJ_GET_PARENT)(cc_page);
+    if (!fg_ptr_valid(tileview)) return;
+
+    cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(tileview);
+    if (cnt > 24u) cnt = 24u;
+
+    /* Find vertical Notification Center tile (x1 == 0, y1 <= -480 or y1 >= 480) */
+    for (i = 0u; i < cnt; i++) {
+        void *tile = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(tileview, (int32_t)i);
+        int32_t tx1, ty1;
+
+        if (!fg_ptr_valid(tile) || tile == cc_page) continue;
+        tx1 = *(const int32_t *)((const uint8_t *)tile + 0x1cu);
+        ty1 = *(const int32_t *)((const uint8_t *)tile + 0x20u);
+        if (tx1 != 0 || (ty1 > -480 && ty1 < 480)) continue;
+
+        if (g_fg.notify_bg_parent == tile && fg_ptr_valid(g_fg.notify_bg_img)) {
+            fg_make_fullscreen_wrappers_transparent(tile, g_fg.notify_bg_img);
+            return;
+        }
+        fg_notify_bg_detach();
+        {
+            void *img = fg_create_shared_blur_img(tile, fg_on_notify_bg_delete, (void *)0);
+            if (img) {
+                g_fg.notify_bg_img    = img;
+                g_fg.notify_bg_parent = tile;
+                fg_make_fullscreen_wrappers_transparent(tile, img);
+            }
+        }
+        return;
+    }
+}
+
 static int fg_cc_bg_capture_watchface(void)
 {
     const fg_lv_draw_buf_t *fb;
@@ -1998,6 +2270,23 @@ static int fg_cc_bg_capture_watchface(void)
     g_fg.cc_bg_capture_count++;
     CALL_FW(fn_lv_image_set_src_t, FW_LV_IMAGE_SET_SRC)(
         g_fg.cc_bg_img, &g_fg.cc_bg_dsc[next_slot]);
+    {
+        uint32_t wi;
+        for (wi = 0u; wi < FG_MAX_WG_PAGES; wi++) {
+            if (fg_ptr_valid(g_fg.wg_bg_img[wi])) {
+                CALL_FW(fn_lv_image_set_src_t, FW_LV_IMAGE_SET_SRC)(
+                    g_fg.wg_bg_img[wi], &g_fg.cc_bg_dsc[next_slot]);
+            }
+        }
+        if (fg_ptr_valid(g_fg.launcher_bg_img)) {
+            CALL_FW(fn_lv_image_set_src_t, FW_LV_IMAGE_SET_SRC)(
+                g_fg.launcher_bg_img, &g_fg.cc_bg_dsc[next_slot]);
+        }
+        if (fg_ptr_valid(g_fg.notify_bg_img)) {
+            CALL_FW(fn_lv_image_set_src_t, FW_LV_IMAGE_SET_SRC)(
+                g_fg.notify_bg_img, &g_fg.cc_bg_dsc[next_slot]);
+        }
+    }
     return 1;
 }
 
@@ -2032,7 +2321,11 @@ static void fg_cc_bg_tick(void)
      * home_paused == 0, Control Center parked off-screen left at x1 == -432, y1 == 0). */
     home_scr = CALL_FW(fn_lv_obj_get_screen_t, FW_LV_OBJ_GET_SCREEN)(cc_page);
     act_scr  = CALL_FW(fn_lv_screen_active_t, FW_LV_SCREEN_ACTIVE)((void *)0);
-    if (!home_scr || act_scr != home_scr) return;
+    if (!home_scr) return;
+    if (act_scr != home_scr) {
+        fg_launcher_bg_sync(home_scr, act_scr);
+        return;
+    }
 
     home_paused = *(const uint8_t volatile *)(uintptr_t)FW_HOME_PAUSED_FLAG;
     if (home_paused != 0u) return;
@@ -2059,6 +2352,8 @@ static void fg_cc_bg_tick(void)
             g_fg.cc_last_wf_desc = wf_desc;
         }
     }
+    fg_wg_bg_sync_tiles(cc_page);
+    fg_notify_bg_sync_tile(cc_page);
 }
 
 
@@ -2067,8 +2362,11 @@ static void fg_subsys_ensure_init(const struct canopus_context_v1 *ctx)
     if (!g_fg.initialized) {
         fg_zero(&g_fg, (uint32_t)sizeof(g_fg));
         g_fg.sys_hook_enabled = 1u;
-        g_fg.cc_blur_enabled  = 1u;
-        g_fg.cc_anim_enabled  = 1u;
+        g_fg.cc_blur_enabled       = 1u;
+        g_fg.cc_anim_enabled       = 1u;
+        g_fg.wg_blur_enabled       = 1u;
+        g_fg.launcher_blur_enabled = 1u;
+        g_fg.notify_blur_enabled   = 1u;
         /* Native o65m 416x200 widget cards render 1:1 without auto-scaling (and Heartrate
          * expects 416x200 I8), so serving the 112x128 BGRA8888 canvas causes a top-left
          * 112x128 smudge on Activities and horizontal stripe corruption on Heartrate while
@@ -2095,6 +2393,21 @@ static void fg_subsys_ensure_init(const struct canopus_context_v1 *ctx)
                 (void)ctx->fs->close(ctx, kfd);
                 g_fg.cc_anim_enabled = 0u;
             }
+            kfd = ctx->fs->open(ctx, FG_NO_WIDGET_PAGE_BLUR_PATH, CANOPUS_FS_READ);
+            if (kfd >= 0) {
+                (void)ctx->fs->close(ctx, kfd);
+                g_fg.wg_blur_enabled = 0u;
+            }
+            kfd = ctx->fs->open(ctx, FG_NO_LAUNCHER_BLUR_PATH, CANOPUS_FS_READ);
+            if (kfd >= 0) {
+                (void)ctx->fs->close(ctx, kfd);
+                g_fg.launcher_blur_enabled = 0u;
+            }
+            kfd = ctx->fs->open(ctx, FG_NO_NOTIFY_BLUR_PATH, CANOPUS_FS_READ);
+            if (kfd >= 0) {
+                (void)ctx->fs->close(ctx, kfd);
+                g_fg.notify_blur_enabled = 0u;
+            }
         }
         g_fg.radius        = 6u;
         g_fg.rim_highlight = 0u;
@@ -2115,6 +2428,9 @@ static void fg_subsys_activate(const struct canopus_context_v1 *ctx)
 static void fg_subsys_deactivate(const struct canopus_context_v1 *ctx)
 {
     (void)ctx;
+    fg_wg_bg_detach_all();
+    fg_launcher_bg_detach();
+    fg_notify_bg_detach();
     fg_cc_bg_detach();
     fg_close_preview();
     fg_unpublish_abi();
