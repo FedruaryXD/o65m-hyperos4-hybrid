@@ -34,7 +34,7 @@
 #include <stdint.h>
 
 #define REC_MODULE_ID        "rec_export"
-#define REC_MODULE_VERSION   "1.6.0"
+#define REC_MODULE_VERSION   "1.6.1"
 #define REC_FEEDBACK_URL     "https://canopus-store-o65m.pages.dev/api/feedback/upload"
 #define REC_CA_BUNDLE_PATH   "/resource/misc/ssl/curl/ca-certificates.crt"
 #define REC_FB_MAX_FILE_BYTES (25u * 1024u * 1024u)
@@ -3138,7 +3138,7 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
     if (ctx == 0 || ctx->ui == 0 || ui == 0) {
         return -1;
     }
-    if (g_rec.ui_view == REC_VIEW_EDIT_IP || g_rec.ui_view == REC_VIEW_FEEDBACK) {
+    if (g_rec.ui_view == REC_VIEW_EDIT_IP) {
         return render_ip_editor_ui(ctx, ui);
     }
     if (g_rec.ui_view == REC_VIEW_FEEDBACK) {
@@ -3561,7 +3561,7 @@ static int32_t ui_on_back(const struct canopus_context_v1 *ctx,
                           struct canopus_ui_context_v1 *ui, void *user_data)
 {
     (void)user_data;
-    if (g_rec.ui_view == REC_VIEW_EDIT_IP) {
+    if (g_rec.ui_view == REC_VIEW_EDIT_IP || g_rec.ui_view == REC_VIEW_FEEDBACK) {
         g_rec.ui_view = REC_VIEW_MAIN;
         (void)render_ui(ctx, ui);
         return 0;
