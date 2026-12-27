@@ -337,10 +337,13 @@ static inline uint32_t o65m_mvg_lerp_color(uint32_t c0, uint32_t c1, float t)
  * 3. Shared Runtime ABI v1 (/tmp/motion_vg.abi) for Canopus Ecosystem
  * -------------------------------------------------------------------------- */
 enum {
-    O65M_MVG_PILL_EV_TAP     = 1u,
-    O65M_MVG_PILL_EV_DISMISS = 2u,
-    O65M_MVG_PILL_EV_EXPIRED = 3u,
+    O65M_MVG_PILL_EV_TAP       = 1u,
+    O65M_MVG_PILL_EV_DISMISS   = 2u,
+    O65M_MVG_PILL_EV_EXPIRED   = 3u,
     O65M_MVG_PILL_EV_SECONDARY = 4u,
+    O65M_MVG_PILL_EV_MEDIA_PREV = 5u,
+    O65M_MVG_PILL_EV_MEDIA_PLAY = 6u,
+    O65M_MVG_PILL_EV_MEDIA_NEXT = 7u,
 };
 
 typedef void (*o65m_mvg_pill_cb_t)(uint32_t pill_id, uint32_t event, void *user_data);
@@ -353,6 +356,19 @@ typedef struct {
     o65m_mvg_pill_cb_t cb;
     void              *user_data;
 } o65m_mvg_pill_opts_t;
+
+typedef struct {
+    uint32_t           struct_size;  /* sizeof(o65m_mvg_media_opts_t) */
+    const char        *title;        /* Track title (expanded header, fallback compact) */
+    const char        *compact_text; /* Optional compact pill text (e.g. live lyric); NULL/empty -> title */
+    const char        *subtitle;     /* Expanded card body (e.g. full live lyric or status/time) */
+    uint8_t            playing;      /* 1 = playing, 0 = paused */
+    uint8_t            reserved[3];
+    int32_t            progress_pct; /* -1 = hide bar, 0..100 = progress bar % */
+    uint32_t           accent_rgb;   /* 0 = default media purple 0xA78BFA */
+    o65m_mvg_pill_cb_t cb;           /* Receives MEDIA_PREV/PLAY/NEXT/DISMISS/TAP */
+    void              *user_data;
+} o65m_mvg_media_opts_t;
 
 typedef struct {
     uint32_t magic;       /* O65M_MVG_ABI_MAGIC */
@@ -386,12 +402,17 @@ typedef struct {
     int32_t (*show_pill_ex)(const o65m_mvg_pill_opts_t *opts);
     int32_t (*update_pill_text)(uint32_t pill_id, const char *title, const char *subtitle);
     int32_t (*dismiss_pill)(uint32_t pill_id);
+
+    /* Local Media Super Island v1.2 (added in o65m_core v1.5.1).
+     * Callers must check o65m_mvg_has_media_island(api) before invoking. */
+    int32_t (*update_media_island)(const o65m_mvg_media_opts_t *opts);
+    int32_t (*clear_media_island)(uint32_t pill_id);
 } o65m_mvg_api_v1_t;
 
 static inline int o65m_mvg_has_pill_ex(const o65m_mvg_api_v1_t *api)
 {
     if (!api) return 0;
-    if (api->struct_size < (uint32_t)sizeof(o65m_mvg_api_v1_t)) return 0;
+    if (api->struct_size < (uint32_t)(offsetof(o65m_mvg_api_v1_t, dismiss_pill) + sizeof(api->dismiss_pill))) return 0;
     return api->show_pill_ex != 0 &&
            api->update_pill_text != 0 &&
            api->dismiss_pill != 0;
@@ -400,10 +421,18 @@ static inline int o65m_mvg_has_pill_ex(const o65m_mvg_api_v1_t *api)
 static inline int o65m_mvg_has_h4_viz(const o65m_mvg_api_v1_t *api)
 {
     return (api != (const o65m_mvg_api_v1_t *)0 &&
-            api->struct_size >= (uint32_t)sizeof(o65m_mvg_api_v1_t) &&
+            api->struct_size >= (uint32_t)(offsetof(o65m_mvg_api_v1_t, show_gauge_viz) + sizeof(api->show_gauge_viz)) &&
             api->show_breath_viz != (int32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t))0 &&
             api->show_gauge_viz != (int32_t (*)(const char *, uint32_t, uint32_t,
                                                 const uint8_t *, const uint32_t *))0);
+}
+
+static inline int o65m_mvg_has_media_island(const o65m_mvg_api_v1_t *api)
+{
+    return (api != (const o65m_mvg_api_v1_t *)0 &&
+            api->struct_size >= (uint32_t)(offsetof(o65m_mvg_api_v1_t, clear_media_island) + sizeof(api->clear_media_island)) &&
+            api->update_media_island != 0 &&
+            api->clear_media_island != 0);
 }
 
 typedef struct {

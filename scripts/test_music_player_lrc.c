@@ -154,12 +154,62 @@ static void test_utf8_trunc_and_split(void)
     CHECK(strcmp(out, "1:05") == 0, "mmss formatting mismatch");
 }
 
+static void test_island_formatting(void)
+{
+    char title[64];
+    char compact[64];
+    char sub[128];
+    const char *sample = "[00:10.00]夜风吹过窗台\n[00:20.00]星光落满肩头\n";
+
+    CHECK(mp_calc_progress_pct(0u, 0u) == 0, "dur=0 -> 0%");
+    CHECK(mp_calc_progress_pct(0u, 100000u) == 0, "pos=0 -> 0%");
+    CHECK(mp_calc_progress_pct(50000u, 100000u) == 50, "half -> 50%");
+    CHECK(mp_calc_progress_pct(120000u, 100000u) == 100, "clamp >dur -> 100%");
+    CHECK(mp_calc_progress_pct(3600000u, 7200000u) == 50, "large ms no overflow");
+
+    /* Active lyric while playing */
+    mp_parse_lrc(sample, (uint32_t)strlen(sample));
+    mp_format_island_texts("/data/music/Jay.Chou - 夜曲.mp3", 1u, 12000u, 200000u, 0,
+                           title, sizeof(title), compact, sizeof(compact), sub, sizeof(sub));
+    CHECK(strcmp(title, "Jay.Chou - 夜曲") == 0, "island title strips extension");
+    CHECK(strcmp(compact, "夜风吹过窗台") == 0, "island compact shows live lyric");
+    CHECK(strcmp(sub, "夜风吹过窗台") == 0, "island sub shows live lyric");
+    CHECK(strstr(compact, "♪") == NULL && strstr(compact, "▶") == NULL && strstr(compact, "‖") == NULL,
+          "island compact must not contain tofu glyphs");
+    CHECK(strstr(sub, "♪") == NULL && strstr(sub, "▶") == NULL && strstr(sub, "‖") == NULL,
+          "island sub must not contain tofu glyphs");
+
+    /* Active lyric while paused */
+    mp_format_island_texts("/data/music/Jay.Chou - 夜曲.mp3", 0u, 12000u, 200000u, 0,
+                           title, sizeof(title), compact, sizeof(compact), sub, sizeof(sub));
+    CHECK(strcmp(compact, "已暂停") == 0, "island compact shows paused state");
+    CHECK(strcmp(sub, "[已暂停] 夜风吹过窗台") == 0, "island sub prefixes paused state");
+
+    /* Interlude before first lyric timestamp */
+    mp_format_island_texts("/data/music/demo.mp3", 1u, 5000u, 200000u, -1,
+                           title, sizeof(title), compact, sizeof(compact), sub, sizeof(sub));
+    CHECK(strcmp(compact, "demo") == 0, "interlude compact falls back to stem");
+    CHECK(strcmp(sub, "间奏 · 0:05 / 3:20") == 0, "interlude sub mismatch");
+
+    /* No LRC loaded */
+    mp_lrc_clear();
+    mp_format_island_texts("/data/music/demo.mp3", 1u, 65000u, 200000u, -1,
+                           title, sizeof(title), compact, sizeof(compact), sub, sizeof(sub));
+    CHECK(strcmp(compact, "demo") == 0, "no-LRC compact falls back to stem");
+    CHECK(strcmp(sub, "扬声器播放中 · 1:05 / 3:20") == 0, "no-LRC playing sub mismatch");
+
+    mp_format_island_texts("/data/music/demo.mp3", 0u, 65000u, 200000u, -1,
+                           title, sizeof(title), compact, sizeof(compact), sub, sizeof(sub));
+    CHECK(strcmp(sub, "已暂停 · 1:05 / 3:20") == 0, "no-LRC paused sub mismatch");
+}
+
 int main(void)
 {
     test_volume_table();
     test_lrc_parser();
     test_lrc_before_first_line();
     test_utf8_trunc_and_split();
+    test_island_formatting();
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s)\n", g_failures);
         return 1;
