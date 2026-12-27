@@ -150,11 +150,11 @@ When filing an issue at [`https://canopus-store-o65m.pages.dev/feedback/`](https
 
 ---
 
-## 8. Control Center Liquid Glass v2.1 & Stock OS 3 Widgets Verification (`o65m_core v1.5.0`)
+## 8. Control Center Liquid Glass v2.1 & Stock OS 3 Widgets Verification (`o65m_core v1.5.6`)
 
 > **Default release status**: Production `os4` / `os4_private` builds keep **stock OS 3 widgets** for layout stability and apply **HyperOS 4 Liquid Glass v2.1** to all 26 Control Center tiles (including the `battery_around.bin` rim fix). Opt-in Phase 1 OS 4 `.res` widget porting remains available via `scripts/port_os4_widgets.py` (`--port-os4-widgets [--os4-widgets-groups <all|health|weather|media|sports|time>]`).
 
-1. **Control Center 60 FPS Pipeline & Liquid Glass v2.1 (`o65m_core v1.5.0`)**:
+1. **Control Center 60 FPS Pipeline & Liquid Glass v2.1 (`o65m_core v1.5.6`)**:
    - Pull down Control Center from the watchface: verify smooth 60 FPS entrance/exit animation, crisp crystal rim on all 26 tiles, clean `battery_around.bin` ring border, and pre-rendered watchface blur backdrop without frame drops or flicker.
 2. **Stock OS 3 Widgets & Super Island Glass**:
    - Swipe through negative-one-screen widgets (Activity, HR, Weather, Sleep, Media): confirm clean stock OS 3 rendering with zero `112×128` blue block artifacts (`v1.4.13+` disables the `112×128` widget `S:` intercept).

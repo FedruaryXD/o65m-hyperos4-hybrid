@@ -1,4 +1,4 @@
-# `notify-bridge-o65m`（v0.1.0）
+# `notify-bridge-o65m`（v0.1.1，已归档并入 `o65m_core`）
 
 REDMI Watch 5 eSIM（`o65m` `3.110.078`）快应用托管通知、灵动胶囊与点击跳回路由桥接模块。
 
@@ -12,7 +12,7 @@ REDMI Watch 5 eSIM（`o65m` `3.110.078`）快应用托管通知、灵动胶囊�
 
 ## 构建与部署
 
-1. 将本目录放入 `RedmiWatch5-ReserchNote/canopus/modules/notify-bridge-o65m/`。
+1. 将本目录放入 `o65m-hyperos4-hybrid/canopus/modules/notify-bridge-o65m/`（日常使用请直接安装商店版 `o65m_core`，本独立模块仅保留归档参考）。
 2. 按 `motion_vg_pill_ex/motion_vg_pill_ex.patch.md` 更新 `motion-vg-o65m`（如暂不更新，`notify_bridge` 会自动降级到旧版 `show_pill` 或 `ctx->notify->post`）。
 3. 使用 Canopus SDK 构建并推送：
    ```bash

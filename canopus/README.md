@@ -24,21 +24,22 @@ When built via `scripts/patch_quickapp_romfs.py --inject-canopus-supervisor ... 
 5. Executes `/data/canopus/cpc_boot_init.wasm` (user override) or `/quickapp/cpc_boot_init.wasm` (ROMFS fallback) via `iwasm --interp --heap-size=16384`.
 6. Logs output to `/data/canopus/boot.log` and removes `/data/canopus/.loading` on completion.
 
-## Installable Canopus Modules (`canopus/modules/` — 16 Total: 11 Published + 5 Archived)
+## Installable Canopus Modules (`canopus/modules/` — 17 Total: 12 Published + 5 Archived)
 
-All 11 published modules are built/verified in `.github/workflows/build-release.yml` and published to GitHub Releases (`SHA256SUMS.txt`) and Canopus Store (`manifest.json`):
+All 12 published modules are built/verified in `.github/workflows/build-release.yml` and published to GitHub Releases (`SHA256SUMS.txt`) and Canopus Store (`manifest.json`):
 
-### Published Store Modules (11)
-- `o65m_core` `v1.5.0` (`canopus/modules/o65m-core-o65m/`): Unified HyperOS 4 core engine — 60 FPS Control Center animation pipeline & pre-rendered watchface blur, Q12 real-time frosted glass, VelaMotion 60 FPS Super Island 2.0, QuickApp NotifyBridge & soft-tombstone/lease SDK, native screenshot, 6 h MASS GC, and read-only HRV status
-- `video_player` `v2.1.9` (`canopus/modules/video-player-o65m/`): Hardware H.264/AAC (Hantro x170 + VG-Lite) player & File IPC service
+### Published Store Modules (12)
+- `o65m_core` `v1.5.6` (`canopus/modules/o65m-core-o65m/`): Unified HyperOS 4 core engine — 60 FPS Control Center animation pipeline & pre-rendered watchface blur, Q12 real-time frosted glass, VelaMotion 60 FPS Super Island 2.0, 100-step Q8 stepless system volume sync, on-demand GPS + Aliyun NTP time sync, QuickApp NotifyBridge & soft-tombstone/lease SDK, native screenshot, 6 h MASS GC, and read-only HRV status
+- `video_player` `v2.2.0` (`canopus/modules/video-player-o65m/`): Hardware H.264/AAC (Hantro x170 + VG-Lite) player & File IPC service with `o65m_core` 100-step system volume sync
+- `music_player` `v1.3.1` (`canopus/modules/music-player-o65m/`): Native C speaker music player with fullscreen LVGL UI, crown 100-step volume sync via `o65m_core`, LRC lyrics, Super Island takeover, and `WatchMusic` HTTP sync
 - `cpu_freq` `v2.0.0` (`canopus/modules/cpu-freq-o65m/`): eSIM-safe native `cpufreq_qos` frequency controller (`200/250/333/500 MHz`)
 - `scrollbar` `v7.0.2` (`canopus/modules/scrollbar-o65m/`): Lightweight native LVGL scrollbar enhancer
-- `rec_export` `v1.3.0` (`canopus/modules/rec-export-o65m/`): Rate-limited recording exporter with resume and HTTP proxy support
+- `rec_export` `v1.4.1` (`canopus/modules/rec-export-o65m/`): Rate-limited voice recording & system log (`Crash`/`power`/`Canopus`) exporter (`录音与日志导出`) with resume, in-progress cancel, and save-path guidance
 - `sleep_h4` `v2.1.0` (`canopus/modules/sleep-h4-o65m/`): HyperOS 4 sleep & nocturnal HRV app with 7-day trend and V6 JSONL snapshot export
 - `pressure_h4` `v1.1.0` (`canopus/modules/pressure-h4-o65m/`): HyperOS 4 native stress/emotion viewer (4 tiers)
 - `breath_h4` `v1.1.0` (`canopus/modules/breath-h4-o65m/`): HyperOS 4 native guided breathing app with ABI 2 haptics
 - `astrolink` `v0.1.4` (`canopus/modules/astrolink-o65m/`, Rust): Companion BLE discovery & bidirectional L2CAP LE CoC link (`resident-after-activation`, checked extension registration, idle timer suspension, hardware verification pending)
-- `audio_probe` `v1.0.0` (`canopus/modules/audio-probe-o65m/`): Direct `mediad` (`Music` / `InMedia1`) speaker audio pipeline probe with built-in 440 Hz 2 s WAV test tone
+- `audio_probe` `v1.0.3` (`canopus/modules/audio-probe-o65m/`): Direct `mediad` (`Music` / `InMedia1`) speaker audio pipeline probe with built-in 440 Hz 2 s WAV test tone
 - `vib_player` `v1.1.0` (`canopus/modules/vib-player-o65m/`, Rust): Local speaker music player ported from vibplayer (library, playlists, covers, LRC lyrics, VHAP-to-WAV + MP3/M4A/OGG/WAV via `mediad`)
 
 ### Archived / Reference Modules (5, not published to Store)
