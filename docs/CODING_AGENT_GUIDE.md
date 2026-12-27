@@ -2,14 +2,14 @@
 
 > 本文档专为使用 **Coding Agent**（Claude Code、Cursor、Codex、Google Antigravity、Gemini CLI、GitHub Copilot 等）参与本仓库开发的贡献者编写，帮助你在 **10 秒内** 为 Agent 建立准确、无幻觉的全仓库上下文。
 >
-> 如需 Canopus ABI 2 原生 C 模块的逐条机器级约束与代码模板，请配合根目录 [`AGENTS.md`](../AGENTS.md) 一起提供给 Agent。
+> 如需 Canopus ABI 2 原生 C/Rust 模块的逐条机器级约束与代码模板，请配合根目录 [`AGENTS.md`](../AGENTS.md) 一起提供给 Agent。
 
 ## 一、10 秒快速投喂（推荐 Prompt 模板）
 
 克隆仓库后，直接将下面这段提示词发给你的 Coding Agent，让它先建立基线认知再动代码：
 
 ```text
-请先阅读仓库中的 docs/CODING_AGENT_GUIDE.md。如果本次任务涉及 Canopus 原生 C 模块，请同时阅读 AGENTS.md。
+请先阅读仓库中的 docs/CODING_AGENT_GUIDE.md。如果本次任务涉及 Canopus 原生 C/Rust 模块，请同时阅读 AGENTS.md。
 严格遵守文档中的 o65m (3.110.078) 硬件约束、NuttX 禁忌、地址核验规则与本地测试门槛；
 严禁凭空猜测或从其他小米穿戴机型外推固件函数地址。
 阅读完成后，告诉我本次任务需要改动的文件清单与验证计划，再开始修改。
@@ -24,7 +24,7 @@
 目标平台是 REDMI Watch 5 eSIM（o65m，固件 3.110.078，target_id = redmi-watch-5-esim-3.110.078），基于 Canopus ABI 2。
 
 我要开发一个直接出现在手表主屏幕（桌面启动器）的 Canopus 原生应用：
-1. 参考 $CANOPUS_ROOT/modules/sleep-h4-o65m/的结构实现。
+1. 参考 canopus/modules/sleep-h4-o65m/ 的结构实现。
 2. 默认采用 Managed UI 模式：先在 activate() 中调用 ctx->ui->set_entry(ctx, &s_ui_entry) 注册声明式 UI，再检查 canopus_services_has(ctx, CANOPUS_SVC_LAUNCHER, 1) 与 ctx->launcher->register_app，传入 canopus_app_entry_v1（pages = NULL, page_count = 0）将其注册到手表主屏幕。
 3. 图标路径使用 [resources].files 打包 LVGL v9 .bin 资源（解包后路径为 /data/canopus/m.<module_id>/<icon>.bin，总长 <= 95 字节），或先传 NULL 使用默认 Canopus 图标。
 4. 严格遵守 AGENTS.md 的全部红线：
@@ -57,20 +57,21 @@
 
 | 任务类型 | 必读上下文文件 | 核心代码目录 / 参考样本 |
 | :--- | :--- | :--- |
-| **开发 / 修改 Canopus 原生 C 模块** | `AGENTS.md`、`docs/CANOPUS_O65M_MODULE_DEV_GUIDE.md` | `canopus/modules/cpu-freq-o65m/`（声明式 UI）、`canopus/modules/rec-export-o65m/`（后台 `curl` + BLE L2）、`canopus/modules/video-player-o65m/`（VPU/Socket/IPC） |
-| **开发主屏幕独立 Canopus 原生应用（桌面图标）** | `AGENTS.md`、`docs/CANOPUS_O65M_MODULE_DEV_GUIDE.md`、`$CANOPUS_ROOT/docs/canopus-services-specification.md`（§2.13） | `$CANOPUS_ROOT/modules/sleep-h4-o65m/` |
-| **修改固件二进制补丁 / OTA 打包器** | `docs/DEVELOPER_GUIDE.md`、`analysis/AP-PATCH-ACCEPTANCE-RECOVERY.md` | `tools/o65m-pack/`（Rust 主力引擎）、`scripts/patch_o65m_3110078.py`（Python 参考实现，需与 Rust 保持字节一致）、`scripts/patch_quickapp_romfs.py`、`scripts/build_incremental_ota.py` |
-| **开发表端 Vela 快应用（`.rpk`）** | `canopus/modules/video-player-o65m/README.md`（若需硬解播放） | `canopus_store/`、`hrv_quickapp/`、`debug_quickapp/`、`iptv_quickapp/` |
+| **开发 / 修改 Canopus 原生 C 模块** | `AGENTS.md`、`docs/CANOPUS_O65M_MODULE_DEV_GUIDE.md` | `canopus/modules/o65m-core-o65m/`（核心引擎/控制中心/超级岛）、`canopus/modules/cpu-freq-o65m/`（声明式 UI）、`canopus/modules/rec-export-o65m/`（后台 `curl` + BLE L2）、`canopus/modules/video-player-o65m/`（VPU/Socket/IPC）、`canopus/modules/audio-probe-o65m/`（`mediad` 纯音频） |
+| **开发 / 修改 Canopus 原生 Rust 模块** | `AGENTS.md`（§7 `RULE-13`）、`docs/CANOPUS_O65M_MODULE_DEV_GUIDE.md`（§9） | `canopus/templates/rust-o65m/`（标准模板）、`canopus/modules/astrolink-o65m/`（BLE LE CoC + `legacy-host`）、`canopus/modules/vib-player-o65m/`（本地扬声器播放器） |
+| **开发主屏幕独立 Canopus 原生应用（桌面图标）** | `AGENTS.md`、`docs/CANOPUS_O65M_MODULE_DEV_GUIDE.md`、`$CANOPUS_ROOT/docs/canopus-services-specification.md`（§2.13） | `canopus/modules/sleep-h4-o65m/`、`canopus/modules/pressure-h4-o65m/`、`canopus/modules/breath-h4-o65m/` |
+| **修改固件二进制补丁 / OTA 打包器** | `docs/DEVELOPER_GUIDE.md`、`analysis/AP-PATCH-ACCEPTANCE-RECOVERY.md` | `tools/o65m-pack/`（Rust 主力引擎）、`scripts/patch_o65m_3110078.py`（Python 参考实现，需与 Rust 保持字节一致）、`scripts/patch_quickapp_romfs.py`、`scripts/build_incremental_ota.py`、`scripts/liquid_glass_control_center.py` |
+| **开发表端 Vela 快应用（`.rpk`）** | `canopus/modules/video-player-o65m/README.md`（若需硬解播放）、`canopus_store/README.md`（若涉及商店/OTA） | `canopus_store/`、`hrv_quickapp/`、`debug_quickapp/`、`iptv_quickapp/` |
 | **开发 WAMR 原生守护进程（`.wasm`）** | `analysis/NATIVE-DEBUG-AND-WAMR.md` | `debug_bridge/`（利用固件内置 `iwasm` 导出的 691 个原生 C/POSIX/Socket 符号） |
 | **修改宿主机 / Termux 配套服务** | `rec_export_server/README.md` | `rec_export_server/rec_server.py`、`rec_export_server/test_rec_server.py` |
 | **复用 HyperOS 4 LVGL v9 视觉资源** | `assets/h4_reusable/README.md`、`assets/h4_reusable/MANIFEST.json` | `assets/h4_reusable/`（已按分辨率与格式分类提取） |
-| **更新用户/开发者文档与文档站** | `docs/USER_GUIDE.md`、`docs/DEVELOPER_GUIDE.md`、`docs/ROADMAP.md` | `scripts/build_docs_site.py`、`scripts/test_build_docs_site.py` |
+| **更新用户/开发者文档、文档站与 Release 模板** | `docs/USER_GUIDE.md`、`docs/DEVELOPER_GUIDE.md`、`docs/ROADMAP.md` | `scripts/build_docs_site.py`、`scripts/test_build_docs_site.py`、`scripts/generate_release_notes.py`、`scripts/test_generate_release_notes.py` |
 
 ## 四、铁律与高频踩坑清单（必告知 Agent）
 
 在开始改代码前，务必确保 Agent 遵守以下高危红线：
 
-1. **绝不猜测固件地址**：所有固件函数地址必须来自 `$CANOPUS_ROOT/targets/redmi-watch-5-esim-3.110.078/symbols/*.json`、`canopus/modules/video-player-o65m/symbols/*.json` 或对 `3.110.078` `vela_ap.bin` 的直接反汇编；Thumb-2 可调用函数地址必须置位 bit 0（奇数），数据指针保持偶对齐。
+1. **绝不猜测固件地址**：所有固件函数地址必须来自 `$CANOPUS_ROOT/targets/redmi-watch-5-esim-3.110.078/symbols/*.json`、模块自带 `symbols/*.json`（`video-player-o65m` / `o65m-core-o65m` / `audio-probe-o65m`）或对 `3.110.078` `vela_ap.bin` 的直接反汇编；Thumb-2 可调用函数地址必须置位 bit 0（奇数），数据指针保持偶对齐。
 2. **通过 Canopus `elf-verifier`（`CAN-P1-011`）**：校验器会扫描可执行段以及所有非 `SHF_STRINGS` 的 `.data` / `.rodata` 段是否包含 `[0x605C0000, 0x61AB6000)` 范围内的 4 字节字。传递给函数或 `argv` 的纯字符串字面量应保持在 `SHF_STRINGS`（`.rodata.str1.1`），结构体内的定长 `char[]` 若意外拼出该区间 ASCII 字，需在 `Canopus.toml` 的 `[build].allowed_constants` 中显式注明来源或改为运行时填充。
 3. **NuttX 与 LVGL `o65m` 实机差异**：
    - `open()` 标志：`O_RDONLY=0x0001`、`O_WRONLY=0x0002`、`O_CREAT=0x0004`（**严禁写 `0x0008`**，那是 `O_EXCL`）、`O_TRUNC=0x0020`。
@@ -83,10 +84,10 @@
    - **WAMR 多实例**：固件内 `iwasm` 与 `/etc/ofonod.aot` 共享全局 BSS，任何涉及 `iwasm` 的补丁不得破坏 `--fix-wamr-multi-instance`。
    - **NuttX NSH 调试禁忌**：脚本 `if` 嵌套不得超过 2 层（`CONFIG_NSH_NESTDEPTH=3`）；仅用 `ls -l`（无 `ls -la`）；严禁通过调试桥执行 `uorb_listener -l`；严禁对 Write-Only 缓存寄存器（`0xe000ef70` / `0xe000ef50`）执行 `mw`。
 5. **静态分发单文件 `< 25 MiB` 体积门禁**：
-   - 所有随站点托管的静态产物（包括 `pages_dist/ota/` 下的 `*_slim.zip` / `*_ddelta.zip` 增量 OTA 包与外置资源）单文件必须严格小于 **25 MiB（`26,214,400` 字节）**，由 `scripts/stage_pages_ota.py` 自动校验。
-   - 若未来多分区 `slim` 包体积逼近或超过 25 MiB，应按分区拆分为两个顺序刷入的 OTA 包（例如 `part1` 刷 `ap`/`sensor`，`part2` 刷 `quickapp`/`app`），单分区本身超 25 MiB 的 `*-hybrid-*` 包则仅走 GitHub Releases。
+   - 所有随站点托管的静态产物（包括 `pages_dist/ota/` 下的 `*_code_slim.zip` 增量 OTA 包与外置资源）单文件必须严格小于 **25 MiB（`26,214,400` 字节）**，由 `scripts/stage_pages_ota.py` 自动校验。
+   - 若未来多分区增量包体积逼近或超过 25 MiB，应按分区拆分为顺序刷入包，超限全量包仅走 GitHub Releases。
 6. **文档与受众边界**：
-   - 任何功能新增、参数变更或模块发版，必须同步更新 `docs/USER_GUIDE.md`、`docs/DEVELOPER_GUIDE.md` 与 `docs/ROADMAP.md`。
+   - 任何功能新增、参数变更或模块发版，必须同步更新 `docs/USER_GUIDE.md`、`docs/DEVELOPER_GUIDE.md`、`docs/ROADMAP.md` 与 `scripts/generate_release_notes.py`（若新增商店发布模块）。
    - `docs/USER_GUIDE.md` 面向普通玩家，**禁止出现十六进制地址、汇编或底层逆向细节**；公开文档中不要写入个人部署凭据或私有运维配置。
 
 ## 五、本地验证门槛（提交前必跑）
@@ -94,10 +95,13 @@
 让 Coding Agent 在宣布完成前，按改动范围执行对应检查：
 
 ```bash
+# 0. 全仓一键发布前体检（推荐优先跑，覆盖清单、Node 24 工作流、Python 单测与 C 宿主单测）
+python3 scripts/preflight_o65m.py
+
 # 1. Rust 固件打包引擎（改动 tools/o65m-pack/ 时必跑）
 cd tools/o65m-pack && cargo test && cd ../..
 
-# 2. Python 补丁、文档站与中转服务单测
+# 2. Python 补丁、文档站、Release 说明与中转服务单测
 PYTHONPATH=. python3 -m unittest discover -s scripts -p "test_*.py" -v
 python3 -m unittest rec_export_server/test_rec_server.py -v
 
@@ -107,7 +111,7 @@ cd hrv_quickapp && npm test && cd ..
 cd debug_quickapp && npm test && cd ..
 cd iptv_quickapp && npm test && cd ..
 
-# 4. Canopus 原生 C 模块构建与打包（需已配置 CANOPUS_ROOT）
+# 4. Canopus 原生 C/Rust 模块构建与打包（需已配置 CANOPUS_ROOT）
 "$CANOPUS_ROOT/target/release/canopus" build --manifest canopus/modules/<mod>-o65m/Canopus.toml
 "$CANOPUS_ROOT/target/release/canopus" package --manifest canopus/modules/<mod>-o65m/Canopus.toml
 
@@ -117,6 +121,6 @@ git diff --check
 
 ## 六、高效提问与拆分建议
 
-- **先给边界再写代码**：告诉 Agent 目标受众（表端 C / 快应用 JS / 宿主机 Python / Rust 打包器）与明确的非目标，避免它顺手重构无关文件。
+- **先给边界再写代码**：告诉 Agent 目标受众（表端 C/Rust / 快应用 JS / 宿主机 Python / Rust 打包器）与明确的非目标，避免它顺手重构无关文件。
 - **跨仓库改动分步做**：Canopus SDK / 符号表在 `xxvinciaxx/Canopus`（`feat/o65m`），本仓库只放模块、固件补丁、快应用与文档；涉及新增符号时先在 Canopus 侧生成并校验，再同步到本仓库。
 - **要求先跑验证再给结论**：在 Prompt 里明确要求 Agent 输出实际运行过的命令与测试结果，不要只靠静态阅读宣称“编译通过”。

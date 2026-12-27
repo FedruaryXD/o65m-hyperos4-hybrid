@@ -9,25 +9,26 @@
 | 固件基础补丁 | `o65m-pack` Rust 打包引擎 + Python 补丁 | 已发布 | 应用/表盘上限 `20 → 256`、空间保留 `350 MB → 32 MB`、精简 17 个冗余轻应用（省约 6.49 MB）、禁用 `onetrack` |
 | 通信与稳定性 | WAMR 多实例 eSIM 修复 | 已发布 | 修复二次启动 `iwasm` 破坏 `/etc/ofonod.aot` 导致的 eSIM/通话/飞行模式异常 |
 | 定位与导航 | GNSS 全套修复（GPS 零值过滤 + 海拔 + EPO） | 已发布 | 实机窗边 14 秒定位成功，修复快应用 `system.geolocation` 静止/无 GST 时丢帧与海拔锁死 |
-| 防变砖与崩溃隔离 | 两级安全模式 + 单模块崩溃面包屑隔离 (`-28`) | 已完成 | +30s 错峰启动、`/data/canopus/load.<id>.dirty` 单模块崩溃隔离（`CANOPUS_SUP_ERR_LOAD_CRASH = -28`），453 项宿主 Supervisor 单测通过，Store 支持可视化隔离提示与恢复；MPU 深睡重载审计完成（`analysis/O65M-MPU-DEEPSLEEP-AUDIT.md`） |
-| Canopus 生态与商店 | Supervisor + Native Manager + Store (`disable`/`remove`/`mass_install`) | 已完成 | 目标配置升级 `cortex-m55` / `armv8.1-m.main`，193 项符号 100% 通过 Draft7 Schema 校验（含 9 项实机回填与 `CANOPUS_SUP_VIBRATOR_CANCEL = 0x60F1D11D`），L2 15s 深度休眠门控，Store 新增禁用/卸载/`uninstall_app.db` 保护与 USTAR `mass_install` 离线大包消费 |
-| 影音与导出 | `video_player` + `rec_export v1.3.0` + `iptv_quickapp` | 已发布 | Hantro x170 硬解 + VG-Lite 渲染 + File IPC 嵌入式硬解；`100 KB/s` 稳态限速 + 断点续传 + `/videos/` Range 206 与 `/proxy` TLS 卸载代理 |
-| 性能与体验 | `cpu_freq v2.0.0` + `scrollbar` + `ui_boost.wasm` | 已完成 | 亮屏持续/动态调频迁入原生模块；`ui_boost.wasm` 接入 CI 构建并新增宿主 C 单测；优化 `ui_boost`/`scrollbar`/`o65m_core`/`video_player` 轮询开销 |
-| 健康监测套件 | `sleep_h4 v2.1.0` + `pressure_h4 v1.1.0` + `breath_h4 v1.1.0` + HRV 开放导出与看板 | 已完成 | `sleep_h4 v2.1.0` 支持 7 天睡眠趋势与 V6 JSONL 快照导出；`scripts/hrv_open_export.py` 与 `scripts/hrv_dashboard.py`（及 `hrv_export_server.py`）完整解析并可视化 `sleepSnapshots`（7 天时长趋势、睡眠分期、效率、睡眠动物徽章、夜间 HRV）；同步移植 `pressure_h4 v1.1.0` 与 `breath_h4 v1.1.0` |
-| 资产与动效工具链 | `port_q65_assets.py` + `port_hyperos4_assets.py` + `svg2vmot.py` | 已完成 | 纯 Python LZ4→RLE 表盘转码与 `q65` RPK 移植；`grasslte` 可选 `os40anim`/音效/科学计算器 RPK 开关；`svg2vmot.py` 支持三次贝塞尔缓动、变换时间轴与 `--inspect` 二进制校验 |
+| 防变砖与崩溃隔离 | 两级安全模式 + 单模块崩溃面包屑隔离 (`-28`) | 已发布 | +30s 错峰启动、`/data/canopus/load.<id>.dirty` 单模块崩溃隔离（`CANOPUS_SUP_ERR_LOAD_CRASH = -28`），453 项宿主 Supervisor 单测通过，Store 支持可视化隔离提示与恢复；MPU 深睡重载审计完成（`analysis/O65M-MPU-DEEPSLEEP-AUDIT.md`） |
+| 控制中心与动效管线 | `o65m_core v1.5.0` + HyperOS 4 Liquid Glass v2.1 | 已完成 | 重绘 26 枚控制中心水晶液态玻璃瓦片（含 `battery_around.bin` 边框修复），`o65m_core v1.5.0` 复刻 HyperOS 4 60 FPS 控制中心动画管线与表盘预渲染毛玻璃；禁用有缺陷的 `112×128` 卡片 `S:` 拦截、消除超级岛黑色残留重影，默认稳定保留原厂 OS 3 负一屏小组件 |
+| Canopus 生态与商店 | Supervisor + Native Manager + `canopus_store v1.2.6` | 已发布 | 目标配置升级 `cortex-m55` / `armv8.1-m.main`，193 项符号 100% 通过 Draft7 Schema 校验；Store 新增国内反代优先源（`store-cf.luomu-theend.xyz`）、**表端 eSIM 增量固件 OTA**（30% 电量门禁 + 桥接端分片 SHA-256 + 原子重命名）、禁用/卸载/`uninstall_app.db` 保护与 USTAR `mass_install` |
+| 影音、音频与蓝牙通信 | `video_player v2.1.9` + `rec_export v1.3.0` + `vib_player v1.1.0` + `audio_probe v1.0.0` + `astrolink v0.1.3` | 已完成 | Hantro x170 硬解 + VG-Lite 渲染 + File IPC；`rec_export` 100 KB/s 断点续传与 `/proxy` TLS 卸载；新增 `vib_player`（Rust 本地扬声器音乐播放器）、`audio_probe`（`mediad` 纯音频探针）与 `astrolink v0.1.3`（Rust BLE LE CoC 直连，修复激活期 `-1104`/`-1101` 拦截） |
+| 性能与体验 | `cpu_freq v2.0.0` + `scrollbar v7.0.2` + `ui_boost.wasm` | 已发布 | 亮屏持续/动态调频迁入原生模块；`ui_boost.wasm` 接入 CI 构建并新增宿主 C 单测；优化 `ui_boost`/`scrollbar`/`o65m_core`/`video_player` 轮询开销 |
+| 健康监测套件 | `sleep_h4 v2.1.0` + `pressure_h4 v1.1.0` + `breath_h4 v1.1.0` + HRV 开放导出与看板 | 已发布 | `sleep_h4 v2.1.0` 支持 7 天睡眠趋势与 V6 JSONL 快照导出；`scripts/hrv_open_export.py` 与 `scripts/hrv_dashboard.py`（及 `hrv_export_server.py`）完整解析并可视化 `sleepSnapshots`；同步发布 `pressure_h4 v1.1.0` 与 `breath_h4 v1.1.0` |
+| 资产与动效工具链 | `port_q65_assets.py` + `port_hyperos4_assets.py` + `liquid_glass_control_center.py` + `svg2vmot.py` | 已完成 | 纯 Python LZ4→RLE 表盘转码与 `q65` RPK 移植；控制中心液态玻璃瓦片生成器；`grasslte` 可选 `os40anim`/音效/科学计算器 RPK 开关；`svg2vmot.py` 三次贝塞尔缓动与 `--inspect` 二进制校验 |
 | 离线传输与调试 | `pack_mass_module.py` + `push_mass_module.py` + `rfcomm_console.py` | 已完成 | 零依赖 USTAR `.mass` 打包与一键推送/触发 `mass_install`/轮询 `store_status.json`（含 `-28` 隔离诊断）CLI；标准库 RFCOMM SPP (`UUID 0x1101`, `SCN 5`) 交互控制台 |
-| CI/CD 与质量门禁 | 全量 Node 24 工作流 + `preflight_o65m.py` + 模块 100% 一致性 | 已完成 | `Canopus` CI 接入 `test-supervisor` 与 `validate_o65m_target.py`；`o65m-hyperos4-hybrid` CI 接入全部 21+ Python 单测套件与 3 项 C 宿主单测；新增单命令发布前体检工具 `scripts/preflight_o65m.py`；`Canopus/modules/` 与 `canopus/modules/` 14 个模块 100% 字节一致 |
+| CI/CD 与质量门禁 | 全量 Node 24 工作流 + `preflight_o65m.py` + 16 模块仓库管理 | 已完成 | `Canopus` CI 接入 `test-supervisor` 与 `validate_o65m_target.py`；`o65m-hyperos4-hybrid` CI 接入全部 Python 单测套件与 C 宿主单测；单命令发布前体检 `scripts/preflight_o65m.py`；仓库共维护 **16 个模块**（11 个活跃发布至 Canopus Store，5 个归档参考模块） |
 
 ## 二、仅剩实机硬件验证项（Hardware-Only Verification）
 
-以下事项在软件代码、单测与 CI 层面均已全部闭环，仅需持有 **REDMI Watch 5 eSIM (`o65m`, FW `3.110.078`)** 实机的社区测试者按 `docs/TESTER_GUIDE_O65M.md` 完成真机验收：
+以下事项在软件代码、单测与 CI 层面均已闭环，需持有 **REDMI Watch 5 eSIM (`o65m`, FW `3.110.078`)** 实机的社区测试者按 `docs/TESTER_GUIDE_O65M.md` 完成真机验收：
 
-1. **多模块并发启动与 `-28` 崩溃隔离实测**：同时启用 `o65m_core` + `sleep_h4` + `pressure_h4` + `breath_h4` + `cpu_freq` + `scrollbar`，模拟异常模块验证 `/data/canopus/load.<id>.dirty` 隔离与 Store 恢复流程。
-2. **深度休眠后 MPU 持久化与 L2 15s 门控功耗**：验证锁屏深睡唤醒后 `RLAR.PXN=0` 持久化、模块执行不触发 MemManage，以及夜间待机功耗曲线。
-3. **`mass_install` 与 RFCOMM SPP 实机链路**：使用 `scripts/push_mass_module.py` + `scripts/rfcomm_console.py` 验证真机 `/data/mass/` 落盘、USTAR 解包安装与重启生效。
-4. **`sleep_h4 v2.1.0` V6 JSONL 实机导出**：佩戴过夜采集 7 天趋势与夜间 HRV，确认导出的 V6 JSONL 在 `hrv_open_export.py` 与 `hrv_dashboard.py` 中端到端展示无误。
-5. **原厂资源增量热更与表盘转码验收**：首次刷入尾置布局全量包后实测 `code_slim` 增量更新，并检查 `port_q65_assets.py` LZ4→RLE 表盘与天气/媒体图标在表盘上的实机显示效果。
-6. **`notify_bridge` 胶囊与 `o65m_core` 超级岛实测**：验证定时提醒、倒计时胶囊、点击跳转快应用路由与超级岛手势交互。
+1. **HyperOS 4 控制中心 60 FPS 管线与液态玻璃 v2.1 验收**：刷入新版固件并升级 `o65m_core v1.5.0`，检查 26 枚水晶瓦片与 `battery_around.bin` 边框显示、下拉控制中心 60 FPS 动画流畅度与表盘预渲染毛玻璃背景，确认负一屏原厂 OS 3 小组件正常无花屏。
+2. **`astrolink v0.1.3` 激活与 BLE LE CoC 通信实测**：验证开机早启及打开模块商店期间激活 `astrolink` 不再触发 `-1104` / `-1101`，并与手机端建立稳定的双向 L2CAP LE CoC 通信。
+3. **`canopus_store v1.2.6` 表端 eSIM 增量 OTA 验收**：测试国内反代源（`store-cf.luomu-theend.xyz`）拉取 `/ota/manifest.json`、低于 30% 电量拦截提示、下载后桥接端分片 SHA-256 校验与原子落盘流程。
+4. **`vib_player v1.1.0` 与 `audio_probe v1.0.0` 扬声器实机验证**：验证 `audio_probe` 440 Hz 2 秒测试音、硬浮点音量调节与淡出退出，以及 `vib_player` 本地曲库播放、封面、LRC 歌词与手机插件导歌。
+5. **多模块并发启动与 `-28` 崩溃隔离 / 深睡 MPU 持久化**：同时启用多模块验证 `/data/canopus/load.<id>.dirty` 隔离恢复、锁屏深睡 >= 5 min 唤醒后 `RLAR.PXN=0` 持久化，以及夜间待机功耗曲线。
+6. **`sleep_h4 v2.1.0` V6 JSONL 导出与 `mass_install` / RFCOMM SPP 实机链路**：验证佩戴过夜 7 天趋势导出、离线 `.mass` 推送安装与 `o65m_core` 超级岛交互。
 
 ## 三、已明确 `wontfix` 项
 

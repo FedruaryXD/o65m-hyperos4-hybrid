@@ -18,7 +18,7 @@
 | Canopus Repo & Branch | `xxvinciaxx/Canopus` (`feat/o65m`), env `CANOPUS_ROOT` |
 | Module Repo | `xxvinciaxx/o65m-hyperos4-hybrid` (`canopus/modules/<name>-o65m/`) |
 | Built-in Target Symbols | 193 JSONs (100% Draft7 schema validated) in `$CANOPUS_ROOT/targets/redmi-watch-5-esim-3.110.078/symbols/` |
-| Extended Video/Net Symbols | 15 JSONs in `canopus/modules/video-player-o65m/symbols/` |
+| Extended Module Symbols | `canopus/modules/video-player-o65m/symbols/` (15 JSONs), `o65m-core-o65m/symbols/`, and `audio-probe-o65m/symbols/` |
 | Push CLI & Env Vars | `canopus-push` using `CANOPUS_DEVICE` and `CANOPUS_AUTHKEY` (BLE L2 `0x43`) |
 
 ---
@@ -267,8 +267,8 @@ static int32_t mod_activate(const struct canopus_context_v1 *ctx) {
 | `FW_LV_TIMER_CREATE` / `FW_LV_TIMER_DEL` | `0x60A616F5` / `0x60A61769` | Already in `canopus_target_config.h` |
 | `FW_APP_LOOKUP` | `0x60F02C49` | Crash-verified on o65m hardware |
 | `FW_LVX_LIST_ITEM_UPDATE` | `0x60B3C0BD` | Crash-verified; pair with `FW_LVX_LIST_ITEM_FORWARDS_TRAILING=1u` |
-| `lvx_video_frame_cb` | `0x60AAE679` | Not in 105-symbol base pack; needs `allowed_constants` or JSON |
-| `lvx_video_set_event_cb` | `0x60AAE955` | Not in 105-symbol base pack; needs `allowed_constants` or JSON |
+| `lvx_video_frame_cb` | `0x60AAE679` | Not in 193-symbol base pack; needs `allowed_constants` or JSON |
+| `lvx_video_set_event_cb` | `0x60AAE955` | Not in 193-symbol base pack; needs `allowed_constants` or JSON |
 | `media_graph_send_command` | `0x60D8F39D` | Required for `devsink@display flush eos` before `lvx_video_stop` |
 
 Full 193-symbol index lives in `$CANOPUS_ROOT/targets/redmi-watch-5-esim-3.110.078/symbols/` (validated via `python3 scripts/validate_o65m_target.py` in `Canopus`) across namespaces: `ui` (54), `nuttx` (20), `ppg` (7), `l2` (4), `modlib` (3), `power` (3), `activity` (2), `app_registry` (2), `identity` (2), `uorb` (2), `launcher` (1), `notification` (1), `screen` (1), `system` (1), `vibrator` (1), `watchface` (1).
@@ -334,6 +334,7 @@ Validates all `Canopus.toml` manifests/resources, `.github/workflows/*.yml` Node
   - `target_id: pack(env!("CANOPUS_TARGET_ID").as_bytes())` embeds `"i-wa"` (`0x61772d69`) in `.data` for `redmi-watch-5-esim-3.110.078`; ALWAYS include `"0x61772d69"` in `[build].allowed_constants` (plus any colliding 4-byte ASCII slice from `module_id` / `build_id`).
   - `compile_rust` currently builds with `thumbv8m.main-none-eabi` (soft-float) while `o65m` firmware is hard-float (`-mfloat-abi=hard`). NEVER pass `f32`/`f64` across `extern "C"` firmware boundaries; restrict FFI signatures to integer/pointer types and Canopus Service ABI.
   - Reference starter template: `canopus/templates/rust-o65m/` (`Canopus.toml`, `Cargo.toml`, `src/lib.rs`, `README.md`).
+  - Active Rust modules in-repo: `canopus/modules/astrolink-o65m/` (`v0.1.3`, BLE L2CAP LE CoC; note CI dynamically merges `/rustc/<commit-hash>/library/` 4-byte ASCII words into `allowed_constants`, and `legacy::install` must NOT reject active QuickApp sessions `-1104` or early-boot `*D_FRAMEWORK == 0` `-1101`) and `canopus/modules/vib-player-o65m/` (`v1.1.0`, `mediad` local speaker music player).
 
 ## Documentation & Cloudflare Pages Sync Policy (Mandatory)
 

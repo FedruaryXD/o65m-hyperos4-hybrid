@@ -1,7 +1,7 @@
 # Canopus 模块开发指南（REDMI Watch 5 eSIM / o65m 平台）
 
 > 适用目标：`redmi-watch-5-esim-3.110.078`（`miwear.watch.o65m`，固件 `3.110.078`）
-> 参考基线：`xxvinciaxx/Canopus`（`feat/o65m`）与 `xxvinciaxx/RedmiWatch5-ReserchNote`
+> 参考基线：`xxvinciaxx/Canopus`（`feat/o65m`）与 `xxvinciaxx/o65m-hyperos4-hybrid`
 
 ---
 
@@ -23,7 +23,7 @@ REDMI Watch 5 eSIM（代号 `o65m`）采用小米玄戒 **XRING T1** 平台，�
 
 ### 1.2 Canopus 在 o65m 上的启动与运行机制
 
-在预置 Canopus 的修改版固件（如 `3.110.078_o65m_hrv_debloat_canopus_mod.zip`）中，系统开机通过 `/quickapp/u.sh` 完成自动拉起：
+在预置 Canopus 的修改版固件（`3.110.078_o65m_os4.zip` / `3.110.078_o65m_os4_private.zip`）中，系统开机通过 `/quickapp/u.sh` 完成自动拉起：
 
 1. **防重入与防变砖守卫**：检查 `/tmp/.canopus_started` 避免重复启动；检查人工熔断开关 `/data/no_canopus` 与启动锁 `/data/canopus/.loading` 防止启动循环。
 2. **加载 Supervisor**：优先加载用户覆盖路径 `/data/canopus/supervisor.elf`，否则回退到 ROMFS 内置的 `/quickapp/canopus_supervisor.elf`（`ET_REL`，入口 `module_initialize | 1`）。固件补丁已预先在 `xr_mpu_init` 中清除 MPU Region 1 的 `XN/PXN` 位，允许内核从堆中动态加载并执行 ELF 模块。
@@ -152,7 +152,7 @@ static int32_t on_event(const struct canopus_context_v1 *ctx,
 static int32_t on_back(const struct canopus_context_v1 *ctx,
                        struct canopus_ui_context_v1 *ui, void *user_data) {
     (void)ctx; (void)ui; (void)user_data;
-    return 0;
+    return 1; /* 返回 1 交由 Manager 关闭页面；返回 0 表示模块已自行消费 */
 }
 
 static const struct canopus_ui_entry_v1 s_entry = {
@@ -209,7 +209,7 @@ static int32_t mod_activate(const struct canopus_context_v1 *ctx) {
 
 需要调用固件专有子系统（如 `lvx_video_*`、Hantro VPU、VG-Lite GPU、BSD socket、`uORB` 传感器主题）的模块，需要：
 
-1. 将不在默认 105 个符号中的固件函数按目标包格式写成 `symbols/redmi-watch-5-esim-3.110.078.<ns>.<name>.json`。
+1. 将不在默认 193 个符号中的固件函数按目标包格式写成 `symbols/redmi-watch-5-esim-3.110.078.<ns>.<name>.json`。
 2. 在构建前将其复制到 `$CANOPUS_ROOT/targets/redmi-watch-5-esim-3.110.078/symbols/`（或通过 `allowed_constants` 临时放行少量已验证地址）。
 3. 通过带 Thumb 位的函数指针宏调用固件函数：
 
@@ -221,9 +221,9 @@ static int32_t mod_activate(const struct canopus_context_v1 *ctx) {
 
 ## 5. o65m 固件符号与调用约定
 
-### 5.1 内置目标包符号速查（共 105 个）
+### 5.1 内置目标包符号速查（共 193 个）
 
-目标包 `targets/redmi-watch-5-esim-3.110.078/symbols/` 已内置 105 个静态核验符号，构建时会自动生成 `canopus_target_config.h` 与 `canopus_veneer.h`：
+目标包 `targets/redmi-watch-5-esim-3.110.078/symbols/` 已内置 193 个静态核验符号（100% 通过 Draft7 Schema 校验），构建时会自动生成 `canopus_target_config.h` 与 `canopus_veneer.h`（下表为核心高频命名空间摘要）：
 
 | 命名空间 | 数量 | 代表性符号 |
 |---|---:|---|
@@ -236,7 +236,7 @@ static int32_t mod_activate(const struct canopus_context_v1 *ctx) {
 | `activity` / `app_registry` / `launcher` | 5 | `page_goto`、`page_finish`、`app_install`、`app_lookup`（`0x60F02C49`）、`app_launcher_add` |
 | 其他 | 7 | `screen_turn_on`、`vibrator_run`、`lvx_notification_insert_message`、`system_state`、`firmware_version_string`、`firmware_build_string`、`watchface_manager_delete_watchface` |
 
-此外，`RedmiWatch5-ReserchNote/canopus/modules/video-player-o65m/symbols/` 还额外维护了 15 个已验证的 BSD socket（`socket`/`connect`/`send`/`recv`/`setsockopt`）与 `lvx_video_*`、`lv_layer_top`、`lv_obj_align` 符号 JSON。
+此外，`o65m-hyperos4-hybrid/canopus/modules/` 下还按模块维护了扩展符号 JSON：`video-player-o65m/symbols/`（15 个 BSD socket 与 `lvx_video_*` 符号）、`o65m-core-o65m/symbols/` 与 `audio-probe-o65m/symbols/`（`mediad` 纯音频管线符号）。
 
 ### 5.2 头文件包含与防宏重定义
 
@@ -327,7 +327,7 @@ export CANOPUS_AUTHKEY="<32位十六进制小米AuthKey>"
 
 ### 8.3 GitHub Actions CI 注意事项
 
-在 `RedmiWatch5-ReserchNote/.github/workflows/build-release.yml` 中新增模块构建时：
+在 `o65m-hyperos4-hybrid/.github/workflows/build-release.yml` 中新增模块构建时：
 
 1. 若模块目录内带有额外 `symbols/*.json`，必须在 `canopus build` **之前**复制到 `_canopus/targets/redmi-watch-5-esim-3.110.078/symbols/`。
 2. 每次修改 `Canopus.toml` 或源码后，先推送到 `main`，再在最新 commit 上打 Release Tag（避免 tag 指向未包含修复的旧 commit）。

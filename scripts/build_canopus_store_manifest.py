@@ -31,7 +31,7 @@ except ModuleNotFoundError:  # pragma: no cover
 MODULE_DISPLAY_META: dict[str, dict[str, object]] = {
     "o65m_core": {
         "title": "HyperOS 4 核心引擎（四合一）",
-        "description": "统一替代旧版独立液态玻璃与动效引擎：集成 Q12 实时液态玻璃、VelaMotion 60 FPS 灵动胶囊动效、快应用定时/倒计时通知桥与内置 HRV 状态面板；安装时自动清理旧版冲突模块，单定时器驱动更省电。",
+        "description": "统一替代旧版独立液态玻璃与动效引擎：集成 HyperOS 4 60 FPS 控制中心动效与表盘毛玻璃、Q12 实时液态玻璃、VelaMotion 60 FPS 超级岛 2.0、快应用定时/倒计时通知桥与内置 HRV 状态面板；安装时自动清理旧版冲突模块，单定时器驱动更省电。",
         "requires_uiboost": False,
         "order": 5,
     },

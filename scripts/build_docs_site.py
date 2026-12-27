@@ -752,7 +752,7 @@ def render_feedback_page(github_repo: str) -> str:
           </div>
           <div>
             <label class="fb-label" for="fb-fw">固件或模块版本（选填）</label>
-            <input id="fb-fw" class="field-input" type="text" maxlength="64" placeholder="例如：clean_mod / sleep_h4">
+            <input id="fb-fw" class="field-input" type="text" maxlength="64" placeholder="例如：os4 / o65m_core / sleep_h4">
           </div>
           <div>
             <label class="fb-label" for="fb-nick">你的昵称（选填）</label>
@@ -940,7 +940,7 @@ def render_releases_page(github_repo: str, ver: str) -> str:
         (
             "公开主力版（HyperOS 4 杂交 · 深度续航治理 + 全量热图标零解压）",
             "3.110.078_o65m_os4.zip",
-            "全套 HyperOS 4 视听与原生 App 资源（含 829 枚零解压热图标 + 255KB 字体缓存 + 内置精简 OS 4 呼吸）+ 上游低功耗 Canopus（解锁 AP 深睡）+ 关闭离线/DVFS/RIL 冗余日志 + 节能 HRV + GNSS 完整修复，最稳最省电。",
+            "全套 HyperOS 4 视听与原生 App 资源（含 26 枚液态玻璃控制中心瓦片 + 829 枚零解压热图标 + 255KB 字体缓存 + 内置精简 OS 4 呼吸，负一屏保留稳定原厂小组件）+ 上游低功耗 Canopus（解锁 AP 深睡）+ 关闭离线/DVFS/RIL 冗余日志 + 节能 HRV + GNSS 完整修复，最稳最省电。",
         ),
         (
             "极客满血版（HyperOS 4 杂交 · 深度续航治理 + Tileview 优化 + 调试桥）",
@@ -990,7 +990,7 @@ def render_releases_page(github_repo: str, ver: str) -> str:
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
         <div>
           <h2 style="margin:0 0 4px;font-size:20px;">二、Code Slim 增量包（本站直连下载）</h2>
-          <p style="margin:0;color:var(--muted);font-size:14px;">每包小于 25 MiB。请核对代码和资源的共同适用版本。仅代码更新也需要完整资源。</p>
+          <p style="margin:0;color:var(--muted);font-size:14px;">每包小于 25 MiB。请核对代码和资源的共同适用版本。仅代码更新也需要完整资源；支持在「模块商店 v1.2.6+」内直接检查与暂存同档增量包。</p>
         </div>
         <div class="tab-group" id="ota-mode-tabs">
           <button class="tab-btn active" data-mode="" type="button">全部</button>
@@ -1144,7 +1144,7 @@ def build_site(repo_root: Path, out_dir: Path, github_repo: str, version: str | 
           <p>零底层术语，按步骤选对稳定固件、装好模块商店，并了解安全模式自救方案。</p>
           <ul>
             <li>30 秒选固件（公开主力版 <code>os4</code> vs 极客满血版 <code>os4_private</code>）</li>
-            <li>Canopus Store 禁用/卸载与 H4 健康三件套（睡眠/压力/呼吸）</li>
+            <li>Canopus Store v1.2.6（表端增量 OTA + 插件管理）与 <code>o65m_core v1.5.0</code>（60 帧控制中心/超级岛）</li>
             <li>录音机高速导出（手机 Termux 零依赖直收）</li>
             <li>防变砖安全模式与单组件紧急开关</li>
           </ul>
