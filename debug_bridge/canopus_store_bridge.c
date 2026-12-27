@@ -94,6 +94,8 @@ struct screen_ev_s {
 #define CMD_ENABLE        3u
 #define CMD_DISABLE       4u
 #define CMD_REMOVE        5u
+#define CMD_QUERY_MODULE  8u
+#define CMD_QUERY_DEVICE  9u
 #define CMD_ACTIVATE      11u
 #define CMD_NATIVE_STAGE  13u
 
@@ -144,8 +146,15 @@ static struct installed_rec g_installed[MAX_TRACKED];
 static uint8_t g_copy_buf[COPY_BUF_SIZE];
 static uint8_t g_tar_hdr[512];
 static uint8_t g_req_buf[CPC2_HEADER_SIZE + 128];
-static uint8_t g_resp_buf[64];
-static char    g_json_buf[2048];
+static uint8_t g_resp_buf[CPC2_HEADER_SIZE + 88u];
+static uint32_t g_payload_len;
+static char g_request_id[24];
+static int g_supervisor_error;
+static int g_activation_error;
+static int g_module_state;
+static int g_module_version;
+static unsigned g_module_flags;
+static char    g_json_buf[3072];
 static char    g_db_buf[2048];
 static char    g_mass_manifest[MASS_MAX_MANIFEST_BYTES];
 static uint32_t g_req_seq = 500u;
@@ -580,6 +589,12 @@ static void refresh_fw_version(void) {
     }
 }
 
+/* Optional trailing token keeps commands from older Store builds valid. */
+static void read_request_id(const char **cur) {
+    next_token(cur, g_request_id, sizeof(g_request_id));
+    if (!is_safe_ver(g_request_id)) g_request_id[0] = 0;
+}
+
 static void write_status_json_ext(const char *last_id, const char *last_ver,
                                   int last_ok, int last_rc, const char *last_msg,
                                   int reboot_required) {
@@ -602,7 +617,22 @@ static void write_status_json_ext(const char *last_id, const char *last_ver,
     p = append_str(g_json_buf, p, cap, "\",\"last_ok\":");
     p = append_str(g_json_buf, p, cap, last_ok ? "true" : "false");
     p = append_str(g_json_buf, p, cap, ",\"last_rc\":");
+    p = append_int(g_json_buf, p, cap, g_activation_error == -28 ? -28 : last_rc);
+    p = append_str(g_json_buf, p, cap, ",\"result_state\":");
     p = append_int(g_json_buf, p, cap, last_rc);
+    p = append_str(g_json_buf, p, cap, ",\"supervisor_error\":");
+    p = append_int(g_json_buf, p, cap, g_supervisor_error);
+    p = append_str(g_json_buf, p, cap, ",\"activation_error\":");
+    p = append_int(g_json_buf, p, cap, g_activation_error);
+    p = append_str(g_json_buf, p, cap, ",\"module_state\":");
+    p = append_int(g_json_buf, p, cap, g_module_state);
+    p = append_str(g_json_buf, p, cap, ",\"module_version_code\":");
+    p = append_int(g_json_buf, p, cap, g_module_version);
+    p = append_str(g_json_buf, p, cap, ",\"module_flags\":");
+    p = append_int(g_json_buf, p, cap, (int)g_module_flags);
+    p = append_str(g_json_buf, p, cap, ",\"request_id\":\"");
+    p = append_str(g_json_buf, p, cap, g_request_id);
+    p = append_str(g_json_buf, p, cap, "\"");
     p = append_str(g_json_buf, p, cap, ",\"reboot_required\":");
     p = append_str(g_json_buf, p, cap, reboot_required ? "true" : "false");
     p = append_str(g_json_buf, p, cap, ",\"last_msg\":\"");
@@ -1270,6 +1300,7 @@ static int extract_mass_bundle(const char *bundle_path,
 
 /* Send one CPC2 v2 request to /dev/canopus and return result code (5/8 = OK, <0 = error) */
 static int send_cpc2_raw(uint32_t cmd, const void *payload, uint32_t plen) {
+    g_payload_len = 0;
     if (plen > 128u) return -20;
     uint32_t total = CPC2_HEADER_SIZE + plen;
     uint32_t req_id = ++g_req_seq;
@@ -1307,6 +1338,9 @@ static int send_cpc2_raw(uint32_t cmd, const void *payload, uint32_t plen) {
         get_u32le(g_resp_buf + 20) != req_id) {
         return -23;
     }
+    uint32_t len = get_u32le(g_resp_buf + 32);
+    if (get_u16le(g_resp_buf + 4) == CPC2_HEADER_SIZE &&
+        len == (uint32_t)r - CPC2_HEADER_SIZE) g_payload_len = len;
     /* CPC2 v2 response header: +24 = flags, +28 = result_state, +32 = payload_size */
     return (int)get_u32le(g_resp_buf + 28);
 }
@@ -1319,6 +1353,48 @@ static int send_cpc2_u32(uint32_t cmd, uint32_t val) {
 
 static int is_cpc2_ok(int rc) {
     return rc == (int)RESULT_COMPLETED || rc == (int)RESULT_REBOOT_REQUIRED;
+}
+
+/* Read-only queries preserve the previous mutation's diagnostic. Slot
+ * numbers can be sparse. Never assign another module's failure to this ID. */
+static int read_module_status(const char *id, char *failed_id) {
+    for (uint32_t i = 0; i < 16u; ++i) {
+        int rc = send_cpc2_u32(CMD_QUERY_MODULE, i);
+        if (rc < 0) break;
+        const uint8_t *b = g_resp_buf + CPC2_HEADER_SIZE;
+        if (rc != RESULT_COMPLETED || g_payload_len != 64u ||
+            get_u32le(b) != 0x43514d31u || get_u32le(b + 4) != 64u ||
+            get_u32le(b + 8) != i || b[59] != 0) continue;
+        const char *name = (const char *)(b + 28);
+        int error = (int)get_u32le(b + 60);
+        if (!is_safe_id(name)) continue;
+        if (id ? !c_streq(name, id) : error == 0) continue;
+        if (failed_id) c_strcpy_n(failed_id, 32u, name);
+        g_activation_error = error;
+        g_module_state = (int)get_u32le(b + 12);
+        g_module_version = (int)get_u32le(b + 20);
+        g_module_flags = get_u32le(b + 24);
+        if (id || error == -28) return 1;
+    }
+    return !id && g_activation_error != 0;
+}
+
+static void report_failure(const char *id, const char *ver, int rc, const char *msg) {
+    if (rc == 6 || rc == 7) {
+        int q = send_cpc2_raw(CMD_QUERY_DEVICE, NULL, 0u);
+        const uint8_t *b = g_resp_buf + CPC2_HEADER_SIZE;
+        if (q == RESULT_COMPLETED && g_payload_len == 88u &&
+            get_u32le(b) == 0x43514431u && get_u32le(b + 4) == 88u)
+            g_supervisor_error = (int)get_u32le(b + 24);
+        (void)read_module_status(id, NULL);
+    }
+    /* INSTALL already committed the files, even if ENABLE or ACTIVATE
+     * failed. Keep the entry manageable and allow a read-only inspection. */
+    if (ver[0] && (c_streq(msg, "cpc_enable_err") || c_streq(msg, "cpc_activate_err"))) {
+        record_installed(id, ver);
+        save_installed_db();
+    }
+    write_status_json(id, ver, 0, rc, msg);
 }
 
 static void process_probe_cmd(const char *cur) {
@@ -1341,7 +1417,12 @@ static void process_probe_cmd(const char *cur) {
     if (changed) {
         save_installed_db();
     }
-    write_status_json("", "", 1, 0, "probed");
+    char failed[32] = {0};
+    if (read_module_status(NULL, failed)) {
+        write_status_json(failed, "", 0, 0, "probed");
+    } else {
+        write_status_json("", "", 1, 0, "probed");
+    }
 }
 
 
@@ -1416,6 +1497,7 @@ static void remove_module_resources(const char *id) {
 static void process_disable_cmd(const char *cur) {
     char id[32];
     next_token(&cur, id, sizeof(id));
+    read_request_id(&cur);
     if (!is_safe_id(id)) {
         log_str("store_bridge: invalid disable id\n");
         write_status_json_ext(id, "", 0, -1, "invalid_cmd", 0);
@@ -1431,7 +1513,7 @@ static void process_disable_cmd(const char *cur) {
     log_str("\n");
 
     if (!is_cpc2_ok(rc)) {
-        write_status_json_ext(id, "", 0, rc, "cpc_disable_err", 0);
+        report_failure(id, "", rc, "cpc_disable_err");
         return;
     }
 
@@ -1446,6 +1528,7 @@ static void process_disable_cmd(const char *cur) {
 static void process_remove_cmd(const char *cur) {
     char id[32];
     next_token(&cur, id, sizeof(id));
+    read_request_id(&cur);
     if (!is_safe_id(id)) {
         log_str("store_bridge: invalid remove id\n");
         write_status_json_ext(id, "", 0, -1, "invalid_cmd", 0);
@@ -1461,7 +1544,7 @@ static void process_remove_cmd(const char *cur) {
     log_str("\n");
 
     if (!is_cpc2_ok(rc)) {
-        write_status_json_ext(id, "", 0, rc, "cpc_remove_err", 0);
+        report_failure(id, "", rc, "cpc_remove_err");
         return;
     }
 
@@ -1497,7 +1580,7 @@ static void finish_install_cpc2(const char *id, const char *ver, const char *src
     log_int(rc);
     log_str("\n");
     if (!is_cpc2_ok(rc)) {
-        write_status_json(id, ver, 0, rc, "cpc_install_err");
+        report_failure(id, ver, rc, "cpc_install_err");
         return;
     }
 
@@ -1513,7 +1596,7 @@ static void finish_install_cpc2(const char *id, const char *ver, const char *src
     log_int(rc);
     log_str("\n");
     if (!is_cpc2_ok(rc)) {
-        write_status_json(id, ver, 0, rc, "cpc_enable_err");
+        report_failure(id, ver, rc, "cpc_enable_err");
         return;
     }
 
@@ -1524,7 +1607,7 @@ static void finish_install_cpc2(const char *id, const char *ver, const char *src
     } else {
         rc = send_cpc2_raw(CMD_ACTIVATE, id, id_len);
         if (!is_cpc2_ok(rc)) {
-            write_status_json(id, ver, 0, rc, "cpc_activate_err");
+            report_failure(id, ver, rc, "cpc_activate_err");
             return;
         }
     }
@@ -1549,6 +1632,7 @@ static void finish_install_cpc2(const char *id, const char *ver, const char *src
 static void process_mass_install_cmd(const char *cur) {
     char bundle_name[96];
     next_token(&cur, bundle_name, sizeof(bundle_name));
+    read_request_id(&cur);
     if (!is_safe_mass_filename(bundle_name)) {
         log_str("store_bridge: invalid mass_install bundle name\n");
         write_status_json("", "", 0, -1, "invalid_cmd");
@@ -1966,10 +2050,26 @@ static void process_install_cmd(void) {
     if (n <= 0) return;
     line[n] = '\0';
 
+    g_request_id[0] = 0;
+    g_supervisor_error = g_activation_error = g_module_state = g_module_version = 0;
+    g_module_flags = 0u;
     char action[16];
     const char *cur = line;
     next_token(&cur, action, sizeof(action));
 
+    if (c_streq(action, "inspect")) {
+        char id[32], ver[24];
+        next_token(&cur, id, sizeof(id));
+        next_token(&cur, ver, sizeof(ver));
+        read_request_id(&cur);
+        if (!is_safe_id(id) || !is_safe_ver(ver)) {
+            write_status_json("", "", 0, -1, "invalid_cmd");
+            return;
+        }
+        int found = read_module_status(id, NULL);
+        write_status_json(id, ver, found && !g_activation_error, 0, "module_status");
+        return;
+    }
     if (c_streq(action, "probe")) {
         process_probe_cmd(cur);
         return;
@@ -2004,6 +2104,7 @@ static void process_install_cmd(void) {
     next_token(&cur, ver, sizeof(ver));
     next_token(&cur, sha, sizeof(sha));
     next_token(&cur, filename, sizeof(filename));
+    read_request_id(&cur);
 
     if (!c_streq(action, "install") || !is_safe_id(id) ||
         !is_safe_ver(ver) || !is_safe_filename(filename)) {
@@ -2071,7 +2172,7 @@ int main(void) {
     migrate_from_status_json();
     (void)prune_missing_installed();
     save_installed_db();
-    log_str("store_bridge: v1.2.0 ready (persistent DB + probe + disable/remove)\n");
+    log_str("store_bridge: v1.3.0 ready (persistent DB + probe + disable/remove)\n");
     write_status_json("", "", 1, 0, "ready");
 
     int fd_screen = open(SCREEN_TOPIC, O_RDONLY | O_NONBLOCK, NULL);

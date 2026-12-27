@@ -647,6 +647,7 @@ jobs:
           "$CANOPUS_BIN" package --manifest canopus/modules/breath-h4-o65m/Canopus.toml \
             --output "out_canopus/breath_h4-${BREATH_H4_VER}.canopus"
           "$CANOPUS_BIN" package verify "out_canopus/breath_h4-${BREATH_H4_VER}.canopus"
+          cargo test --lib --manifest-path canopus/modules/astrolink-o65m/Cargo.toml
           ASTROLINK_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("canopus/modules/astrolink-o65m/Canopus.toml", "rb"))["module"]["version"])')
           python3 - << 'ASTROLINK_PY'
           import pathlib, re, struct, subprocess

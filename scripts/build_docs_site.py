@@ -1144,7 +1144,7 @@ def build_site(repo_root: Path, out_dir: Path, github_repo: str, version: str | 
           <p>零底层术语，按步骤选对稳定固件、装好模块商店，并了解安全模式自救方案。</p>
           <ul>
             <li>30 秒选固件（公开主力版 <code>os4</code> vs 极客满血版 <code>os4_private</code>）</li>
-            <li>Canopus Store v1.2.6（表端增量 OTA + 插件管理）与 <code>o65m_core v1.5.0</code>（60 帧控制中心/超级岛）</li>
+            <li>Canopus Store v1.3.0（表端增量 OTA、插件管理与激活诊断）与 <code>o65m_core v1.5.0</code>（60 帧控制中心/超级岛）</li>
             <li>录音机高速导出（手机 Termux 零依赖直收）</li>
             <li>防变砖安全模式与单组件紧急开关</li>
           </ul>

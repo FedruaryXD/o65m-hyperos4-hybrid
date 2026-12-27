@@ -13,6 +13,8 @@ import {
   verifyModulePayload,
   formatBytes,
   buildInstallCommand,
+  matchesRequest,
+  newRequestId,
   isSafeCommandId,
   buildDisableCommand,
   buildRemoveCommand,
@@ -331,4 +333,30 @@ test('parseOtaManifest and findMatchingOtaPackage validate version & variant bas
   )
   assert.equal(buildOtaClearCommand(), 'ota_clear\n')
   assert.throws(() => buildOtaStageCommand({ sha256: digest, size: MAX_OTA_BYTES + 1 }))
+})
+
+test('same-version retries require a fresh request even for prior successes', () => {
+  const old = newRequestId()
+  const fresh = newRequestId()
+  const item = { id: 'astrolink', version: '0.1.4', filename: 'a.canopus', sha256: 'abc' }
+  assert.notEqual(old, fresh)
+  assert.equal(buildInstallCommand(item, fresh), `install astrolink 0.1.4 abc a.canopus ${fresh}\n`)
+  assert.equal(buildMassInstallCommand('a.tar', fresh), `mass_install a.tar ${fresh}\n`)
+  assert.equal(buildDisableCommand('astrolink', fresh), `disable astrolink ${fresh}\n`)
+  assert.equal(buildRemoveCommand('astrolink', fresh), `remove astrolink ${fresh}\n`)
+  for (const last_ok of [true, false]) {
+    assert.equal(matchesRequest({ last_ok, request_id: old }, fresh), false)
+    assert.equal(matchesRequest({ last_ok, request_id: fresh }, fresh), true)
+  }
+  assert.equal(matchesRequest({}, ''), false)
+  assert.throws(() => buildInstallCommand(item, 'id two'))
+})
+
+test('diagnostics distinguish duplicate, rollback, crash and pending switch', () => {
+  assert.match(describeBridgeResult({ supervisor_error: -105 }), /同版本/)
+  assert.match(describeBridgeResult({ activation_error: -22 }), /上版/)
+  assert.match(describeBridgeResult({ activation_error: -28 }), /隔离/)
+  assert.match(describeBridgeResult({ last_msg: 'module_status', module_flags: 2 }), /待切换/)
+  assert.match(describeBridgeResult({ last_msg: 'module_status', module_state: 13 }), /已激活/)
+  assert.match(describeBridgeResult({ last_msg: 'cpc_activate_err', supervisor_error: -20, activation_error: 4105 }), /4105.*-20/)
 })

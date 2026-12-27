@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { matchesRequest } from '../canopus_store/src/common/store_core.js'
 
 const read = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8')
 const sdk = read('canopus/modules/o65m-core-o65m/quickapp_sdk/o65m_core_sdk.js')
@@ -102,9 +103,10 @@ test('store onHide stops both timers and saves the actual bridge transaction', (
     o65mCore: { saveTombstone: (state, opts) => { saved = { state, opts } } },
     clearInterval: id => cleared.push(id), clearTimeout: id => cleared.push(id)
   })
-  Object.assign(p, { busyId: 'core', awaitingResult: true, pollTimer: 10, probeTimer: 11 })
+  Object.assign(p, { busyId: 'core', busyRequest: 'req2', awaitingResult: true, pollTimer: 10, probeTimer: 11 })
   p.onHide()
   assert.equal(saved.state.busyId, 'core')
+  assert.equal(saved.state.busyRequest, 'req2')
   assert.ok(saved.opts.pinIsland)
   assert.deepEqual(cleared, [10, 11])
   p.waitForBridgeResult({ id: 'core' })
@@ -231,4 +233,27 @@ test('captureGlass validates generated PNG via file.get and falls back on missin
   assert.equal(ok.ok, true)
   assert.equal(ok.uri, 'internal://files/store_glass_1.png')
   void core
+})
+
+test('Store ignores a stale same-version response during resume and polling', () => {
+  const item = { id: 'astrolink', version: '0.1.4' }
+  let status = { last_id: item.id, last_ver: item.version, request_id: 'req1', last_ok: true }
+  let tick
+  let finished
+  const p = page('canopus_store', {
+    o65mCore: {}, matchesRequest,
+    readStoreStatus(cb) { cb(status) },
+    setInterval(cb) { tick = cb; return 7 },
+  })
+  Object.assign(p, {
+    pageVisible: true, awaitingResult: true, busyId: item.id, busyRequest: 'req2',
+    modules: [item], finishBridgeResult(_, st) { finished = st },
+  })
+  p.recoverBusyState(status)
+  assert.equal(finished, undefined)
+  tick()
+  assert.equal(finished, undefined)
+  status = { ...status, last_ok: false, request_id: 'req2' }
+  tick()
+  assert.equal(finished, status)
 })

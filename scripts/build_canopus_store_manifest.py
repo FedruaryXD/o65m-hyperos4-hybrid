@@ -49,7 +49,7 @@ MODULE_DISPLAY_META: dict[str, dict[str, object]] = {
     },
     "astrolink": {
         "title": "Astrolink 蓝牙直连通信（测试）",
-        "description": "为快应用提供 BLE 设备发现与双向 L2CAP LE CoC 直连通道（o65m 静态适配版，激活后常驻内存）。",
+        "description": "为快应用提供 BLE 设备发现与双向 L2CAP LE CoC 直连通道（诊断测试版，需配套固件和商店，实机待验证）。",
         "requires_uiboost": False,
         "order": 40,
     },

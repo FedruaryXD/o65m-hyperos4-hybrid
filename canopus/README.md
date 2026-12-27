@@ -37,7 +37,7 @@ All 11 published modules are built/verified in `.github/workflows/build-release.
 - `sleep_h4` `v2.1.0` (`canopus/modules/sleep-h4-o65m/`): HyperOS 4 sleep & nocturnal HRV app with 7-day trend and V6 JSONL snapshot export
 - `pressure_h4` `v1.1.0` (`canopus/modules/pressure-h4-o65m/`): HyperOS 4 native stress/emotion viewer (4 tiers)
 - `breath_h4` `v1.1.0` (`canopus/modules/breath-h4-o65m/`): HyperOS 4 native guided breathing app with ABI 2 haptics
-- `astrolink` `v0.1.3` (`canopus/modules/astrolink-o65m/`, Rust): Companion BLE discovery & bidirectional L2CAP LE CoC link (`resident-after-activation`, fixed `-1104`/`-1101` activation guards)
+- `astrolink` `v0.1.4` (`canopus/modules/astrolink-o65m/`, Rust): Companion BLE discovery & bidirectional L2CAP LE CoC link (`resident-after-activation`, checked extension registration, idle timer suspension, hardware verification pending)
 - `audio_probe` `v1.0.0` (`canopus/modules/audio-probe-o65m/`): Direct `mediad` (`Music` / `InMedia1`) speaker audio pipeline probe with built-in 440 Hz 2 s WAV test tone
 - `vib_player` `v1.1.0` (`canopus/modules/vib-player-o65m/`, Rust): Local speaker music player ported from vibplayer (library, playlists, covers, LRC lyrics, VHAP-to-WAV + MP3/M4A/OGG/WAV via `mediad`)
 

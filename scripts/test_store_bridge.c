@@ -41,7 +41,10 @@ static uint8_t archive[16384];
 static uint32_t archive_len = 2560u;
 static unsigned command_count;
 static int results[16];
-static unsigned commands[16];
+static unsigned commands[64];
+static int diag_error;
+static int diag_supervisor;
+static int truncated_query;
 static const char *cmd_input = "install o65m_core 1.3.1 digest o65m_core-1.3.1.canopus\n";
 static const char *mock_mass_path = NULL;
 static struct vfile vfiles[MAX_VFILES];
@@ -141,7 +144,31 @@ int mock_read(int fd, void *buf, uint32_t size) {
             assert(size >= CPC2_HEADER_SIZE);
             memcpy(buf, g_req_buf, CPC2_HEADER_SIZE);
             put_u16le(g_resp_buf + 6, CPC2_KIND_RESPONSE);
-            put_u32le(g_resp_buf + 28, results[commands[command_count - 1]]);
+            unsigned cmd = commands[command_count - 1];
+            put_u32le(g_resp_buf + 28, results[cmd]);
+            put_u32le(g_resp_buf + 32, 0u);
+            if (cmd == CMD_QUERY_DEVICE || cmd == CMD_QUERY_MODULE) {
+                uint8_t *b = g_resp_buf + CPC2_HEADER_SIZE;
+                uint32_t len = cmd == CMD_QUERY_DEVICE ? 88u : 64u;
+                assert(size >= CPC2_HEADER_SIZE + len);
+                memset(b, 0, len);
+                put_u32le(g_resp_buf + 28, RESULT_COMPLETED);
+                put_u32le(g_resp_buf + 32, len);
+                put_u32le(b + 4, len);
+                if (cmd == CMD_QUERY_DEVICE) {
+                    put_u32le(b, 0x43514431u);
+                    put_u32le(b + 24, (uint32_t)diag_supervisor);
+                } else {
+                    unsigned slot = get_u32le(g_req_buf + CPC2_HEADER_SIZE);
+                    put_u32le(b, 0x43514d31u);
+                    put_u32le(b + 8, slot);
+                    put_u32le(b + 12, 15u);
+                    put_u32le(b + 20, 50u);
+                    strcpy((char *)b + 28, slot == 2 ? "astrolink" : "other");
+                    put_u32le(b + 60, slot == 2 ? (uint32_t)diag_error : 0u);
+                }
+                return (int)(CPC2_HEADER_SIZE + len - truncated_query);
+            }
             return CPC2_HEADER_SIZE;
         }
         if (f->kind == 4) {
@@ -162,7 +189,7 @@ int mock_write(int fd, const void *buf, uint32_t size) {
         struct vfd *f = &vfds[fd - 20];
         assert(f->used);
         if (f->kind == 3) {
-            assert(command_count < 16);
+            assert(command_count < 64);
             commands[command_count++] = get_u32le((const uint8_t *)buf + 16);
             return (int)size;
         }
@@ -293,7 +320,8 @@ static void test_disable_and_remove(void) {
     command_count = 0;
     results[CMD_DISABLE] = 6;
     process_install_cmd();
-    assert(command_count == 1 && commands[0] == CMD_DISABLE);
+    assert(command_count == 18 && commands[0] == CMD_DISABLE);
+    assert(commands[1] == CMD_QUERY_DEVICE && commands[2] == CMD_QUERY_MODULE);
     assert(strstr(g_json_buf, "\"last_ok\":false"));
     assert(strstr(g_json_buf, "\"last_rc\":6"));
     assert(strstr(g_json_buf, "\"reboot_required\":false"));
@@ -315,7 +343,8 @@ static void test_disable_and_remove(void) {
     cmd_input = "remove cpu_freq\n";
     results[CMD_REMOVE] = 6;
     process_install_cmd();
-    assert(command_count == 1 && commands[0] == CMD_REMOVE);
+    assert(command_count == 18 && commands[0] == CMD_REMOVE);
+    assert(commands[1] == CMD_QUERY_DEVICE && commands[2] == CMD_QUERY_MODULE);
     assert(find_installed_idx("cpu_freq") >= 0);
     assert(strstr(g_json_buf, "\"last_ok\":false"));
     assert(strstr(g_json_buf, "\"last_rc\":6"));
@@ -678,6 +707,40 @@ static void test_ota_stage_and_clear(void) {
     mass_mode = 0;
 }
 
+static void test_activation_diagnostics(void) {
+    command_count = 0;
+    diag_error = 4105;
+    diag_supervisor = -20;
+    results[CMD_INSTALL] = RESULT_COMPLETED;
+    results[CMD_ENABLE] = RESULT_REBOOT_REQUIRED;
+    results[CMD_ACTIVATE] = 6;
+    strcpy(g_request_id, "req01");
+    finish_install_cpc2("astrolink", "0.1.4", "mock");
+    assert(strstr(g_json_buf, "\"request_id\":\"req01\""));
+    assert(find_installed_idx("astrolink") >= 0);
+    assert(strstr(g_json_buf, "\"supervisor_error\":-20"));
+    assert(strstr(g_json_buf, "\"activation_error\":4105"));
+    assert(strstr(g_json_buf, "\"result_state\":6"));
+    diag_error = -28;
+    cmd_input = "probe astrolink\n";
+    process_install_cmd();
+    assert(strstr(g_json_buf, "\"last_rc\":-28"));
+    assert(strstr(g_json_buf, "\"last_id\":\"astrolink\""));
+    assert(strstr(g_json_buf, "\"request_id\":\"\""));
+    cmd_input = "inspect astrolink 0.1.4 req02\n";
+    command_count = 0;
+    process_install_cmd();
+    assert(command_count == 3 && commands[0] == CMD_QUERY_MODULE);
+    assert(strstr(g_json_buf, "\"request_id\":\"req02\""));
+    assert(strstr(g_json_buf, "\"module_version_code\":50"));
+    assert(strstr(g_json_buf, "\"activation_error\":-28"));
+    truncated_query = 1;
+    process_install_cmd();
+    assert(strstr(g_json_buf, "\"module_state\":0"));
+    assert(strstr(g_json_buf, "\"activation_error\":0"));
+    truncated_query = 0;
+}
+
 int main(void) {
     const char *ko[] = {INBOX_DIR "motion_vg.ko", INBOX_DIR "motion_vg.ko.b", INBOX_DIR "motion_vg.ko.c"};
     const char *cmi[] = {INBOX_DIR "motion_vg.cmi", INBOX_DIR "motion_vg.cmi.b", INBOX_DIR "motion_vg.cmi.c"};
@@ -703,7 +766,8 @@ int main(void) {
     record_installed("motion_vg", "0.5.1");
     results[CMD_INSTALL] = 6;
     process_install_cmd();
-    assert(command_count == 1 && commands[0] == CMD_INSTALL);
+    assert(command_count == 18 && commands[0] == CMD_INSTALL);
+    assert(commands[1] == CMD_QUERY_DEVICE && commands[2] == CMD_QUERY_MODULE);
     assert(find_installed_idx("motion_vg") >= 0);
 
     command_count = 0;
@@ -737,6 +801,7 @@ int main(void) {
     test_disable_and_remove();
     test_mass_install();
     test_ota_stage_and_clear();
+    test_activation_diagnostics();
     printf("test_store_bridge: all tests passed\n");
     return 0;
 }
