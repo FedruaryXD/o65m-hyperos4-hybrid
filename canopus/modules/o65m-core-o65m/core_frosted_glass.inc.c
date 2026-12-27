@@ -182,7 +182,7 @@
 #define FG_EVENT_SCROLL                12u
 #define FG_STYLE_RADIUS                12u
 #define FG_STYLE_PAD_TOP               16u /* 0x10: stock cc_cont = 6 */
-#define FG_STYLE_PAD_ROW               22u /* 0x16: stock cc_cont = 1 */
+#define FG_STYLE_PAD_ROW               20u /* 0x14: verified 0x609b5e54 (22/0x16 is LV_STYLE_LAYOUT!) */
 #define FG_STYLE_BG_COLOR              28u
 #define FG_STYLE_BG_OPA                29u
 #define FG_STYLE_BORDER_WIDTH          48u
@@ -1337,13 +1337,12 @@ static void fg_cc_bg_init_dsc(uint8_t slot)
 
 static void fg_on_cc_page_scroll(void *event);
 
-static void fg_cc_anim_apply(uint32_t pad_top, uint32_t pad_row, uint32_t img_opa)
+static void fg_cc_anim_apply(uint32_t pad_top, uint32_t img_opa)
 {
-    if (fg_ptr_valid(g_fg.cc_bg_cont)) {
+    void *live_cc_cont = *(void * volatile *)(uintptr_t)FW_CC_CONT_PTR;
+    if (fg_ptr_valid(g_fg.cc_bg_cont) && g_fg.cc_bg_cont == live_cc_cont) {
         CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
             g_fg.cc_bg_cont, FG_STYLE_PAD_TOP, pad_top, 0u);
-        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
-            g_fg.cc_bg_cont, FG_STYLE_PAD_ROW, pad_row, 0u);
     }
     if (fg_ptr_valid(g_fg.cc_bg_img)) {
         if (img_opa > 255u) img_opa = 255u;
@@ -1361,7 +1360,7 @@ static void fg_cc_anim_stop(int snap_stock)
     }
     g_fg.cc_anim_active = 0u;
     if (snap_stock) {
-        fg_cc_anim_apply(6u, 1u, 255u);
+        fg_cc_anim_apply(6u, 255u);
     }
 }
 
@@ -1369,10 +1368,13 @@ static void fg_cc_anim_timer_cb(void *timer)
 {
     uint32_t now, dt_ms;
     float dt, f_pad, f_opa;
-    int32_t pt, pr, opa;
+    int32_t pt, opa;
+    void *live_cc_cont;
     (void)timer;
 
-    if (!g_fg.cc_anim_active || !fg_ptr_valid(g_fg.cc_bg_cont) || !fg_ptr_valid(g_fg.cc_bg_img)) {
+    live_cc_cont = *(void * volatile *)(uintptr_t)FW_CC_CONT_PTR;
+    if (!g_fg.cc_anim_active || !fg_ptr_valid(g_fg.cc_bg_cont) ||
+        g_fg.cc_bg_cont != live_cc_cont || !fg_ptr_valid(g_fg.cc_bg_img)) {
         fg_cc_anim_stop(1);
         return;
     }
@@ -1403,9 +1405,8 @@ static void fg_cc_anim_timer_cb(void *timer)
     if (g_fg.cc_sp_opa_pos > 255.0f) g_fg.cc_sp_opa_pos = 255.0f;
 
     pt  = 6 + (int32_t)(g_fg.cc_sp_pad_pos + 0.5f);
-    pr  = 1 + (int32_t)(g_fg.cc_sp_pad_pos * 0.45f + 0.5f);
     opa = (int32_t)(g_fg.cc_sp_opa_pos + 0.5f);
-    fg_cc_anim_apply((uint32_t)pt, (uint32_t)pr, (uint32_t)opa);
+    fg_cc_anim_apply((uint32_t)pt, (uint32_t)opa);
 
     if (g_fg.cc_sp_pad_pos < 0.4f &&
         g_fg.cc_sp_pad_vel > -1.0f && g_fg.cc_sp_pad_vel < 1.0f &&
@@ -1463,7 +1464,7 @@ static void fg_on_cc_page_scroll(void *event)
         if (cc_x1 <= -400) {
             /* Pulling in from Watchface: prime backdrop transparent & subtle pad offset */
             fg_cc_anim_stop(0);
-            fg_cc_anim_apply(24u, 9u, 24u);
+            fg_cc_anim_apply(24u, 24u);
         }
     } else if (code == FG_EVENT_SCROLL) {
         /* Real-time drag-coupled leaf IMAGE_OPA (0..255) — zero offscreen layer */
