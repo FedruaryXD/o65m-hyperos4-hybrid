@@ -17,3 +17,26 @@ CREATE INDEX IF NOT EXISTS idx_feedback_status_created
 
 CREATE INDEX IF NOT EXISTS idx_feedback_client_created
     ON feedback_items (client_hash, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS feedback_attachments (
+    id TEXT PRIMARY KEY,
+    feedback_id INTEGER NOT NULL DEFAULT 0,
+    batch_id TEXT NOT NULL DEFAULT '',
+    r2_key TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'other',
+    content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'web',
+    client_hash TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_attachments_feedback
+    ON feedback_attachments (feedback_id, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_attachments_batch
+    ON feedback_attachments (batch_id, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_attachments_client
+    ON feedback_attachments (client_hash, created_at DESC);

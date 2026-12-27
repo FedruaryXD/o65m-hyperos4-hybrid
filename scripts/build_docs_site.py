@@ -266,6 +266,40 @@ a:hover { text-decoration: underline; }
   background: var(--accent-soft); border-left: 3px solid var(--accent); font-size: 13.5px;
 }
 .fb-msg { margin-top: 10px; font-size: 13.5px; font-weight: 600; }
+.fb-upload-box {
+  border: 1.5px dashed var(--border); border-radius: 12px; padding: 14px 16px;
+  background: var(--bg); margin-bottom: 14px; transition: border-color 0.15s;
+}
+.fb-upload-box.dragover { border-color: var(--accent); background: var(--accent-soft); }
+.fb-upload-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.fb-upload-btn {
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+  padding: 7px 14px; border-radius: 9px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--fg); font-size: 13px; font-weight: 600;
+}
+.fb-upload-btn:hover { border-color: var(--accent); color: var(--accent); }
+.fb-upload-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.fb-att-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
+  border-radius: 8px; border: 1px solid var(--border); background: var(--surface);
+  font-size: 12.5px; color: var(--fg); text-decoration: none; max-width: 100%;
+}
+.fb-att-chip:hover { border-color: var(--accent); }
+.fb-att-del {
+  border: none; background: transparent; color: var(--muted); cursor: pointer;
+  font-size: 14px; padding: 0 2px; line-height: 1;
+}
+.fb-att-del:hover { color: #ef4444; }
+.fb-att-wrap { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center; }
+.fb-att-thumb {
+  width: 72px; height: 72px; object-fit: cover; border-radius: 8px;
+  border: 1px solid var(--border); display: block;
+}
+.fb-watch-tip {
+  margin-top: 16px; padding: 12px 14px; border-radius: 10px;
+  background: var(--accent-soft); font-size: 13px; color: var(--muted);
+}
+.fb-watch-tip code { font-size: 12px; }
 .hp-field { position: absolute; left: -9999px; opacity: 0; pointer-events: none; }
 footer {
   text-align: center; padding: 24px 20px; color: var(--muted); font-size: 13px;
@@ -336,12 +370,43 @@ CREATE TABLE IF NOT EXISTS feedback_items (
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );`;
 
+const ATTACHMENTS_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS feedback_attachments (
+  id TEXT PRIMARY KEY,
+  feedback_id INTEGER NOT NULL DEFAULT 0,
+  batch_id TEXT NOT NULL DEFAULT '',
+  r2_key TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'other',
+  content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'web',
+  client_hash TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);`;
+
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MiB single-file hard cap
+const ALLOWED_CATEGORIES = new Set(["crash", "power", "canopus", "image", "log", "other"]);
+const ALLOWED_EXTS = new Set([
+  ".png", ".jpg", ".jpeg", ".webp", ".gif",
+  ".log", ".txt", ".json", ".csv", ".gz", ".zip", ".tar", ".tgz",
+  ".bin", ".dmp", ".dirty", ".out", ".err", ".cfg", ".ini", ".md",
+]);
+const SAFE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Filename",
+};
+
 function jsonResp(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
+      ...CORS_HEADERS,
     },
   });
 }
@@ -355,8 +420,58 @@ async function sha256Hex(text) {
     .slice(0, 24);
 }
 
+function sanitizeFilename(raw) {
+  const base = String(raw || "upload.log").split(/[\\/]/).pop() || "upload.log";
+  const cleaned = base.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, "_").replace(/^\.+/, "");
+  return (cleaned || "upload.log").slice(0, 120);
+}
+
+function sanitizeBatchId(raw) {
+  return String(raw || "").trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+}
+
+function inferCategory(rawCat, filename, contentType) {
+  const c = String(rawCat || "").trim().toLowerCase();
+  if (ALLOWED_CATEGORIES.has(c)) return c;
+  const low = filename.toLowerCase();
+  if (SAFE_IMAGE_TYPES.has(contentType) || /\.(png|jpe?g|webp|gif)$/.test(low)) return "image";
+  if (low.startsWith("log_crash_") || low.includes("crash")) return "crash";
+  if (low.startsWith("log_power_") || low.includes("tdp") || low.includes("power")) return "power";
+  if (low.startsWith("log_canopus_") || low.includes("boot.log") || low.endsWith(".dirty")) return "canopus";
+  return "log";
+}
+
+function isAllowedUpload(filename, contentType) {
+  const low = filename.toLowerCase();
+  if (low.startsWith("log_crash_") || low.startsWith("log_power_") || low.startsWith("log_canopus_")) {
+    return true;
+  }
+  if (SAFE_IMAGE_TYPES.has(contentType)) return true;
+  const dot = low.lastIndexOf(".");
+  if (dot >= 0 && ALLOWED_EXTS.has(low.slice(dot))) return true;
+  return false;
+}
+
+function inferContentType(filename, rawType) {
+  const ct = String(rawType || "").split(";")[0].trim().toLowerCase();
+  if (SAFE_IMAGE_TYPES.has(ct)) return ct;
+  const low = filename.toLowerCase();
+  if (low.endsWith(".png")) return "image/png";
+  if (low.endsWith(".jpg") || low.endsWith(".jpeg")) return "image/jpeg";
+  if (low.endsWith(".webp")) return "image/webp";
+  if (low.endsWith(".gif")) return "image/gif";
+  if (low.endsWith(".json")) return "application/json; charset=utf-8";
+  if (low.endsWith(".log") || low.endsWith(".txt") || low.endsWith(".csv") || low.endsWith(".dirty")) {
+    return "text/plain; charset=utf-8";
+  }
+  if (low.endsWith(".gz") || low.endsWith(".tgz")) return "application/gzip";
+  if (low.endsWith(".zip")) return "application/zip";
+  return "application/octet-stream";
+}
+
 async function ensureSchema(db) {
   await db.prepare(SCHEMA_SQL).run();
+  await db.prepare(ATTACHMENTS_SCHEMA_SQL).run();
 }
 
 export default {
@@ -364,6 +479,9 @@ export default {
     const url = new URL(request.url);
     if (!url.pathname.startsWith("/api/feedback")) {
       return env.ASSETS.fetch(request);
+    }
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
     const db = env.FEEDBACK_DB;
@@ -376,6 +494,184 @@ export default {
 
     try {
       await ensureSchema(db);
+
+      // GET /api/feedback/files/:id — Download log or view uploaded image from R2
+      const fileMatch = url.pathname.match(/^\/api\/feedback\/files\/([a-zA-Z0-9_-]{8,64})$/);
+      if (request.method === "GET" && fileMatch) {
+        const bucket = env.FEEDBACK_BUCKET;
+        if (!bucket) {
+          return jsonResp(
+            { error: "FEEDBACK_BUCKET_NOT_BOUND", message: "尚未在 Cloudflare Pages 绑定 R2 存储桶 FEEDBACK_BUCKET" },
+            503
+          );
+        }
+        const attId = fileMatch[1];
+        const row = await db
+          .prepare("SELECT id, r2_key, filename, category, content_type, size_bytes FROM feedback_attachments WHERE id = ?")
+          .bind(attId)
+          .first();
+        if (!row) return jsonResp({ error: "NOT_FOUND" }, 404);
+
+        if (env.PRIVATE_LOGS === "1" && row.category !== "image") {
+          const token = env.ADMIN_TOKEN || "";
+          const auth = request.headers.get("Authorization") || "";
+          if (!token || auth !== `Bearer ${token}`) {
+            return jsonResp({ error: "UNAUTHORIZED", message: "日志下载已设为仅管理员可见" }, 401);
+          }
+        }
+
+        const obj = await bucket.get(row.r2_key);
+        if (!obj) return jsonResp({ error: "FILE_MISSING" }, 404);
+
+        const isSafeImg = SAFE_IMAGE_TYPES.has(String(row.content_type || "").toLowerCase());
+        const safeName = sanitizeFilename(row.filename).replace(/"/g, "_");
+        const headers = new Headers(CORS_HEADERS);
+        headers.set("Content-Type", isSafeImg ? row.content_type : (row.content_type || "application/octet-stream"));
+        headers.set("X-Content-Type-Options", "nosniff");
+        headers.set("Content-Security-Policy", "default-src 'none'; sandbox");
+        headers.set("Cache-Control", "public, max-age=31536000, immutable");
+        headers.set(
+          "Content-Disposition",
+          isSafeImg ? `inline; filename="${safeName}"` : `attachment; filename="${safeName}"`
+        );
+        return new Response(obj.body, { status: 200, headers });
+      }
+
+      // POST /api/feedback/upload  OR  PUT/POST /api/feedback/upload/:filename (Watch curl -T / Web upload)
+      const uploadPathMatch = url.pathname.match(/^\/api\/feedback\/upload(?:\/(.+))?$/);
+      if ((request.method === "POST" || request.method === "PUT") && uploadPathMatch) {
+        const bucket = env.FEEDBACK_BUCKET;
+        if (!bucket) {
+          return jsonResp(
+            { error: "FEEDBACK_BUCKET_NOT_BOUND", message: "尚未在 Cloudflare Pages 绑定 R2 存储桶 FEEDBACK_BUCKET" },
+            503
+          );
+        }
+
+        const clHeader = Number(request.headers.get("Content-Length") || "0");
+        if (clHeader > MAX_UPLOAD_BYTES + 1024 * 64) {
+          return jsonResp({ error: "FILE_TOO_LARGE", message: "单个文件不能超过 25 MB" }, 413);
+        }
+
+        const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+        const clientHash = await sha256Hex(ip + ":o65m");
+        const recentUploads = await db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM feedback_attachments WHERE client_hash = ? AND created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')"
+          )
+          .bind(clientHash)
+          .first();
+        if (recentUploads && Number(recentUploads.cnt) >= 40) {
+          return jsonResp({ error: "RATE_LIMITED", message: "上传过于频繁，请 10 分钟后再试" }, 429);
+        }
+
+        const reqCT = String(request.headers.get("Content-Type") || "").toLowerCase();
+        let rawFilename = uploadPathMatch[1] ? decodeURIComponent(uploadPathMatch[1]) : (url.searchParams.get("filename") || request.headers.get("X-Filename") || "");
+        let rawCat = url.searchParams.get("category") || "";
+        let batchId = sanitizeBatchId(url.searchParams.get("batch") || url.searchParams.get("batch_id") || "");
+        let source = (url.searchParams.get("source") || (request.method === "PUT" ? "watch" : "web")).trim().slice(0, 16);
+        let firmware = String(url.searchParams.get("firmware") || "").trim().slice(0, 64);
+        let nickname = String(url.searchParams.get("nickname") || "").trim().slice(0, 32);
+        let feedbackId = Number(url.searchParams.get("feedback_id") || "0") || 0;
+        let fileBuf = null;
+        let rawFileCT = reqCT;
+
+        if (request.method === "POST" && reqCT.includes("multipart/form-data")) {
+          const form = await request.formData().catch(() => null);
+          if (!form) return jsonResp({ error: "INVALID_FORM", message: "无法解析上传表单" }, 400);
+          const file = form.get("file");
+          if (!file || typeof file === "string") {
+            return jsonResp({ error: "MISSING_FILE", message: "未找到上传文件字段 file" }, 400);
+          }
+          if (file.size > MAX_UPLOAD_BYTES) {
+            return jsonResp({ error: "FILE_TOO_LARGE", message: "单个文件不能超过 25 MB" }, 413);
+          }
+          if (file.size === 0) {
+            return jsonResp({ error: "EMPTY_FILE", message: "不能上传空文件" }, 400);
+          }
+          rawFilename = rawFilename || file.name || "upload.log";
+          rawCat = rawCat || String(form.get("category") || "");
+          batchId = batchId || sanitizeBatchId(form.get("batch") || form.get("batch_id") || "");
+          source = String(form.get("source") || source || "web").trim().slice(0, 16);
+          firmware = firmware || String(form.get("firmware") || "").trim().slice(0, 64);
+          nickname = nickname || String(form.get("nickname") || "").trim().slice(0, 32);
+          feedbackId = feedbackId || (Number(form.get("feedback_id") || "0") || 0);
+          rawFileCT = file.type || "";
+          fileBuf = await file.arrayBuffer();
+        } else {
+          fileBuf = await request.arrayBuffer();
+          if (!fileBuf || fileBuf.byteLength === 0) {
+            return jsonResp({ error: "EMPTY_FILE", message: "不能上传空文件" }, 400);
+          }
+          if (fileBuf.byteLength > MAX_UPLOAD_BYTES) {
+            return jsonResp({ error: "FILE_TOO_LARGE", message: "单个文件不能超过 25 MB" }, 413);
+          }
+        }
+
+        const filename = sanitizeFilename(rawFilename);
+        const contentType = inferContentType(filename, rawFileCT);
+        if (!isAllowedUpload(filename, contentType)) {
+          return jsonResp(
+            { error: "UNSUPPORTED_FILE_TYPE", message: "仅支持日志 (.log/.txt/.json/.zip/.gz/.dmp/.dirty 等) 及图片 (.png/.jpg/.webp/.gif)" },
+            400
+          );
+        }
+
+        const category = inferCategory(rawCat, filename, contentType);
+        const attId = crypto.randomUUID().replace(/-/g, "");
+        const day = new Date().toISOString().slice(0, 10);
+        const r2Key = `uploads/${day}/${attId}_${filename}`;
+
+        await bucket.put(r2Key, fileBuf, {
+          httpMetadata: { contentType },
+          customMetadata: { filename, category, source, batchId },
+        });
+
+        // Auto-group watch BleNet batch uploads into a single feedback card
+        if (feedbackId === 0 && source === "watch" && batchId) {
+          const existing = await db
+            .prepare("SELECT feedback_id FROM feedback_attachments WHERE batch_id = ? AND feedback_id > 0 LIMIT 1")
+            .bind(batchId)
+            .first();
+          if (existing && Number(existing.feedback_id) > 0) {
+            feedbackId = Number(existing.feedback_id);
+          } else {
+            const fwText = firmware || "o65m 3.110.078";
+            const nickText = nickname || "手表一键上传";
+            const autoTitle = `[手表日志] 批次 ${batchId}`;
+            const autoBody = `通过手表 BleNet 一键上传的诊断日志（批次号：${batchId}）。点击下方附件可直接下载排查；如需补充问题描述，可在上方表单填入批次号关联。`;
+            const ins = await db
+              .prepare(
+                "INSERT INTO feedback_items (kind, title, body, firmware, nickname, client_hash) VALUES ('bug', ?, ?, ?, ?, ?)"
+              )
+              .bind(autoTitle, autoBody, fwText, nickText, clientHash)
+              .run();
+            feedbackId = ins.meta ? Number(ins.meta.last_row_id || 0) : 0;
+          }
+        }
+
+        await db
+          .prepare(
+            "INSERT INTO feedback_attachments (id, feedback_id, batch_id, r2_key, filename, category, content_type, size_bytes, source, client_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+          )
+          .bind(attId, feedbackId, batchId, r2Key, filename, category, contentType, fileBuf.byteLength, source, clientHash)
+          .run();
+
+        return jsonResp(
+          {
+            ok: true,
+            id: attId,
+            feedback_id: feedbackId,
+            batch_id: batchId,
+            filename,
+            category,
+            content_type: contentType,
+            size_bytes: fileBuf.byteLength,
+            url: `/api/feedback/files/${attId}`,
+          },
+          201
+        );
+      }
 
       // GET /api/feedback?status=&kind=&sort=
       if (request.method === "GET" && url.pathname === "/api/feedback") {
@@ -396,7 +692,37 @@ export default {
         const sql = `SELECT id, kind, title, body, firmware, nickname, status, votes, admin_reply, created_at
                      FROM feedback_items ${clause} ORDER BY ${sort} LIMIT 100`;
         const { results } = await db.prepare(sql).bind(...binds).all();
-        return jsonResp({ items: results || [] });
+        const items = results || [];
+
+        if (items.length > 0) {
+          const ids = items.map((it) => Number(it.id));
+          const placeholders = ids.map(() => "?").join(",");
+          const attRes = await db
+            .prepare(
+              `SELECT id, feedback_id, filename, category, content_type, size_bytes, source, created_at
+               FROM feedback_attachments WHERE feedback_id IN (${placeholders}) ORDER BY created_at ASC`
+            )
+            .bind(...ids)
+            .all();
+          const byFeedback = {};
+          for (const a of attRes.results || []) {
+            const fid = Number(a.feedback_id);
+            if (!byFeedback[fid]) byFeedback[fid] = [];
+            byFeedback[fid].push({
+              id: a.id,
+              filename: a.filename,
+              category: a.category,
+              content_type: a.content_type,
+              size_bytes: Number(a.size_bytes || 0),
+              source: a.source,
+              url: `/api/feedback/files/${a.id}`,
+            });
+          }
+          for (const it of items) {
+            it.attachments = byFeedback[Number(it.id)] || [];
+          }
+        }
+        return jsonResp({ items });
       }
 
       // POST /api/feedback
@@ -413,6 +739,13 @@ export default {
         const body = String(payload.body || "").trim();
         const firmware = String(payload.firmware || "").trim().slice(0, 64);
         const nickname = String(payload.nickname || "").trim().slice(0, 32) || "匿名手表玩家";
+        const batchId = sanitizeBatchId(payload.batch_id || "");
+        const attIds = Array.isArray(payload.attachment_ids)
+          ? payload.attachment_ids
+              .map((x) => String(x || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64))
+              .filter(Boolean)
+              .slice(0, 10)
+          : [];
 
         if (!["bug", "feature", "question"].includes(kind)) {
           return jsonResp({ error: "INVALID_KIND", message: "请选择正确的反馈类型" }, 400);
@@ -442,8 +775,24 @@ export default {
           )
           .bind(kind, title, body, firmware, nickname, clientHash)
           .run();
+        const newId = res.meta ? Number(res.meta.last_row_id || 0) : 0;
 
-        return jsonResp({ ok: true, id: res.meta ? res.meta.last_row_id : 0 }, 201);
+        if (newId > 0 && attIds.length > 0) {
+          for (const aid of attIds) {
+            await db
+              .prepare("UPDATE feedback_attachments SET feedback_id = ? WHERE id = ? AND feedback_id = 0")
+              .bind(newId, aid)
+              .run();
+          }
+        }
+        if (newId > 0 && batchId) {
+          await db
+            .prepare("UPDATE feedback_attachments SET feedback_id = ? WHERE batch_id = ?")
+            .bind(newId, batchId)
+            .run();
+        }
+
+        return jsonResp({ ok: true, id: newId }, 201);
       }
 
       // POST /api/feedback/:id/vote
@@ -737,7 +1086,7 @@ def render_feedback_page(github_repo: str) -> str:
     <section class="fb-panel">
       <h1 style="margin:0 0 8px;font-size:26px;">反馈与许愿池（无需 GitHub 账号）</h1>
       <p style="margin:0 0 18px;color:var(--muted);font-size:14.5px;">
-        遇到手表 Bug、想要新功能或某个插件，直接在这里留言即可；也可以给别人的建议点 <strong>👍 顶一下</strong>，票数高的会优先排进 <a href="/roadmap/">开发计划</a>。
+        遇到手表 Bug、想要新功能或某个插件，直接在这里留言并附上截图或日志即可；也可以给别人的建议点 <strong>👍 顶一下</strong>，票数高的会优先排进 <a href="/roadmap/">开发计划</a>。
       </p>
       <form id="fb-form">
         <input class="hp-field" type="text" name="website" tabindex="-1" autocomplete="off">
@@ -763,15 +1112,27 @@ def render_feedback_page(github_repo: str) -> str:
           <label class="fb-label" for="fb-title">一句话标题（必填）</label>
           <input id="fb-title" class="field-input" type="text" minlength="2" maxlength="100" required placeholder="例如：希望呼吸模块支持自定义吸呼秒数">
         </div>
-        <div style="margin-bottom:14px;">
+        <div style="margin-bottom:12px;">
           <label class="fb-label" for="fb-body">详细说明（必填）</label>
           <textarea id="fb-body" class="field-textarea" rows="4" minlength="4" maxlength="2000" required placeholder="描述你想要的功能，或者遇到 Bug 前后做了什么操作..."></textarea>
+        </div>
+        <div class="fb-upload-box" id="fb-dropzone">
+          <div class="fb-upload-row">
+            <label class="fb-upload-btn" for="fb-file-input">📎 上传日志或截图（单文件 ≤ 25 MB）</label>
+            <input id="fb-file-input" type="file" multiple style="display:none;" accept="image/*,.log,.txt,.json,.csv,.zip,.gz,.tar,.tgz,.dmp,.bin,.dirty,.out,.err">
+            <input id="fb-batch" class="field-input" type="text" maxlength="48" style="max-width:240px;padding:7px 10px;font-size:13px;" placeholder="关联手表批次号（选填，如 w_179...）">
+            <span id="fb-up-stat" style="font-size:12.5px;color:var(--muted);">支持图片及崩溃/耗电/模块日志，最多附带 10 个文件</span>
+          </div>
+          <div id="fb-up-list" class="fb-upload-list"></div>
         </div>
         <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
           <button id="fb-submit" class="btn-primary" type="submit">提交反馈</button>
           <a href="{gh_issues}" target="_blank" rel="noopener" style="font-size:13.5px;color:var(--muted);">有 GitHub 账号？也可以直接去 GitHub Issues →</a>
         </div>
         <div id="fb-msg" class="fb-msg"></div>
+        <div class="fb-watch-tip">
+          ⌚ <strong>手表端一键上传日志：</strong>在手表 Canopus Manager 打开「录音与日志导出」→「一键上传日志到反馈站」，勾选 <strong>崩溃日志 / 耗电日志 / 模块日志</strong> 后即可通过 BleNet 直传至 <code>/api/feedback/upload</code> 并自动汇总到下方反馈墙。
+        </div>
       </form>
     </section>
 
@@ -793,14 +1154,22 @@ def render_feedback_page(github_repo: str) -> str:
   </main>
   <script>
   (function () {{
+    var MAX_FILE_BYTES = 25 * 1024 * 1024;
     var curStatus = "";
     var curSort = "votes";
+    var uploadedAtts = [];
+    var uploadingCount = 0;
     var listEl = document.getElementById("fb-list");
     var msgEl = document.getElementById("fb-msg");
     var form = document.getElementById("fb-form");
     var submitBtn = document.getElementById("fb-submit");
+    var fileInput = document.getElementById("fb-file-input");
+    var dropzone = document.getElementById("fb-dropzone");
+    var upListEl = document.getElementById("fb-up-list");
+    var upStatEl = document.getElementById("fb-up-stat");
     var kindLabel = {{ bug: "🐛 Bug", feature: "✨ 许愿", question: "❓ 求助" }};
     var statusLabel = {{ open: "待处理", in_progress: "处理中", done: "已完成", wontfix: "暂不计划" }};
+    var catLabel = {{ crash: "崩溃", power: "耗电", canopus: "模块", image: "图片", log: "日志", other: "附件" }};
 
     function esc(s) {{
       return String(s || "").replace(/[&<>"']/g, function (c) {{
@@ -808,9 +1177,118 @@ def render_feedback_page(github_repo: str) -> str:
       }});
     }}
 
+    function fmtSize(bytes) {{
+      var b = Number(bytes || 0);
+      if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
+      if (b >= 1024) return Math.ceil(b / 1024) + " KB";
+      return b + " B";
+    }}
+
     function votedSet() {{
       try {{ return JSON.parse(localStorage.getItem("o65m-voted") || "{{}}"); }}
       catch (e) {{ return {{}}; }}
+    }}
+
+    function renderUploadedChips() {{
+      upListEl.innerHTML = uploadedAtts.map(function (a, idx) {{
+        var badge = catLabel[a.category] || "附件";
+        return '<span class="fb-att-chip">' +
+          '<span class="pill pill-open">' + esc(badge) + '</span>' +
+          '<span>' + esc(a.filename) + ' (' + fmtSize(a.size_bytes) + ')</span>' +
+          '<button class="fb-att-del" data-idx="' + idx + '" type="button" title="移除">×</button>' +
+        '</span>';
+      }}).join("");
+      upListEl.querySelectorAll(".fb-att-del").forEach(function (btn) {{
+        btn.addEventListener("click", function () {{
+          var i = Number(btn.getAttribute("data-idx"));
+          uploadedAtts.splice(i, 1);
+          renderUploadedChips();
+        }});
+      }});
+    }}
+
+    function uploadFiles(fileList) {{
+      var files = Array.prototype.slice.call(fileList || []);
+      if (!files.length) return;
+      files.forEach(function (file) {{
+        if (uploadedAtts.length >= 10) {{
+          upStatEl.textContent = "最多附带 10 个文件。";
+          upStatEl.style.color = "#ef4444";
+          return;
+        }}
+        if (file.size > MAX_FILE_BYTES) {{
+          upStatEl.textContent = file.name + " 超过 25 MB 限制，已跳过。";
+          upStatEl.style.color = "#ef4444";
+          return;
+        }}
+        if (file.size === 0) {{
+          upStatEl.textContent = file.name + " 为空文件，已跳过。";
+          upStatEl.style.color = "#ef4444";
+          return;
+        }}
+        uploadingCount++;
+        submitBtn.disabled = true;
+        upStatEl.textContent = "正在上传 " + file.name + " (" + fmtSize(file.size) + ")...";
+        upStatEl.style.color = "var(--muted)";
+        var fd = new FormData();
+        fd.append("file", file, file.name);
+        fd.append("source", "web");
+        fetch("/api/feedback/upload", {{ method: "POST", body: fd }})
+          .then(function (r) {{ return r.json().then(function (d) {{ return {{ ok: r.ok, data: d }}; }}); }})
+          .then(function (res) {{
+            uploadingCount = Math.max(0, uploadingCount - 1);
+            if (uploadingCount === 0) submitBtn.disabled = false;
+            if (res.ok && res.data && res.data.id) {{
+              uploadedAtts.push(res.data);
+              renderUploadedChips();
+              upStatEl.textContent = "已上传 " + uploadedAtts.length + " 个附件";
+              upStatEl.style.color = "var(--user-accent)";
+            }} else {{
+              upStatEl.textContent = (res.data && res.data.message) || "上传失败，请检查 R2 存储桶配置。";
+              upStatEl.style.color = "#ef4444";
+            }}
+          }})
+          .catch(function () {{
+            uploadingCount = Math.max(0, uploadingCount - 1);
+            if (uploadingCount === 0) submitBtn.disabled = false;
+            upStatEl.textContent = "上传失败（本地预览模式无后端 API）。";
+            upStatEl.style.color = "#ef4444";
+          }});
+      }});
+    }}
+
+    fileInput.addEventListener("change", function () {{
+      uploadFiles(fileInput.files);
+      fileInput.value = "";
+    }});
+    dropzone.addEventListener("dragover", function (e) {{
+      e.preventDefault();
+      dropzone.classList.add("dragover");
+    }});
+    dropzone.addEventListener("dragleave", function () {{
+      dropzone.classList.remove("dragover");
+    }});
+    dropzone.addEventListener("drop", function (e) {{
+      e.preventDefault();
+      dropzone.classList.remove("dragover");
+      if (e.dataTransfer && e.dataTransfer.files) uploadFiles(e.dataTransfer.files);
+    }});
+
+    function renderAttachments(atts) {{
+      if (!atts || !atts.length) return "";
+      return '<div class="fb-att-wrap">' + atts.map(function (a) {{
+        var isImg = a.category === "image" || String(a.content_type || "").indexOf("image/") === 0;
+        if (isImg) {{
+          return '<a href="' + esc(a.url) + '" target="_blank" rel="noopener" title="' + esc(a.filename) + '">' +
+            '<img class="fb-att-thumb" src="' + esc(a.url) + '" alt="' + esc(a.filename) + '" loading="lazy">' +
+          '</a>';
+        }}
+        var badge = catLabel[a.category] || "日志";
+        return '<a class="fb-att-chip" href="' + esc(a.url) + '" target="_blank" rel="noopener">' +
+          '<span class="pill pill-open">' + esc(badge) + '</span>' +
+          '<span>' + esc(a.filename) + ' (' + fmtSize(a.size_bytes) + ')</span>' +
+        '</a>';
+      }}).join("") + '</div>';
     }}
 
     function loadList() {{
@@ -832,6 +1310,7 @@ def render_feedback_page(github_repo: str) -> str:
             var isVoted = !!voted[it.id];
             var fw = it.firmware ? '<span>固件/模块：' + esc(it.firmware) + '</span>' : '';
             var reply = it.admin_reply ? '<div class="fb-reply"><strong>作者回复：</strong>' + esc(it.admin_reply) + '</div>' : '';
+            var attsHtml = renderAttachments(it.attachments);
             return '<div class="fb-item">' +
               '<button class="vote-btn' + (isVoted ? ' voted' : '') + '" data-id="' + it.id + '" type="button">👍<br>' + Number(it.votes || 0) + '</button>' +
               '<div style="flex:1;min-width:0;">' +
@@ -843,6 +1322,7 @@ def render_feedback_page(github_repo: str) -> str:
                 '</div>' +
                 '<h3 style="margin:0 0 6px;font-size:16.5px;">' + esc(it.title) + '</h3>' +
                 '<p style="margin:0;font-size:14px;color:var(--muted);white-space:pre-wrap;">' + esc(it.body) + '</p>' +
+                attsHtml +
                 reply +
               '</div></div>';
           }}).join("");
@@ -889,6 +1369,11 @@ def render_feedback_page(github_repo: str) -> str:
 
     form.addEventListener("submit", function (ev) {{
       ev.preventDefault();
+      if (uploadingCount > 0) {{
+        msgEl.textContent = "请等待附件上传完成后再提交。";
+        msgEl.style.color = "#ef4444";
+        return;
+      }}
       submitBtn.disabled = true;
       msgEl.textContent = "正在提交...";
       msgEl.style.color = "var(--muted)";
@@ -901,6 +1386,8 @@ def render_feedback_page(github_repo: str) -> str:
           nickname: document.getElementById("fb-nick").value,
           title: document.getElementById("fb-title").value,
           body: document.getElementById("fb-body").value,
+          batch_id: document.getElementById("fb-batch").value,
+          attachment_ids: uploadedAtts.map(function (a) {{ return a.id; }}),
           website: form.querySelector("input[name=website]").value
         }})
       }})
@@ -911,6 +1398,10 @@ def render_feedback_page(github_repo: str) -> str:
             msgEl.textContent = "提交成功！感谢反馈，已加入公开反馈墙。";
             msgEl.style.color = "var(--user-accent)";
             form.reset();
+            uploadedAtts = [];
+            renderUploadedChips();
+            upStatEl.textContent = "支持图片及崩溃/耗电/模块日志，最多附带 10 个文件";
+            upStatEl.style.color = "var(--muted)";
             loadList();
           }} else {{
             msgEl.textContent = res.data.message || "提交失败，请稍后重试。";
@@ -927,7 +1418,6 @@ def render_feedback_page(github_repo: str) -> str:
     loadList();
   }})();
   </script>"""
-
 
 def render_releases_page(github_repo: str, ver: str) -> str:
     gh_latest = html.escape(f"https://github.com/{github_repo}/releases/latest", quote=True)

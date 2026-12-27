@@ -59,6 +59,12 @@ class TestBuildDocsSite(unittest.TestCase):
             self.assertIn("env.ASSETS.fetch", worker_js)
             self.assertNotIn("db.exec(", worker_js)
             self.assertIn("db.prepare(SCHEMA_SQL).run()", worker_js)
+            self.assertIn("db.prepare(ATTACHMENTS_SCHEMA_SQL).run()", worker_js)
+            self.assertIn("FEEDBACK_BUCKET", worker_js)
+            self.assertIn("MAX_UPLOAD_BYTES = 25 * 1024 * 1024", worker_js)
+            self.assertIn("/api/feedback/upload", fb_html)
+            self.assertIn("单文件 ≤ 25 MB", fb_html)
+            self.assertIn("/api/feedback/files/", worker_js)
 
 
 if __name__ == "__main__":

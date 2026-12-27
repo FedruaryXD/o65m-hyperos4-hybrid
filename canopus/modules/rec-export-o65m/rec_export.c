@@ -34,7 +34,13 @@
 #include <stdint.h>
 
 #define REC_MODULE_ID        "rec_export"
-#define REC_MODULE_VERSION   "1.4.1"
+#define REC_MODULE_VERSION   "1.5.0"
+#define REC_FEEDBACK_URL     "https://canopus-store-o65m.pages.dev/api/feedback/upload"
+#define REC_CA_BUNDLE_PATH   "/resource/misc/ssl/curl/ca-certificates.crt"
+#define REC_FB_MAX_FILE_BYTES (25u * 1024u * 1024u)
+#define REC_FB_MASK_CRASH    0x01u
+#define REC_FB_MASK_POWER    0x02u
+#define REC_FB_MASK_CANOPUS  0x04u
 #define REC_PROBE_TMP_PATH   "/data/canopus/rec_probe.tmp"
 #define REC_DIR_PATH         "/data/app/recorder"
 #define LOG_CRASH_DIR        "/data/log"
@@ -105,11 +111,13 @@
 
 #define CURL_TASK_PRIO       60
 #define CURL_TASK_STACK      20480
+#define CURL_HTTPS_TASK_STACK 28672
 #define CURL_POLL_MS         500u
 
 /* Canopus Manager UI views & event IDs */
 #define REC_VIEW_MAIN        0u
 #define REC_VIEW_EDIT_IP     1u
+#define REC_VIEW_FEEDBACK    2u
 
 #define EV_PUSH_ALL          401u
 #define EV_REFRESH_LIST      402u
@@ -118,6 +126,11 @@
 #define EV_PUSH_FAILED       405u
 #define EV_PUSH_LOGS         406u
 #define EV_CANCEL_PUSH       407u
+#define EV_OPEN_FEEDBACK     408u
+#define EV_FB_TOGGLE_CRASH   420u
+#define EV_FB_TOGGLE_POWER   421u
+#define EV_FB_TOGGLE_CANOPUS 422u
+#define EV_FB_UPLOAD_NOW     423u
 #define EV_IP_CYCLE_SUBNET   410u
 #define EV_IP_NEXT_OCT       411u
 #define EV_IP_ADD_100        412u
@@ -194,6 +207,12 @@ struct rec_state {
     uint32_t scan_total_bytes;
     uint32_t scan_log_count;
     uint32_t scan_log_bytes;
+    uint32_t scan_crash_count;
+    uint32_t scan_crash_bytes;
+    uint32_t scan_power_count;
+    uint32_t scan_power_bytes;
+    uint32_t scan_canopus_count;
+    uint32_t scan_canopus_bytes;
     char     ui_files_buf[96];
     char     ui_logs_buf[96];
     char     ui_stat_buf[128];
@@ -217,7 +236,7 @@ struct rec_state {
     uint32_t         cur_file_size;
     uint32_t         cur_resume_off;
     char             curl_src_path[REC_PATH_MAX];
-    char             curl_dst_url[REC_URL_MAX + REC_NAME_MAX + 32u];
+    char             curl_dst_url[REC_URL_MAX + REC_NAME_MAX + 128u];
     char             curl_offset_str[16];
     char             curl_maxtime_str[16];
     char             probe_buf[64];
@@ -236,6 +255,15 @@ struct rec_state {
     char             ui_ip_subnet_sub[64];
     char             ui_ip_oct_sub[64];
     char             ui_ip_url_buf[64];
+
+    /* BleNet one-click feedback log upload state */
+    uint8_t          fb_sel_mask;
+    uint8_t          push_is_feedback;
+    char             fb_batch_id[24];
+    char             ui_fb_sum_buf[96];
+    char             ui_fb_crash_sub[64];
+    char             ui_fb_power_sub[64];
+    char             ui_fb_canopus_sub[64];
 };
 
 static struct rec_state g_rec;
@@ -576,6 +604,9 @@ static void rec_ensure_init(const struct canopus_context_v1 *ctx)
         g_rec.ui_retry_sub[0] = '\0';
         g_rec.scan_count = 0u;
         g_rec.scan_total_bytes = 0u;
+        g_rec.fb_sel_mask = REC_FB_MASK_CRASH | REC_FB_MASK_POWER | REC_FB_MASK_CANOPUS;
+        g_rec.push_is_feedback = 0u;
+        g_rec.fb_batch_id[0] = '\0';
         g_rec.scan_log_count = 0u;
         g_rec.scan_log_bytes = 0u;
         g_rec.ui_open = 0u;
@@ -931,16 +962,27 @@ static void rec_enum_log_dir(const char *dir_path,
     (void)vfs_closedir(dirp);
 }
 
+static void rec_enum_logs_masked(uint8_t mask, rec_log_enum_cb_t cb, void *ud)
+{
+    if (mask & REC_FB_MASK_CRASH) {
+        rec_enum_log_dir(LOG_CRASH_DIR, LOG_PFX_CRASH, 0, cb, ud);
+    }
+    if (mask & REC_FB_MASK_POWER) {
+        rec_enum_log_dir(LOG_POWER_DIR, LOG_PFX_POWER, 0, cb, ud);
+    }
+    if (mask & REC_FB_MASK_CANOPUS) {
+        uint32_t probe_sz;
+        rec_enum_log_dir(LOG_CANOPUS_DIR, LOG_PFX_CANOPUS, 1, cb, ud);
+        probe_sz = rec_file_size(LOG_AUDIO_PROBE_PATH);
+        if (probe_sz > 0u) {
+            cb("log_canopus_audio_probe.log", probe_sz, ud);
+        }
+    }
+}
+
 static void rec_enum_all_logs(rec_log_enum_cb_t cb, void *ud)
 {
-    uint32_t probe_sz;
-    rec_enum_log_dir(LOG_CRASH_DIR, LOG_PFX_CRASH, 0, cb, ud);
-    rec_enum_log_dir(LOG_POWER_DIR, LOG_PFX_POWER, 0, cb, ud);
-    rec_enum_log_dir(LOG_CANOPUS_DIR, LOG_PFX_CANOPUS, 1, cb, ud);
-    probe_sz = rec_file_size(LOG_AUDIO_PROBE_PATH);
-    if (probe_sz > 0u) {
-        cb("log_canopus_audio_probe.log", probe_sz, ud);
-    }
+    rec_enum_logs_masked(REC_FB_MASK_CRASH | REC_FB_MASK_POWER | REC_FB_MASK_CANOPUS, cb, ud);
 }
 
 struct rec_log_scan_acc {
@@ -983,9 +1025,24 @@ static void rec_scan_summary(void)
 
     lacc.count = 0u;
     lacc.bytes = 0u;
-    rec_enum_all_logs(rec_log_scan_cb, &lacc);
-    g_rec.scan_log_count = lacc.count;
-    g_rec.scan_log_bytes = lacc.bytes;
+    rec_enum_logs_masked(REC_FB_MASK_CRASH, rec_log_scan_cb, &lacc);
+    g_rec.scan_crash_count = lacc.count;
+    g_rec.scan_crash_bytes = lacc.bytes;
+
+    lacc.count = 0u;
+    lacc.bytes = 0u;
+    rec_enum_logs_masked(REC_FB_MASK_POWER, rec_log_scan_cb, &lacc);
+    g_rec.scan_power_count = lacc.count;
+    g_rec.scan_power_bytes = lacc.bytes;
+
+    lacc.count = 0u;
+    lacc.bytes = 0u;
+    rec_enum_logs_masked(REC_FB_MASK_CANOPUS, rec_log_scan_cb, &lacc);
+    g_rec.scan_canopus_count = lacc.count;
+    g_rec.scan_canopus_bytes = lacc.bytes;
+
+    g_rec.scan_log_count = g_rec.scan_crash_count + g_rec.scan_power_count + g_rec.scan_canopus_count;
+    g_rec.scan_log_bytes = g_rec.scan_crash_bytes + g_rec.scan_power_bytes + g_rec.scan_canopus_bytes;
 }
 
 /*
@@ -1162,12 +1219,13 @@ static int rec_launch_upload_task(void)
 {
     /* Populate argv from SHF_STRINGS literals (.rodata.str1.1) so ASCII flag
      * bytes never land in .data and trigger Canopus elf-verifier. */
-    static char *argv_curl[18];
+    static char *argv_curl[22];
     const char *fname;
     uint32_t pos = 0u;
     uint32_t rem;
     uint32_t max_time;
     uint32_t ai = 0u;
+    int task_stack = CURL_TASK_STACK;
     int pid;
 
     if (g_rec.push_index >= g_rec.push_total) {
@@ -1189,24 +1247,57 @@ static int rec_launch_upload_task(void)
                          max_time);
 
     g_rec.curl_dst_url[0] = '\0';
-    pos = rec_append_str(g_rec.curl_dst_url, 0u, (uint32_t)sizeof(g_rec.curl_dst_url),
-                         g_rec.push_base_url);
-    pos = rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
-                         "/upload/");
-    (void)rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
-                         fname);
+    if (g_rec.push_is_feedback) {
+        const char *cat = "canopus";
+        if (rec_starts_with(fname, LOG_PFX_CRASH)) {
+            cat = "crash";
+        } else if (rec_starts_with(fname, LOG_PFX_POWER)) {
+            cat = "power";
+        }
+        pos = rec_append_str(g_rec.curl_dst_url, 0u, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             REC_FEEDBACK_URL);
+        pos = rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             "/");
+        pos = rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             fname);
+        pos = rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             "?batch=");
+        pos = rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             g_rec.fb_batch_id);
+        pos = rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             "&category=");
+        pos = rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             cat);
+        (void)rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             "&source=watch&firmware=3.110.078");
+        task_stack = CURL_HTTPS_TASK_STACK;
+    } else {
+        pos = rec_append_str(g_rec.curl_dst_url, 0u, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             g_rec.push_base_url);
+        pos = rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             "/upload/");
+        (void)rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             fname);
+        if (rec_starts_with(g_rec.curl_dst_url, "https://")) {
+            task_stack = CURL_HTTPS_TASK_STACK;
+        }
+    }
 
     argv_curl[ai++] = (char *)(uintptr_t)"-s";
     argv_curl[ai++] = (char *)(uintptr_t)"-f";
+    if (rec_starts_with(g_rec.curl_dst_url, "https://")) {
+        argv_curl[ai++] = (char *)(uintptr_t)"--cacert";
+        argv_curl[ai++] = (char *)(uintptr_t)REC_CA_BUNDLE_PATH;
+    }
     argv_curl[ai++] = (char *)(uintptr_t)"--connect-timeout";
-    argv_curl[ai++] = (char *)(uintptr_t)"15";
+    argv_curl[ai++] = (char *)(uintptr_t)"20";
     argv_curl[ai++] = (char *)(uintptr_t)"--max-time";
     argv_curl[ai++] = g_rec.curl_maxtime_str;
     argv_curl[ai++] = (char *)(uintptr_t)"--limit-rate";
     argv_curl[ai++] = (char *)(uintptr_t)"100k";
     argv_curl[ai++] = (char *)(uintptr_t)"-H";
     argv_curl[ai++] = (char *)(uintptr_t)"Expect:";
-    if (g_rec.cur_resume_off > 0u) {
+    if (!g_rec.push_is_feedback && g_rec.cur_resume_off > 0u) {
         g_rec.curl_offset_str[0] = '\0';
         (void)rec_append_u32(g_rec.curl_offset_str, 0u, (uint32_t)sizeof(g_rec.curl_offset_str),
                              g_rec.cur_resume_off);
@@ -1219,9 +1310,9 @@ static int rec_launch_upload_task(void)
     argv_curl[ai++] = 0;
 
     pid = CALL_FW(fn_task_create_t, FW_TASK_CREATE)(
-        "rec_push",
+        g_rec.push_is_feedback ? "rec_fb" : "rec_push",
         CURL_TASK_PRIO,
-        CURL_TASK_STACK,
+        task_stack,
         (fn_main_t)(uintptr_t)FW_CURL_MAIN,
         argv_curl);
     if (pid <= 0) {
@@ -1377,8 +1468,21 @@ static void rec_start_next_push(void)
             continue;
         }
 
+        if (g_rec.push_is_feedback && fsz > REC_FB_MAX_FILE_BYTES) {
+            g_rec.push_skipped++;
+            g_rec.push_index++;
+            continue;
+        }
         g_rec.cur_file_size = fsz;
         g_rec.cur_resume_off = 0u;
+        if (g_rec.push_is_feedback) {
+            if (rec_launch_upload_task() == 0) {
+                return;
+            }
+            g_rec.push_fail++;
+            g_rec.push_index++;
+            continue;
+        }
         (void)vfs_unlink(REC_PROBE_TMP_PATH);
 
         g_rec.curl_dst_url[0] = '\0';
@@ -1455,6 +1559,7 @@ static int rec_begin_push_single(const char *name, const char *override_url)
     }
 
     rec_copy_str(g_rec.push_queue[0], REC_NAME_MAX, name);
+    g_rec.push_is_feedback = 0u;
     g_rec.push_total = 1u;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -1502,6 +1607,7 @@ static int rec_begin_push_all(const char *override_url)
         return 0; /* EMPTY */
     }
 
+    g_rec.push_is_feedback = 0u;
     g_rec.push_total = count;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -1549,6 +1655,59 @@ static int rec_begin_push_logs(const char *override_url)
         return 0; /* EMPTY */
     }
 
+    g_rec.push_is_feedback = 0u;
+    g_rec.push_total = acc.count;
+    g_rec.push_index = 0u;
+    g_rec.push_ok = 0u;
+    g_rec.push_fail = 0u;
+    g_rec.push_skipped = 0u;
+    g_rec.cur_resume_off = 0u;
+    g_rec.push_phase = REC_PHASE_NONE;
+    rec_start_next_push();
+    return (int)acc.count;
+}
+
+static void rec_make_feedback_batch_id(void)
+{
+    struct {
+        int64_t tv_sec;
+        int32_t tv_nsec;
+    } ts;
+    uint32_t stamp = 0u;
+    uint32_t pos = 0u;
+
+    ts.tv_sec = 0;
+    ts.tv_nsec = 0;
+    if (canopus_fw_clock_gettime(0u, &ts) == 0 && ts.tv_sec > 0) {
+        stamp = (uint32_t)ts.tv_sec;
+    } else {
+        static uint32_t s_seq = 1000u;
+        s_seq++;
+        stamp = s_seq;
+    }
+    g_rec.fb_batch_id[0] = '\0';
+    pos = rec_append_str(g_rec.fb_batch_id, 0u, (uint32_t)sizeof(g_rec.fb_batch_id), "w_");
+    (void)rec_append_u32(g_rec.fb_batch_id, pos, (uint32_t)sizeof(g_rec.fb_batch_id), stamp);
+}
+
+static int rec_begin_push_feedback(uint8_t mask)
+{
+    struct rec_log_queue_acc acc;
+
+    if (g_rec.push_state == REC_PUSH_RUNNING || g_rec.curl_pid > 0) {
+        return -1; /* BUSY */
+    }
+    if (mask == 0u) {
+        return 0;
+    }
+    acc.count = 0u;
+    rec_enum_logs_masked(mask, rec_log_queue_cb, &acc);
+    if (acc.count == 0u) {
+        return 0; /* EMPTY */
+    }
+
+    rec_make_feedback_batch_id();
+    g_rec.push_is_feedback = 1u;
     g_rec.push_total = acc.count;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -1590,6 +1749,7 @@ static int rec_begin_push_failed(const char *override_url)
         rec_copy_str(g_rec.push_queue[i], REC_NAME_MAX, g_rec.fail_queue[i]);
     }
 
+    g_rec.push_is_feedback = 0u;
     g_rec.push_total = count;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -2533,6 +2693,166 @@ static int32_t render_ip_editor_ui(const struct canopus_context_v1 *ctx,
 
 /* ---- Canopus Manager Native UI ("录音导出") ---- */
 
+static void rec_fmt_cat_summary(char *buf, uint32_t cap, uint32_t count, uint32_t bytes, const char *empty_msg)
+{
+    uint32_t pos = 0u;
+    buf[0] = '\0';
+    if (count == 0u) {
+        (void)rec_append_str(buf, 0u, cap, empty_msg);
+        return;
+    }
+    pos = rec_append_u32(buf, 0u, cap, count);
+    pos = rec_append_str(buf, pos, cap, " 个文件 (");
+    {
+        uint32_t kb = (bytes + 1023u) / 1024u;
+        if (kb >= 1024u) {
+            uint32_t mb10 = (kb * 10u) / 1024u;
+            pos = rec_append_u32(buf, pos, cap, mb10 / 10u);
+            pos = rec_append_str(buf, pos, cap, ".");
+            pos = rec_append_u32(buf, pos, cap, mb10 % 10u);
+            (void)rec_append_str(buf, pos, cap, " MB)");
+        } else {
+            pos = rec_append_u32(buf, pos, cap, kb);
+            (void)rec_append_str(buf, pos, cap, " KB)");
+        }
+    }
+}
+
+static int32_t render_feedback_ui(const struct canopus_context_v1 *ctx,
+                                  struct canopus_ui_context_v1 *ui)
+{
+    struct canopus_ui_tree_v1 *tree = 0;
+    uint32_t sel_cnt = 0u;
+    uint32_t sel_bytes = 0u;
+    uint32_t running;
+    uint32_t pos = 0u;
+    int32_t rc;
+
+    rc = ctx->ui->tree_begin(ui, &tree);
+    if (rc != CANOPUS_UI_OK || tree == 0) {
+        return rc;
+    }
+
+    if (g_rec.fb_sel_mask & REC_FB_MASK_CRASH) {
+        sel_cnt += g_rec.scan_crash_count;
+        sel_bytes += g_rec.scan_crash_bytes;
+    }
+    if (g_rec.fb_sel_mask & REC_FB_MASK_POWER) {
+        sel_cnt += g_rec.scan_power_count;
+        sel_bytes += g_rec.scan_power_bytes;
+    }
+    if (g_rec.fb_sel_mask & REC_FB_MASK_CANOPUS) {
+        sel_cnt += g_rec.scan_canopus_count;
+        sel_bytes += g_rec.scan_canopus_bytes;
+    }
+
+    rec_fmt_cat_summary(g_rec.ui_fb_sum_buf, (uint32_t)sizeof(g_rec.ui_fb_sum_buf),
+                        sel_cnt, sel_bytes, "未选中或暂无日志");
+    rec_fmt_cat_summary(g_rec.ui_fb_crash_sub, (uint32_t)sizeof(g_rec.ui_fb_crash_sub),
+                        g_rec.scan_crash_count, g_rec.scan_crash_bytes, "/data/log 暂无崩溃日志");
+    rec_fmt_cat_summary(g_rec.ui_fb_power_sub, (uint32_t)sizeof(g_rec.ui_fb_power_sub),
+                        g_rec.scan_power_count, g_rec.scan_power_bytes, "/data/log/power 暂无耗电日志");
+    rec_fmt_cat_summary(g_rec.ui_fb_canopus_sub, (uint32_t)sizeof(g_rec.ui_fb_canopus_sub),
+                        g_rec.scan_canopus_count, g_rec.scan_canopus_bytes, "/data/canopus 暂无模块日志");
+
+    running = (g_rec.push_state == REC_PUSH_RUNNING || g_rec.curl_pid > 0) ? 1u : 0u;
+    g_rec.ui_stat_buf[0] = '\0';
+    if (running && g_rec.push_is_feedback) {
+        pos = rec_append_str(g_rec.ui_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_stat_buf), "BleNet 上传中 ");
+        pos = rec_append_u32(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf), g_rec.push_index + 1u);
+        pos = rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf), "/");
+        (void)rec_append_u32(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf), g_rec.push_total);
+    } else if (g_rec.push_is_feedback && g_rec.push_state == REC_PUSH_DONE) {
+        pos = rec_append_str(g_rec.ui_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_stat_buf), "已上传 ");
+        pos = rec_append_u32(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf), g_rec.push_ok);
+        pos = rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf), " 个 · 批次 ");
+        (void)rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf), g_rec.fb_batch_id);
+    } else if (g_rec.push_is_feedback && g_rec.push_state == REC_PUSH_ERROR) {
+        pos = rec_append_str(g_rec.ui_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_stat_buf), "部分失败 · 成功 ");
+        pos = rec_append_u32(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf), g_rec.push_ok);
+        pos = rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf), " / 失败 ");
+        (void)rec_append_u32(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf), g_rec.push_fail);
+    } else {
+        (void)rec_append_str(g_rec.ui_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                             "直传 canopus-store-o65m.pages.dev (≤25MB)");
+    }
+
+    {
+        struct canopus_ui_navigation_page_props_v1 page = {
+            sizeof(page), "上传日志到反馈站", rec_strlen("上传日志到反馈站")
+        };
+        rc = ctx->ui->navigation_page(tree, 100u, &page);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_section_props_v1 sec = {
+            sizeof(sec), "BleNet 一键反馈上传", rec_strlen("BleNet 一键反馈上传")
+        };
+        rc = ctx->ui->section(tree, 101u, &sec);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_status_row_props_v1 st_sel = {
+            sizeof(st_sel), "已选待传", rec_strlen("已选待传"),
+            g_rec.ui_fb_sum_buf, rec_strlen(g_rec.ui_fb_sum_buf)
+        };
+        rc = ctx->ui->status_row(tree, 102u, &st_sel);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_status_row_props_v1 st_fb = {
+            sizeof(st_fb), "上传状态", rec_strlen("上传状态"),
+            g_rec.ui_stat_buf, rec_strlen(g_rec.ui_stat_buf)
+        };
+        rc = ctx->ui->status_row(tree, 103u, &st_fb);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_switch_row_props_v1 sw_c = {
+            sizeof(sw_c), "崩溃日志 (Crash)", rec_strlen("崩溃日志 (Crash)"),
+            g_rec.ui_fb_crash_sub, rec_strlen(g_rec.ui_fb_crash_sub),
+            EV_FB_TOGGLE_CRASH, (uint8_t)((g_rec.fb_sel_mask & REC_FB_MASK_CRASH) ? 1u : 0u), 1u
+        };
+        rc = ctx->ui->switch_row(tree, 104u, &sw_c);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_switch_row_props_v1 sw_p = {
+            sizeof(sw_p), "耗电日志 (Power)", rec_strlen("耗电日志 (Power)"),
+            g_rec.ui_fb_power_sub, rec_strlen(g_rec.ui_fb_power_sub),
+            EV_FB_TOGGLE_POWER, (uint8_t)((g_rec.fb_sel_mask & REC_FB_MASK_POWER) ? 1u : 0u), 1u
+        };
+        rc = ctx->ui->switch_row(tree, 105u, &sw_p);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_switch_row_props_v1 sw_m = {
+            sizeof(sw_m), "模块日志 (Canopus)", rec_strlen("模块日志 (Canopus)"),
+            g_rec.ui_fb_canopus_sub, rec_strlen(g_rec.ui_fb_canopus_sub),
+            EV_FB_TOGGLE_CANOPUS, (uint8_t)((g_rec.fb_sel_mask & REC_FB_MASK_CANOPUS) ? 1u : 0u), 1u
+        };
+        rc = ctx->ui->switch_row(tree, 106u, &sw_m);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        if (running) {
+            struct canopus_ui_action_row_props_v1 act_stop = {
+                sizeof(act_stop), "停止当前上传", rec_strlen("停止当前上传"),
+                "中止剩余反馈日志上传", rec_strlen("中止剩余反馈日志上传"),
+                EV_CANCEL_PUSH, 1u
+            };
+            rc = ctx->ui->action_row(tree, 107u, &act_stop);
+        } else {
+            struct canopus_ui_action_row_props_v1 act_go = {
+                sizeof(act_go), "一键经 BleNet 上传", rec_strlen("一键经 BleNet 上传"),
+                "HTTPS 直传官网反馈站，自动生成批次号",
+                rec_strlen("HTTPS 直传官网反馈站，自动生成批次号"),
+                EV_FB_UPLOAD_NOW, (sel_cnt > 0u) ? 1u : 0u
+            };
+            rc = ctx->ui->action_row(tree, 107u, &act_go);
+        }
+    }
+    if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
+    if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
+    if (rc == CANOPUS_UI_OK) return ctx->ui->tree_commit(tree);
+    ctx->ui->tree_abort(tree);
+    return rc;
+}
+
+
 static int32_t render_ui(const struct canopus_context_v1 *ctx,
                          struct canopus_ui_context_v1 *ui)
 {
@@ -2546,8 +2866,11 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
     if (ctx == 0 || ctx->ui == 0 || ui == 0) {
         return -1;
     }
-    if (g_rec.ui_view == REC_VIEW_EDIT_IP) {
+    if (g_rec.ui_view == REC_VIEW_EDIT_IP || g_rec.ui_view == REC_VIEW_FEEDBACK) {
         return render_ip_editor_ui(ctx, ui);
+    }
+    if (g_rec.ui_view == REC_VIEW_FEEDBACK) {
+        return render_feedback_ui(ctx, ui);
     }
     rc = ctx->ui->tree_begin(ui, &tree);
     if (rc != CANOPUS_UI_OK || tree == 0) {
@@ -2685,7 +3008,7 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
     }
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_section_props_v1 sec = {
-            sizeof(sec), "bt-net 高速导出 v1.4", rec_strlen("bt-net 高速导出 v1.4")
+            sizeof(sec), "bt-net 高速导出 v1.5", rec_strlen("bt-net 高速导出 v1.5")
         };
         rc = ctx->ui->section(tree, 10u, &sec);
     }
@@ -2758,6 +3081,16 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
             EV_PUSH_LOGS, can_push_logs
         };
         rc = ctx->ui->action_row(tree, 20u, &act_logs);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_action_row_props_v1 act_fb = {
+            sizeof(act_fb),
+            "上传日志到反馈站 (BleNet)", rec_strlen("上传日志到反馈站 (BleNet)"),
+            "自选崩溃/耗电/模块日志，一键直传官网",
+            rec_strlen("自选崩溃/耗电/模块日志，一键直传官网"),
+            EV_OPEN_FEEDBACK, 1u
+        };
+        rc = ctx->ui->action_row(tree, 23u, &act_fb);
     }
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_action_row_props_v1 act_retry = {
@@ -2850,6 +3183,17 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
             g_rec.push_state = REC_PUSH_IDLE;
             rec_stop_curl_timer();
         }
+    } else if (event->event_id == EV_OPEN_FEEDBACK) {
+        rec_scan_summary();
+        g_rec.ui_view = REC_VIEW_FEEDBACK;
+    } else if (event->event_id == EV_FB_TOGGLE_CRASH) {
+        g_rec.fb_sel_mask ^= REC_FB_MASK_CRASH;
+    } else if (event->event_id == EV_FB_TOGGLE_POWER) {
+        g_rec.fb_sel_mask ^= REC_FB_MASK_POWER;
+    } else if (event->event_id == EV_FB_TOGGLE_CANOPUS) {
+        g_rec.fb_sel_mask ^= REC_FB_MASK_CANOPUS;
+    } else if (event->event_id == EV_FB_UPLOAD_NOW) {
+        (void)rec_begin_push_feedback(g_rec.fb_sel_mask);
     } else if (event->event_id == EV_PUSH_FAILED) {
         (void)rec_begin_push_failed(0);
     } else if (event->event_id == EV_REFRESH_LIST) {
