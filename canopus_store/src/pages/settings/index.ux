@@ -270,19 +270,23 @@ export default {
       battery.getStatus({
         success: (b) => {
           if (!this.pageVisible) return
-          const lvl = Number((b && b.level) || 0)
-          const pct = lvl <= 1 ? Math.round(lvl * 100) : Math.round(lvl)
+          const raw = (b && b.level !== undefined && b.level !== null) ? Number(b.level) : NaN
+          const pct = Number.isFinite(raw) ? (raw > 0 && raw < 1 ? Math.round(raw * 100) : Math.round(raw)) : -1
           const charging = Boolean(b && b.charging)
-          if (!charging && pct > 0 && pct < 30) {
-            this.otaStatusText = `电量不足 (${pct}%)，请充电至 ≥30% 再更新`
+          if (!charging && pct < 30) {
+            this.otaStatusText = pct < 0 ? '无法读取电量，请连接充电器后再更新' : `电量不足 (${pct}%)，请充电至 ≥30% 再更新`
             return
           }
           startDownload()
         },
-        fail: () => { if (this.pageVisible) startDownload() },
+        fail: () => {
+          if (this.pageVisible) {
+            this.otaStatusText = '无法读取电量，请连接充电器后再更新'
+          }
+        },
       })
     } else {
-      startDownload()
+      this.otaStatusText = '无法读取电量，请连接充电器后再更新'
     }
   },
 

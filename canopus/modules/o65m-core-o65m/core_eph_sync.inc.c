@@ -53,10 +53,11 @@ typedef int (*fn_eph_open_t)(const char *path, int oflags, int mode);
 #define EPH_MIN_GPS_HOUR            350000u     /* ~2019-12 */
 #define EPH_MAX_GPS_HOUR            600000u     /* ~2048-06 */
 
-#define EPH_O_RDONLY                0
-#define EPH_O_WRONLY                2
-#define EPH_O_CREAT                 8
-#define EPH_O_TRUNC                 32
+/* Verified NuttX o65m O_* flags (fcntl.h: O_RDONLY=1, O_WRONLY=2, O_CREAT=4, O_TRUNC=0x20) */
+#define EPH_O_RDONLY                0x0001
+#define EPH_O_WRONLY                0x0002
+#define EPH_O_CREAT                 0x0004
+#define EPH_O_TRUNC                 0x0020
 #define EPH_SEEK_SET                0
 #define EPH_SEEK_END                2
 
@@ -457,8 +458,13 @@ static void eph_sync_subsys_tick(const struct canopus_context_v1 *ctx)
                                               cur_gh, (uint8_t *)0);
                 }
                 if (valid) {
-                    (void)canopus_fw_unlink(s_eph_targets[g_eph.cur_idx].dst_path);
-                    if (canopus_fw_rename(EPH_TMP_PATH, s_eph_targets[g_eph.cur_idx].dst_path) == 0) {
+                    /* Try atomic overwrite rename first; only unlink+retry if FS rejects overwrite */
+                    int rrc = canopus_fw_rename(EPH_TMP_PATH, s_eph_targets[g_eph.cur_idx].dst_path);
+                    if (rrc != 0) {
+                        (void)canopus_fw_unlink(s_eph_targets[g_eph.cur_idx].dst_path);
+                        rrc = canopus_fw_rename(EPH_TMP_PATH, s_eph_targets[g_eph.cur_idx].dst_path);
+                    }
+                    if (rrc == 0) {
                         g_eph.ok_count++;
                     } else {
                         (void)canopus_fw_unlink(EPH_TMP_PATH);

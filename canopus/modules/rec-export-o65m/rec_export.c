@@ -37,7 +37,7 @@
 #include "../o65m-core-o65m/o65m_motion_vg.h"
 
 #define REC_MODULE_ID        "rec_export"
-#define REC_MODULE_VERSION   "1.7.1"
+#define REC_MODULE_VERSION   "1.7.2"
 #define REC_FEEDBACK_URL     "https://canopus-store-o65m.pages.dev/api/feedback/upload"
 #define REC_FW_VERSION_PATH   "/quickapp/.fw_version"
 #define REC_FW_ROM_REV_PATH   "/quickapp/.rom_rev"
@@ -1443,6 +1443,8 @@ static void rec_bg_media_cb(const void *evt)
         *(uint32_t *)(s_bg_session + 0x04u) = 0u;
         g_rec.bg_state = BG_REC_IDLE;
         g_rec.bg_dirty = 1u;
+        /* Release wakelock immediately so screen-off error/completion cannot block deep sleep */
+        rec_bg_release_wakelock();
     }
 }
 
@@ -2034,7 +2036,7 @@ static void rec_on_curl_poll(const struct canopus_context_v1 *ctx,
         }
     } else {
         g_rec.push_fail++;
-        if (cur_name != 0) {
+        if (cur_name != 0 && !g_rec.push_is_feedback) {
             rec_fail_add(cur_name);
         }
     }
@@ -2065,14 +2067,14 @@ static void rec_start_next_push(void)
         fname = g_rec.push_queue[g_rec.push_index];
         if (!rec_build_path(g_rec.curl_src_path, (uint32_t)sizeof(g_rec.curl_src_path), fname)) {
             g_rec.push_fail++;
-            rec_fail_add(fname);
+            if (!g_rec.push_is_feedback) rec_fail_add(fname);
             g_rec.push_index++;
             continue;
         }
         fsz = rec_file_size(g_rec.curl_src_path);
         if (fsz == 0u) {
             g_rec.push_fail++;
-            rec_fail_add(fname);
+            if (!g_rec.push_is_feedback) rec_fail_add(fname);
             g_rec.push_index++;
             continue;
         }
@@ -4525,7 +4527,8 @@ static int32_t rec_deactivate(const struct canopus_context_v1 *ctx)
     rec_stop_curl_timer();
     if (g_rec.curl_pid > 0) {
         int status = 0;
-        (void)CALL_FW(fn_waitpid_t, FW_WAITPID)(g_rec.curl_pid, &status, NUTTX_WNOHANG);
+        /* Blocking reap so curl task finishes before module .text/.bss unloads */
+        (void)CALL_FW(fn_waitpid_t, FW_WAITPID)(g_rec.curl_pid, &status, 0);
         g_rec.curl_pid = -1;
     }
     g_rec.push_state = REC_PUSH_IDLE;

@@ -48,7 +48,7 @@
 #include <stdint.h>
 
 #define MP_MODULE_ID       "music_player"
-#define MP_MODULE_VERSION  "1.3.1"
+#define MP_MODULE_VERSION  "1.3.2"
 #define MP_CFG_FILE        "player_cfg.bin"
 #define MP_SYNC_CFG_FILE   "sync_url.txt"
 #define MP_SYNC_TMP_PATH   "/data/canopus/mp_sync.tmp"
@@ -609,8 +609,11 @@ static uint32_t mp_lrc_clean_text(char *dst, uint32_t cap, const char *src, uint
 
     while (out > 0u && mp_is_ws(dst[out - 1u])) out--;
     /* Ensure we never cut in the middle of a UTF-8 sequence if truncated */
-    if (i < e && out > 0u) {
-        while (out > 0u && (((uint8_t)dst[out] & 0xC0u) == 0x80u)) {
+    if (i < e && out > 0u && (((uint8_t)src[i] & 0xC0u) == 0x80u)) {
+        while (out > 0u && (((uint8_t)dst[out - 1u] & 0xC0u) == 0x80u)) {
+            out--;
+        }
+        if (out > 0u && ((uint8_t)dst[out - 1u] >= 0xC0u)) {
             out--;
         }
     }
@@ -1106,15 +1109,23 @@ static int mp_parse_audio_tags(const uint8_t *buf, uint32_t len,
         uint32_t off = 10u;
         if (end > len) end = len;
         if (flags & 0x40u) { /* skip extended header */
-            if (off + 4u > end) return 0;
-            uint32_t ex = (ver == 4u) ? mp_read_synchsafe32(buf + off) : (4u + mp_read_be32(buf + off));
+            uint32_t ex;
+            if (end - off < 4u) return 0;
+            if (ver == 4u) {
+                ex = mp_read_synchsafe32(buf + off);
+            } else {
+                uint32_t raw_ex = mp_read_be32(buf + off);
+                if (raw_ex > 0xFFFFFFFFu - 4u) return 0;
+                ex = 4u + raw_ex;
+            }
+            if (ex > end - off) return 0;
             off += ex;
         }
-        while (off + 10u <= end) {
+        while (end - off >= 10u) {
             uint32_t fsz;
             if (buf[off] == 0u) break; /* padding */
             fsz = (ver == 4u) ? mp_read_synchsafe32(buf + off + 4u) : mp_read_be32(buf + off + 4u);
-            if (fsz == 0u || off + 10u + fsz > end) break;
+            if (fsz == 0u || fsz > end - (off + 10u)) break;
             if (buf[off] == 'T' && buf[off + 1u] == 'I' && buf[off + 2u] == 'T' && buf[off + 3u] == '2') {
                 if (title_out != 0 && title_cap > 0u &&
                     mp_copy_id3_text(buf + off + 10u, fsz, title_out, title_cap) > 0u) {
@@ -1152,15 +1163,15 @@ static int mp_parse_audio_tags(const uint8_t *buf, uint32_t len,
                 uint32_t count;
                 uint32_t k;
                 p += 4u;
-                if (p + vlen + 4u > bend) break;
+                if (bend - p < 4u || vlen > bend - p - 4u) break;
                 p += vlen;
                 count = mp_read_le32(buf + p);
                 p += 4u;
-                for (k = 0u; k < count && p + 4u <= bend; k++) {
+                for (k = 0u; k < count && bend - p >= 4u; k++) {
                     uint32_t clen = mp_read_le32(buf + p);
                     const char *cs;
                     p += 4u;
-                    if (p + clen > bend) break;
+                    if (clen > bend - p) break;
                     cs = (const char *)(buf + p);
                     if (clen > 6u && mp_ascii_eq_ci_n(cs, "TITLE=", 6u) &&
                         title_out != 0 && title_cap > 0u) {
@@ -1245,6 +1256,7 @@ static struct {
 
     /* Full-screen native LVGL player overlay */
     uint8_t  fs_open;
+    uint8_t  fs_close_pending;
     uint8_t  fs_syncing_scroll;
     uint8_t  fs_touch_active;
     int32_t  fs_touch_x;
@@ -2180,6 +2192,8 @@ static int mp_launch_sync_file(const char *fname)
     return 0;
 }
 
+static char s_sync_manifest_buf[4096];
+
 static void mp_parse_downloaded_manifest(void)
 {
     fn_nuttx_open_t fn_open = (fn_nuttx_open_t)(uintptr_t)FW_NUTTX_OPEN;
@@ -2201,23 +2215,23 @@ static void mp_parse_downloaded_manifest(void)
 
     fd = fn_open(MP_SYNC_TMP_PATH, MP_NUTTX_O_RDONLY, 0);
     if (fd < 0) return;
-    while (total + 1u < MP_LRC_READ_BUF) {
-        n = fn_read(fd, s_lrc_read_buf + total, MP_LRC_READ_BUF - 1u - total);
+    while (total + 1u < (uint32_t)sizeof(s_sync_manifest_buf)) {
+        n = fn_read(fd, s_sync_manifest_buf + total, (uint32_t)sizeof(s_sync_manifest_buf) - 1u - total);
         if (n <= 0) break;
         total += (uint32_t)n;
     }
     (void)fn_close(fd);
     (void)fn_unlink(MP_SYNC_TMP_PATH);
-    s_lrc_read_buf[total] = '\0';
+    s_sync_manifest_buf[total] = '\0';
 
     while (pos < total && s_pl.sync_total < MP_SYNC_QUEUE_MAX) {
         uint32_t ls = pos;
         uint32_t le = pos;
         uint32_t sz = 0u;
         char fname[MP_NAME_MAX];
-        while (le < total && s_lrc_read_buf[le] != '\n') le++;
+        while (le < total && s_sync_manifest_buf[le] != '\n') le++;
         pos = (le < total) ? (le + 1u) : le;
-        if (mp_parse_sync_manifest_line(s_lrc_read_buf + ls, le - ls, &sz, fname, MP_NAME_MAX)) {
+        if (mp_parse_sync_manifest_line(s_sync_manifest_buf + ls, le - ls, &sz, fname, MP_NAME_MAX)) {
             uint32_t p;
             s_pl.sync_dst_path[0] = '\0';
             p = mp_append_str(s_pl.sync_dst_path, 0u, (uint32_t)sizeof(s_pl.sync_dst_path), "/data/music/");
@@ -2289,8 +2303,15 @@ static void mp_poll_sync_task(void)
             }
             s_pl.sync_phase = 3u;
         } else if (s_pl.sync_phase == 2u) {
-            if (wr > 0 && st == 0) s_pl.sync_ok++;
-            else s_pl.sync_fail++;
+            if (wr > 0 && st == 0) {
+                s_pl.sync_ok++;
+            } else {
+                /* Clean up partial/corrupt file so library scan never picks it up */
+                if (s_pl.sync_dst_path[0] != '\0') {
+                    (void)((fn_nuttx_unlink_t)(uintptr_t)FW_NUTTX_UNLINK)(s_pl.sync_dst_path);
+                }
+                s_pl.sync_fail++;
+            }
             s_pl.sync_idx++;
             s_pl.sync_phase = 3u;
             s_pl.island_dirty = 1u;
@@ -2474,12 +2495,13 @@ static void mp_fs_on_root_touch(void *ev)
         s_pl.fs_touch_active = 0u;
         if (dy < 0) dy = -dy;
         if (dx >= 80 && dy < 60) {
-            mp_close_fullscreen(s_pl.ctx);
+            /* Defer lv_obj_del to next fg tick to avoid synchronous self-delete UAF */
+            s_pl.fs_close_pending = 1u;
         }
     }
 }
 
-static void mp_fs_on_close(void *ev) { (void)ev; mp_close_fullscreen(s_pl.ctx); }
+static void mp_fs_on_close(void *ev) { (void)ev; s_pl.fs_close_pending = 1u; }
 
 static void mp_fs_on_seek(void *ev)
 {
@@ -2800,6 +2822,7 @@ static void mp_open_fullscreen(const struct canopus_context_v1 *ctx)
 
 static void mp_close_fullscreen(const struct canopus_context_v1 *ctx)
 {
+    s_pl.fs_close_pending = 0u;
     if (!s_pl.fs_open && s_pl.fs_root == 0) return;
     if (s_pl.cfg_dirty) {
         mp_save_cfg(ctx);
@@ -3051,6 +3074,10 @@ static void mp_on_fg_tick(const struct canopus_context_v1 *ctx,
 {
     (void)timer_id;
     (void)user_data;
+
+    if (s_pl.fs_close_pending) {
+        mp_close_fullscreen(ctx);
+    }
 
     mp_sync_vol_from_core(ctx);
 
@@ -4135,6 +4162,14 @@ static int32_t mod_activate(const struct canopus_context_v1 *ctx)
 static int32_t mod_deactivate(const struct canopus_context_v1 *ctx)
 {
     mp_stop_poll_timer(ctx);
+    if (s_pl.sync_pid > 0) {
+        int st = 0;
+        /* Wait for curl sync task before module .text/.bss unloads */
+        (void)((fn_waitpid_t)(uintptr_t)FW_WAITPID)(s_pl.sync_pid, &st, 0);
+        s_pl.sync_pid = -1;
+    }
+    s_pl.sync_active = 0u;
+    s_pl.sync_phase = 0u;
     mp_save_cfg(ctx);
     mp_close_fullscreen(ctx);
     mp_clear_island(ctx);

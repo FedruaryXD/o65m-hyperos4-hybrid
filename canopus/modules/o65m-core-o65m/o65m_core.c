@@ -45,7 +45,7 @@
 #include "motion_backdrop.h"
 
 #define O65M_CORE_MODULE_ID       "o65m_core"
-#define O65M_CORE_MODULE_VERSION  "1.5.11"
+#define O65M_CORE_MODULE_VERSION  "1.5.12"
 #define O65M_CORE_VER_TMP_PATH    "/tmp/o65m_core_ver.txt"
 #define O65M_CORE_TICK_MS         500u
 

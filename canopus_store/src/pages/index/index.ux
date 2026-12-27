@@ -439,15 +439,18 @@ export default {
     }
     this.statusMsg = `${item.title}: 准备下载...`
 
+    const reqId = this.busyRequest
     downloadAndStageModule(
       item,
       this.activeSource,
       this.prefs,
-      this.busyRequest,
+      reqId,
       (msg) => {
+        if (!this.pageVisible || this.busyRequest !== reqId) return
         this.statusMsg = `${item.title}: ${msg}`
       },
       (res) => {
+        if (!this.pageVisible || this.busyRequest !== reqId) return
         if (res && res.ok) {
           this.stagedIds = Object.assign({}, this.stagedIds, { [item.id]: true })
           if (!res.cmdWritten) {

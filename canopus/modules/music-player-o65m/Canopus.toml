@@ -2,13 +2,13 @@ schema = 1
 
 [module]
 id = "music_player"
-version = "1.3.1"
-version_code = 6
+version = "1.3.2"
+version_code = 7
 kind = "target"
 language = "c"
 lifecycle = "removable"
 canopus_abi = "2"
-description = "Native speaker music player v1.3.1 for REDMI Watch 5 eSIM (o65m 3.110.078): InMedia1 Q8 256-step volume, full-screen LVGL player with crown volume rail and tap seek, ID3v2/FLAC tags, synced LRC lyrics, Super Island takeover with expanded volume controls, shuffle, resume playback, sleep timer, A2DP disconnect auto-pause, paginated library (96 tracks), and bt-net HTTP music/lyrics sync"
+description = "Native speaker music player v1.3.2 for REDMI Watch 5 eSIM (o65m 3.110.078): InMedia1 Q8 256-step volume, full-screen LVGL player with crown volume rail and tap seek, ID3v2/FLAC tags, synced LRC lyrics, Super Island takeover with expanded volume controls, shuffle, resume playback, sleep timer, A2DP disconnect auto-pause, paginated library (96 tracks), and bt-net HTTP music/lyrics sync"
 
 [build]
 sources = ["music_player.c"]

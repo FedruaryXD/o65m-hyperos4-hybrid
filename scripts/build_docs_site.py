@@ -469,9 +469,20 @@ function inferContentType(filename, rawType) {
   return "application/octet-stream";
 }
 
+const SCHEMA_INDEX_SQLS = [
+  "CREATE INDEX IF NOT EXISTS idx_feedback_status_created ON feedback_items (status, created_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_feedback_client_created ON feedback_items (client_hash, created_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_attachments_feedback ON feedback_attachments (feedback_id, created_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_attachments_batch ON feedback_attachments (batch_id, created_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_attachments_client ON feedback_attachments (client_hash, created_at DESC)",
+];
+
 async function ensureSchema(db) {
   await db.prepare(SCHEMA_SQL).run();
   await db.prepare(ATTACHMENTS_SCHEMA_SQL).run();
+  for (const sql of SCHEMA_INDEX_SQLS) {
+    await db.prepare(sql).run();
+  }
 }
 
 const EPH_UPSTREAM_BASE = "https://download.sxsznb.cn/api/Ephemeris/";
@@ -621,7 +632,16 @@ export default {
         }
 
         const reqCT = String(request.headers.get("Content-Type") || "").toLowerCase();
-        let rawFilename = uploadPathMatch[1] ? decodeURIComponent(uploadPathMatch[1]) : (url.searchParams.get("filename") || request.headers.get("X-Filename") || "");
+        let rawFilename = "";
+        if (uploadPathMatch[1]) {
+          try {
+            rawFilename = decodeURIComponent(uploadPathMatch[1]);
+          } catch (_) {
+            return jsonResp({ error: "INVALID_FILENAME", message: "文件名编码无效" }, 400);
+          }
+        } else {
+          rawFilename = url.searchParams.get("filename") || request.headers.get("X-Filename") || "";
+        }
         let rawCat = url.searchParams.get("category") || "";
         let batchId = sanitizeBatchId(url.searchParams.get("batch") || url.searchParams.get("batch_id") || "");
         let source = (url.searchParams.get("source") || (request.method === "PUT" ? "watch" : "web")).trim().slice(0, 16);
@@ -656,13 +676,34 @@ export default {
           rawFileCT = file.type || "";
           fileBuf = await file.arrayBuffer();
         } else {
-          fileBuf = await request.arrayBuffer();
-          if (!fileBuf || fileBuf.byteLength === 0) {
+          /* Stream-read with hard byte cap to prevent chunked-encoding memory DoS */
+          if (!request.body) {
             return jsonResp({ error: "EMPTY_FILE", message: "不能上传空文件" }, 400);
           }
-          if (fileBuf.byteLength > MAX_UPLOAD_BYTES) {
-            return jsonResp({ error: "FILE_TOO_LARGE", message: "单个文件不能超过 25 MB" }, 413);
+          const reader = request.body.getReader();
+          const chunks = [];
+          let totalBytes = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || !value.byteLength) continue;
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_UPLOAD_BYTES) {
+              try { await reader.cancel(); } catch (_) {}
+              return jsonResp({ error: "FILE_TOO_LARGE", message: "单个文件不能超过 25 MB" }, 413);
+            }
+            chunks.push(value);
           }
+          if (totalBytes === 0) {
+            return jsonResp({ error: "EMPTY_FILE", message: "不能上传空文件" }, 400);
+          }
+          const merged = new Uint8Array(totalBytes);
+          let off = 0;
+          for (const c of chunks) {
+            merged.set(c, off);
+            off += c.byteLength;
+          }
+          fileBuf = merged.buffer;
         }
 
         const filename = sanitizeFilename(rawFilename);
@@ -848,7 +889,7 @@ export default {
         }
         if (newId > 0 && batchId) {
           await db
-            .prepare("UPDATE feedback_attachments SET feedback_id = ? WHERE batch_id = ?")
+            .prepare("UPDATE feedback_attachments SET feedback_id = ? WHERE batch_id = ? AND feedback_id = 0")
             .bind(newId, batchId)
             .run();
         }
@@ -1652,11 +1693,15 @@ def render_releases_page(github_repo: str, ver: str) -> str:
         }}
         var ghOnly = Array.isArray(data.github_only) ? data.github_only : [];
         if (ghOnly.length) {{
-          fbEl.innerHTML =
-            '<p class="rel-meta" style="margin:0;">超过 25 MiB 体积上限的实验/杂交增量包仅托管于 GitHub Releases：' +
+          var ghWrap = document.createElement("p");
+          ghWrap.className = "rel-meta";
+          ghWrap.style.margin = "4px 0 0 0";
+          ghWrap.innerHTML =
+            '超过 25 MiB 体积上限的实验/杂交增量包仅托管于 GitHub Releases：' +
             ghOnly.map(function (p) {{
               return '<a href="' + esc(p.github_url) + '" target="_blank" rel="noopener"><code>' + esc(p.name) + '</code> (' + esc(fmtMb(p.size)) + ')</a>';
-            }}).join(" · ") + '</p>';
+            }}).join(" · ");
+          fbEl.appendChild(ghWrap);
         }}
       }})
       .catch(function () {{

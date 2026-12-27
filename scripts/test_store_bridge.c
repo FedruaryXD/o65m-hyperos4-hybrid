@@ -90,7 +90,7 @@ static int alloc_fd(int kind, int vidx, int writable) {
 
 int mock_open(const char *path, int flags, void *mode) {
     (void)mode;
-    if (c_streq(path, CMD_PATH)) return alloc_fd(1, -1, 0);
+    if (c_streq(path, CMD_PATH) || c_streq(path, CMD_PROC_PATH)) return alloc_fd(1, -1, 0);
     if (c_streq(path, STAGE_DIR "o65m_core.canopus")) return alloc_fd(2, -1, 0);
     if (mock_mass_path && c_streq(path, mock_mass_path)) return alloc_fd(2, -1, 0);
     if (c_streq(path, "/dev/canopus")) return alloc_fd(3, -1, 1);
@@ -833,6 +833,26 @@ int main(void) {
     strcpy((char *)archive, TAR_ELF_PATH);
     strcpy((char *)archive + 1024, TAR_CMI_PATH);
     archive[124] = archive[1024 + 124] = '1';
+    static char valid_install_cmd[256];
+    {
+        struct bridge_sha256_ctx sc;
+        char arch_sha[65];
+        bridge_sha256_init(&sc);
+        bridge_sha256_update(&sc, archive, archive_len);
+        bridge_sha256_final_hex(&sc, arch_sha);
+        snprintf(valid_install_cmd, sizeof(valid_install_cmd),
+                 "install o65m_core 1.3.1 %s o65m_core-1.3.1.canopus\n", arch_sha);
+        cmd_input = valid_install_cmd;
+    }
+    /* Verify SHA-256 mismatch is rejected before unpack */
+    {
+        cmd_input = "install o65m_core 1.3.1 0000000000000000000000000000000000000000000000000000000000000000 o65m_core-1.3.1.canopus\n";
+        command_count = 0;
+        process_install_cmd();
+        assert(command_count == 0);
+        assert(strstr(g_json_buf, "pkg_sha_mismatch"));
+        cmd_input = valid_install_cmd;
+    }
     disk[0] = ko[1];
     disk[1] = cmi[1];
     record_installed("motion_vg", "0.5.1");

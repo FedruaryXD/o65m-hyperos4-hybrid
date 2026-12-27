@@ -430,7 +430,7 @@ def restyle_common_battery_mask(entries: Dict[int, bytes]) -> Dict[int, bytes]:
     decoded = _decode_i8_body(raw)
     if decoded is None:
         return {}
-    w, h_px, flags, _stride, _body = decoded
+    w, h_px, _stride, flags, _body = decoded
     img = _decode_i8_pil(raw)
     if img is None:
         return {}

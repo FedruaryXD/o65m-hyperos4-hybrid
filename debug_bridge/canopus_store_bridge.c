@@ -104,6 +104,7 @@ struct screen_ev_s {
 
 #define STORE_ROOT        "/data/quickapp/files/com.canopus.store"
 #define CMD_PATH          STORE_ROOT "/install_cmd.txt"
+#define CMD_PROC_PATH     STORE_ROOT "/install_cmd.proc"
 #define STATUS_PATH       STORE_ROOT "/store_status.json"
 #define STAGE_DIR         STORE_ROOT "/stage/"
 #define CANOPUS_DIR       "/data/canopus"
@@ -865,6 +866,16 @@ static int extract_canopus_pkg(const char *pkg_path,
     }
 
     close(sfd);
+    if (err < 0) {
+        unlink(ko_dst);
+        unlink(cmi_dst);
+        return err;
+    }
+    if (!got_ko || !got_cmi) {
+        unlink(ko_dst);
+        unlink(cmi_dst);
+        return -15;
+    }
     if (made_res_dir && res_list_len > 0u) {
         char manifest_path[128];
         uint32_t mp = 0;
@@ -876,16 +887,6 @@ static int extract_canopus_pkg(const char *pkg_path,
             write(mfd, res_list, res_list_len);
             close(mfd);
         }
-    }
-    if (err < 0) {
-        unlink(ko_dst);
-        unlink(cmi_dst);
-        return err;
-    }
-    if (!got_ko || !got_cmi) {
-        unlink(ko_dst);
-        unlink(cmi_dst);
-        return -15;
     }
     return 0;
 }
@@ -1979,14 +1980,13 @@ static void process_ota_stage_cmd(const char *cur) {
         return;
     }
 
-    /* Pass 2: atomic placement into /data/ota/ota.zip (zero half-written window) */
+    /* Pass 2: atomic placement into /data/ota/ota.zip (preserve any existing valid OTA until commit) */
     mkdir(OTA_DIR, 0755);
-    unlink(OTA_ZIP_PATH);
     unlink(OTA_PART_PATH);
-    clear_ota_recovery_markers();
 
     /* Fast path: O(1) atomic rename on /data (zero double disk space, zero extra flash wear) */
     if (rename(src_path, OTA_ZIP_PATH) == 0) {
+        clear_ota_recovery_markers();
         log_str("store_bridge: atomically staged /data/ota/ota.zip\n");
         write_status_json_ext("fw_ota", req_id, 1, 0, "ota_staged_reboot", 1);
         return;
@@ -2031,26 +2031,39 @@ static void process_ota_stage_cmd(const char *cur) {
     close(fd_in);
     close(fd_out);
 
-    if (!copy_ok || copied != expected_size || rename(OTA_PART_PATH, OTA_ZIP_PATH) != 0) {
+    if (!copy_ok || copied != expected_size) {
         unlink(OTA_PART_PATH);
-        unlink(OTA_ZIP_PATH);
         write_status_json_ext("fw_ota", req_id, 0, -9, "ota_write_failed", 0);
         return;
     }
+    if (rename(OTA_PART_PATH, OTA_ZIP_PATH) != 0) {
+        unlink(OTA_ZIP_PATH);
+        if (rename(OTA_PART_PATH, OTA_ZIP_PATH) != 0) {
+            unlink(OTA_PART_PATH);
+            write_status_json_ext("fw_ota", req_id, 0, -9, "ota_write_failed", 0);
+            return;
+        }
+    }
 
+    clear_ota_recovery_markers();
     unlink(src_path);
     log_str("store_bridge: verified & atomically staged /data/ota/ota.zip\n");
     write_status_json_ext("fw_ota", req_id, 1, 0, "ota_staged_reboot", 1);
 }
 
 static void process_install_cmd(void) {
-    int fd = open(CMD_PATH, O_RDONLY, NULL);
+    /* Atomically claim CMD_PATH before reading so concurrent QuickApp writes are never lost */
+    const char *read_path = CMD_PATH;
+    if (rename(CMD_PATH, CMD_PROC_PATH) == 0) {
+        read_path = CMD_PROC_PATH;
+    }
+    int fd = open(read_path, O_RDONLY, NULL);
     if (fd < 0) return;
 
     char line[512];
     int n = read(fd, line, sizeof(line) - 1);
     close(fd);
-    unlink(CMD_PATH);
+    unlink(read_path);
 
     if (n <= 0) return;
     line[n] = '\0';
@@ -2111,8 +2124,10 @@ static void process_install_cmd(void) {
     next_token(&cur, filename, sizeof(filename));
     read_request_id(&cur);
 
+    char sha_expect[65];
     if (!c_streq(action, "install") || !is_safe_id(id) ||
-        !is_safe_ver(ver) || !is_safe_filename(filename)) {
+        !is_safe_ver(ver) || !is_safe_filename(filename) ||
+        !is_valid_sha256_hex(sha, sha_expect)) {
         log_str("store_bridge: invalid install_cmd\n");
         write_status_json(id, ver, 0, -1, "invalid_cmd");
         return;
@@ -2125,6 +2140,45 @@ static void process_install_cmd(void) {
     p = append_str(src_path, p, sizeof(src_path), STAGE_DIR);
     p = append_str(src_path, p, sizeof(src_path), id);
     append_str(src_path, p, sizeof(src_path), ".canopus");
+
+    /* Verify staged .canopus SHA-256 before unpacking to prevent tampered/corrupt installs */
+    {
+        int hfd = open(src_path, O_RDONLY, NULL);
+        if (hfd < 0) {
+            log_str("store_bridge: missing staged pkg\n");
+            write_status_json(id, ver, 0, -2, "pkg_open_failed");
+            return;
+        }
+        struct bridge_sha256_ctx hctx;
+        bridge_sha256_init(&hctx);
+        uint32_t hyield = 0u;
+        int read_err = 0;
+        for (;;) {
+            int hr = read(hfd, g_copy_buf, COPY_BUF_SIZE);
+            if (hr < 0) { read_err = 1; break; }
+            if (hr == 0) break;
+            bridge_sha256_update(&hctx, g_copy_buf, (uint32_t)hr);
+            hyield += (uint32_t)hr;
+            if (hyield >= 65536u) {
+                hyield = 0u;
+                usleep(2000u);
+            }
+        }
+        close(hfd);
+        if (read_err) {
+            unlink(src_path);
+            write_status_json(id, ver, 0, -3, "pkg_read_failed");
+            return;
+        }
+        char got_sha[65];
+        bridge_sha256_final_hex(&hctx, got_sha);
+        if (!c_streq(got_sha, sha_expect)) {
+            log_str("store_bridge: pkg sha256 mismatch\n");
+            unlink(src_path);
+            write_status_json(id, ver, 0, -7, "pkg_sha_mismatch");
+            return;
+        }
+    }
 
     p = 0;
     p = append_str(ko_path, p, sizeof(ko_path), INBOX_DIR);
