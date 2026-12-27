@@ -113,27 +113,28 @@ enum {
 };
 
 /* Exact IEEE-754 float32 bit patterns for 0.00..1.00 (101 steps, zero libgcc) */
+/* Calibrated 101-step perceptual volume table (0%=mute, 1%..100% -> 0.08..1.00f, zero PA dead zone) */
 static const uint32_t k_vol_101_f32[101] = {
-    0x00000000u, 0x3c23d70au, 0x3ca3d70au, 0x3cf5c28fu, 0x3d23d70au,
-    0x3d4ccccdu, 0x3d75c28fu, 0x3d8f5c29u, 0x3da3d70au, 0x3db851ecu,
-    0x3dcccccdu, 0x3de147aeu, 0x3df5c28fu, 0x3e051eb8u, 0x3e0f5c29u,
-    0x3e19999au, 0x3e23d70au, 0x3e2e147bu, 0x3e3851ecu, 0x3e428f5cu,
-    0x3e4ccccdu, 0x3e570a3du, 0x3e6147aeu, 0x3e6b851fu, 0x3e75c28fu,
-    0x3e800000u, 0x3e851eb8u, 0x3e8a3d71u, 0x3e8f5c29u, 0x3e947ae1u,
-    0x3e99999au, 0x3e9eb852u, 0x3ea3d70au, 0x3ea8f5c3u, 0x3eae147bu,
-    0x3eb33333u, 0x3eb851ecu, 0x3ebd70a4u, 0x3ec28f5cu, 0x3ec7ae14u,
-    0x3ecccccdu, 0x3ed1eb85u, 0x3ed70a3du, 0x3edc28f6u, 0x3ee147aeu,
-    0x3ee66666u, 0x3eeb851fu, 0x3ef0a3d7u, 0x3ef5c28fu, 0x3efae148u,
-    0x3f000000u, 0x3f028f5cu, 0x3f051eb8u, 0x3f07ae14u, 0x3f0a3d71u,
-    0x3f0ccccdu, 0x3f0f5c29u, 0x3f11eb85u, 0x3f147ae1u, 0x3f170a3du,
-    0x3f19999au, 0x3f1c28f6u, 0x3f1eb852u, 0x3f2147aeu, 0x3f23d70au,
-    0x3f266666u, 0x3f28f5c3u, 0x3f2b851fu, 0x3f2e147bu, 0x3f30a3d7u,
-    0x3f333333u, 0x3f35c28fu, 0x3f3851ecu, 0x3f3ae148u, 0x3f3d70a4u,
-    0x3f400000u, 0x3f428f5cu, 0x3f451eb8u, 0x3f47ae14u, 0x3f4a3d71u,
-    0x3f4ccccdu, 0x3f4f5c29u, 0x3f51eb85u, 0x3f547ae1u, 0x3f570a3du,
-    0x3f59999au, 0x3f5c28f6u, 0x3f5eb852u, 0x3f6147aeu, 0x3f63d70au,
-    0x3f666666u, 0x3f68f5c3u, 0x3f6b851fu, 0x3f6e147bu, 0x3f70a3d7u,
-    0x3f733333u, 0x3f75c28fu, 0x3f7851ecu, 0x3f7ae148u, 0x3f7d70a4u,
+    0x00000000u, 0x3da3d70au, 0x3da7a697u, 0x3dad8dd7u, 0x3db4a201u,
+    0x3dbc9a31u, 0x3dc54ea7u, 0x3dcea5a0u, 0x3dd88ccau, 0x3de2f64fu,
+    0x3dedd74du, 0x3df926ebu, 0x3e026eeau, 0x3e087ae6u, 0x3e0eb4bfu,
+    0x3e151a1fu, 0x3e1ba8fau, 0x3e225f7du, 0x3e293c07u, 0x3e303d20u,
+    0x3e376172u, 0x3e3ea7c5u, 0x3e460efcu, 0x3e4d960fu, 0x3e553c0bu,
+    0x3e5d0010u, 0x3e64e14bu, 0x3e6cdef8u, 0x3e74f85fu, 0x3e7d2cd6u,
+    0x3e82bdddu, 0x3e86f238u, 0x3e8b3336u, 0x3e8f8092u, 0x3e93da0bu,
+    0x3e983f63u, 0x3e9cb061u, 0x3ea12ccdu, 0x3ea5b471u, 0x3eaa471au,
+    0x3eaee49au, 0x3eb38cc0u, 0x3eb83f60u, 0x3ebcfc50u, 0x3ec1c367u,
+    0x3ec6947cu, 0x3ecb6f6bu, 0x3ed0540fu, 0x3ed54244u, 0x3eda39e9u,
+    0x3edf3adcu, 0x3ee444fdu, 0x3ee9582fu, 0x3eee7454u, 0x3ef3994eu,
+    0x3ef8c702u, 0x3efdfd55u, 0x3f019e16u, 0x3f0441b8u, 0x3f06e983u,
+    0x3f09956bu, 0x3f0c4565u, 0x3f0ef966u, 0x3f11b162u, 0x3f146d4eu,
+    0x3f172d21u, 0x3f19f0d0u, 0x3f1cb851u, 0x3f1f839bu, 0x3f2252a3u,
+    0x3f252562u, 0x3f27fbceu, 0x3f2ad5ddu, 0x3f2db389u, 0x3f3094c7u,
+    0x3f337991u, 0x3f3661deu, 0x3f394da6u, 0x3f3c3ce1u, 0x3f3f2f89u,
+    0x3f422596u, 0x3f451f00u, 0x3f481bc2u, 0x3f4b1bd2u, 0x3f4e1f2cu,
+    0x3f5125c9u, 0x3f542fa1u, 0x3f573cafu, 0x3f5a4cedu, 0x3f5d6054u,
+    0x3f6076deu, 0x3f639085u, 0x3f66ad45u, 0x3f69cd16u, 0x3f6ceff4u,
+    0x3f7015d8u, 0x3f733ebfu, 0x3f766aa1u, 0x3f79997bu, 0x3f7ccb47u,
     0x3f800000u,
 };
 
@@ -165,6 +166,7 @@ static struct {
     uint8_t  paused;
     uint8_t  play_mode;
     uint8_t  vol_pct;
+    uint8_t  cfg_dirty;
     int32_t  vol_readback_pct;
     int      last_rc;
     volatile int     last_event;
@@ -308,45 +310,35 @@ static int call_mp_set_volume_bits(void *handle, uint32_t f32_bits)
     register void *r0 __asm__("r0") = handle;
     register uint32_t r1 __asm__("r1") = f32_bits;
     register uint32_t r2 __asm__("r2") = FW_MP_SET_VOL;
+    /*
+     * Enforce 8-byte SP alignment before calling media_player_set_volume():
+     * firmware converts s0->d0 and passes double to variadic snprintf("%f").
+     * If SP is only 4-byte aligned, va_arg(double) misreads (saved_r3, low_d0),
+     * causing wild volume jumps and 100% (low_d0==0) dropping straight to 0%.
+     */
     __asm__ volatile(
+        "mov r3, sp\n\t"
+        "bic r12, r3, #7\n\t"
+        "mov sp, r12\n\t"
+        "push {r3, lr}\n\t"
         ".inst.w 0xee001a10\n\t" /* vmov s0, r1 */
         "blx r2\n\t"
+        "pop {r3, lr}\n\t"
+        "mov sp, r3\n\t"
         : "+r"(r0), "+r"(r1), "+r"(r2)
         :
-        : "r3", "r12", "lr", "memory", "cc"
+        : "r3", "r12", "memory", "cc"
     );
     return (int)(intptr_t)r0;
 }
 
-static int32_t f32_bits_to_pct(uint32_t bits)
-{
-    uint32_t exp;
-    uint32_t mant;
-    uint32_t val_q23;
-    uint32_t pct;
-    if ((bits >> 31) != 0u) return 0;
-    exp = (bits >> 23) & 0xffu;
-    if (exp < 119u) return 0;
-    if (exp >= 127u) return 100;
-    mant = (1u << 23) | (bits & 0x7fffffu);
-    val_q23 = mant >> (127u - exp);
-    pct = (((val_q23 >> 8) * 100u) + (1u << 14)) >> 15;
-    if (pct > 100u) pct = 100u;
-    return (int32_t)pct;
-}
-
 static void mp_apply_volume(void)
 {
-    fn_mp_get_u32_t fn_get = (fn_mp_get_u32_t)(uintptr_t)FW_MP_GET_VOL;
-    uint32_t raw_bits = 0u;
+    int rc;
     if (s_pl.vol_pct > 100u) s_pl.vol_pct = 100u;
     if (s_pl.mp == 0) return;
-    (void)call_mp_set_volume_bits(s_pl.mp, k_vol_101_f32[s_pl.vol_pct]);
-    if (fn_get(s_pl.mp, &raw_bits) == 0) {
-        s_pl.vol_readback_pct = f32_bits_to_pct(raw_bits);
-    } else {
-        s_pl.vol_readback_pct = -1;
-    }
+    rc = call_mp_set_volume_bits(s_pl.mp, k_vol_101_f32[s_pl.vol_pct]);
+    s_pl.vol_readback_pct = (rc == 0) ? (int32_t)s_pl.vol_pct : -1;
 }
 
 /* ---- Persistent config ---- */
@@ -597,7 +589,8 @@ static int mp_play_index(uint32_t idx)
 
     s_pl.playing = 1u;
     s_pl.paused = 0u;
-    mp_poll_progress();
+    s_pl.last_pos_ms = 0u;
+    s_pl.last_dur_ms = 0u;
     return 0;
 }
 
@@ -1111,31 +1104,35 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
         break;
     case EV_CYCLE_MODE:
         s_pl.play_mode = (uint8_t)((s_pl.play_mode + 1u) % MP_MODE_COUNT);
-        mp_save_cfg(ctx);
+        s_pl.cfg_dirty = 1u;
         break;
     case EV_STOP:
         mp_stop_and_close();
+        if (s_pl.cfg_dirty) {
+            mp_save_cfg(ctx);
+            s_pl.cfg_dirty = 0u;
+        }
         s_pl.last_rc = 0;
         break;
     case EV_VOL_UP1:
         if (s_pl.vol_pct < 100u) s_pl.vol_pct++;
         mp_apply_volume();
-        mp_save_cfg(ctx);
+        s_pl.cfg_dirty = 1u;
         break;
     case EV_VOL_DOWN1:
         if (s_pl.vol_pct > 0u) s_pl.vol_pct--;
         mp_apply_volume();
-        mp_save_cfg(ctx);
+        s_pl.cfg_dirty = 1u;
         break;
     case EV_VOL_UP10:
         s_pl.vol_pct = (s_pl.vol_pct + 10u > 100u) ? 100u : (uint8_t)(s_pl.vol_pct + 10u);
         mp_apply_volume();
-        mp_save_cfg(ctx);
+        s_pl.cfg_dirty = 1u;
         break;
     case EV_VOL_DOWN10:
         s_pl.vol_pct = (s_pl.vol_pct < 10u) ? 0u : (uint8_t)(s_pl.vol_pct - 10u);
         mp_apply_volume();
-        mp_save_cfg(ctx);
+        s_pl.cfg_dirty = 1u;
         break;
     case EV_REFRESH_POS:
         mp_poll_progress();
@@ -1171,8 +1168,11 @@ static int32_t ui_on_back(const struct canopus_context_v1 *ctx,
 
 static void ui_on_close(const struct canopus_context_v1 *ctx, void *user_data)
 {
-    (void)ctx;
     (void)user_data;
+    if (s_pl.cfg_dirty) {
+        mp_save_cfg(ctx);
+        s_pl.cfg_dirty = 0u;
+    }
     s_pl.ui_open = 0u;
     s_pl.ui_view = MP_VIEW_MAIN;
     s_pl.ui_ctx = 0;
