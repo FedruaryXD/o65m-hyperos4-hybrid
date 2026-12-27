@@ -121,10 +121,14 @@ export function sendProbeInstalled(moduleIds, cb) {
   writeTextOverwrite(INSTALL_CMD_URI, cmd, cb)
 }
 
-export function sendDisableModule(id, cb) {
+export function inspectModule(item, requestId, cb) {
+  writeTextOverwrite(INSTALL_CMD_URI, `inspect ${item.id} ${item.version} ${requestId}\n`, cb)
+}
+
+export function sendDisableModule(id, requestId, cb) {
   let cmd = ''
   try {
-    cmd = buildDisableCommand(id)
+    cmd = buildDisableCommand(id, requestId)
   } catch (e) {
     if (cb) cb(false, e && e.message ? e.message : 'invalid_id')
     return
@@ -132,10 +136,10 @@ export function sendDisableModule(id, cb) {
   writeTextOverwrite(INSTALL_CMD_URI, cmd, cb)
 }
 
-export function sendRemoveModule(id, cb) {
+export function sendRemoveModule(id, requestId, cb) {
   let cmd = ''
   try {
-    cmd = buildRemoveCommand(id)
+    cmd = buildRemoveCommand(id, requestId)
   } catch (e) {
     if (cb) cb(false, e && e.message ? e.message : 'invalid_id')
     return
@@ -143,10 +147,10 @@ export function sendRemoveModule(id, cb) {
   writeTextOverwrite(INSTALL_CMD_URI, cmd, cb)
 }
 
-export function sendMassInstall(filename, cb) {
+export function sendMassInstall(filename, requestId, cb) {
   let cmd = ''
   try {
-    cmd = buildMassInstallCommand(filename)
+    cmd = buildMassInstallCommand(filename, requestId)
   } catch (e) {
     if (cb) cb(false, e && e.message ? e.message : 'invalid_filename')
     return
@@ -317,7 +321,7 @@ export function fetchManifestWithFallback(prefs, cb) {
   tryNext()
 }
 
-export function downloadAndStageModule(mod, activeCandidate, prefs, onProgress, onDone) {
+export function downloadAndStageModule(mod, activeCandidate, prefs, requestId, onProgress, onDone) {
   const urls = resolveModuleUrl(mod, activeCandidate, prefs)
   if (!urls.length) {
     onDone({ ok: false, error: '无有效下载地址' })
@@ -329,7 +333,7 @@ export function downloadAndStageModule(mod, activeCandidate, prefs, onProgress, 
   const stageUri = `${STAGE_PREFIX}${mod.id}.canopus`
 
   const finishStage = (target, size, sha256) => {
-    writeTextOverwrite(INSTALL_CMD_URI, buildInstallCommand(mod), (cmdOk) => {
+    writeTextOverwrite(INSTALL_CMD_URI, buildInstallCommand(mod, requestId), (cmdOk) => {
       onDone({
         ok: true,
         source: target.label,

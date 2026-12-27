@@ -82,6 +82,8 @@ import {
   formatBytes,
   isSafeMassFilename,
   describeBridgeResult,
+  matchesRequest,
+  newRequestId,
 } from '../../common/store_core.js'
 import { o65mCore } from '../../common/o65m_core_sdk.js'
 import {
@@ -90,6 +92,7 @@ import {
   saveInstalledCache,
   sendProbeInstalled,
   sendDisableModule,
+  inspectModule,
   sendRemoveModule,
   sendMassInstall,
   readStoreStatus,
@@ -107,6 +110,8 @@ export default {
     loading: false,
     busyId: '',
     busyAction: 'install',
+    busyRequest: '',
+    supportsRequests: false,
     confirmRemoveId: '',
     confirmTimer: null,
     awaitingResult: false,
@@ -127,12 +132,22 @@ export default {
     o65mCore.restoreTombstone({ consume: true }).then((snap) => {
       if (!this.pageVisible || !snap || !snap.state) return
       if (!this.statusMsg && !this.busyId && snap.state.statusMsg) this.statusMsg = snap.state.statusMsg
-      if (snap.state.busyId && !this.busyId) {
+      if (snap.state.busyId && snap.state.busyRequest && !this.busyId) {
+        this.busyRequest = snap.state.busyRequest
+        this.busyAction = snap.state.busyAction || 'install'
         this.busyId = snap.state.busyId
         this.awaitingResult = true
-        if (this.modules.length) readStoreStatus((st) => this.recoverBusyState(st))
+        if (this.modules.length || this.busyAction === 'mass_install') {
+          readStoreStatus((st) => this.recoverBusyState(st))
+        }
       }
+    }).then(() => {
+      // A probe writes to the same status file. Resume the pending request first.
+      if (this.pageVisible) this.loadStore()
     })
+  },
+
+  loadStore() {
     loadPrefs((prefs) => {
       this.prefs = prefs
       loadInstalledCache((cachedInstalled) => {
@@ -188,7 +203,9 @@ export default {
 
   applyStatus(st) {
     if (!st || typeof st !== 'object') return
+    if (!st.bridge) return
     this.bridgeOnline = st.bridge === 'online'
+    this.supportsRequests = typeof st.request_id === 'string'
     if (st.installed && typeof st.installed === 'object') {
       const prev = this.installedMap || {}
       const bridgeKeys = Object.keys(st.installed)
@@ -210,7 +227,7 @@ export default {
         saveInstalledCache(this.installedMap)
       }
     }
-    if (!this.busyId && !this.statusMsg && Number(st.last_rc) === -28) {
+    if (!this.busyId && (Number(st.last_rc) === -28 || (st.last_msg === 'probed' && st.activation_error))) {
       const target = st.last_id ? `${st.last_id}: ` : ''
       this.statusMsg = `${target}${describeBridgeResult(st)}`
     }
@@ -283,7 +300,7 @@ export default {
   getBtnText(item) {
     if (this.busyId === item.id) return '处理中...'
     if (item.installedVer && item.installedVer === item.version) {
-      return this.bridgeOnline ? '覆盖重装 v' + item.version : '已装 v' + item.version + ' (重下)'
+      return this.bridgeOnline && this.supportsRequests ? '查看模块状态' : '已装 v' + item.version + ' (重下)'
     }
     if (item.installedVer === 'installed') {
       return this.bridgeOnline ? '已安装 · 覆盖更新' : '已安装 (重下)'
@@ -297,13 +314,21 @@ export default {
 
   recoverBusyState(st) {
     if (!this.pageVisible || !this.awaitingResult || !this.busyId || this.pollTimer) return
+    if (this.busyAction === 'mass_install') {
+      this.waitForMassResult(this.busyId.slice(5))
+      return
+    }
     const item = this.modules.find((m) => m.id === this.busyId)
     if (!item) {
       this.awaitingResult = false
       this.busyId = ''
       return
     }
-    if (st && st.last_id === item.id && st.last_ver === item.version) {
+    if (this.busyAction === 'remove' || this.busyAction === 'disable') {
+      this.waitForManageResult(item, this.busyAction)
+      return
+    }
+    if (matchesRequest(st, this.busyRequest) && st.last_id === item.id && st.last_ver === item.version) {
       this.finishBridgeResult(item, st)
       return
     }
@@ -317,6 +342,19 @@ export default {
     this.awaitingResult = false
     this.busyId = ''
     this.refreshInstalledFlags()
+    if (st.last_msg === 'module_status') {
+      if (!(Number(st.module_flags) & 2) && Number(st.module_version_code) !== item.version_code) {
+        // A rollback or removal can invalidate the locally cached semver.
+        const next = Object.assign({}, this.installedMap)
+        if (st.module_state) next[item.id] = 'installed'
+        else delete next[item.id]
+        this.installedMap = next
+        saveInstalledCache(next)
+        this.refreshInstalledFlags()
+      }
+      this.statusMsg = item.title + ' · ' + describeBridgeResult(st)
+      return
+    }
     if (st.last_ok) {
       const nextInstalled = Object.assign({}, this.installedMap, { [item.id]: item.version })
       this.installedMap = nextInstalled
@@ -366,7 +404,7 @@ export default {
       readStoreStatus((st) => {
         if (!this.pageVisible || timer !== this.pollTimer) return
         this.applyStatus(st)
-        if (st && st.last_id === item.id && st.last_ver === item.version) {
+        if (matchesRequest(st, this.busyRequest) && st.last_id === item.id && st.last_ver === item.version) {
           this.finishBridgeResult(item, st)
           return
         }
@@ -374,7 +412,7 @@ export default {
           this.stopBridgePoll()
           this.awaitingResult = false
           this.busyId = ''
-          this.statusMsg = `${item.title} 已校验暂存（等待桥接器处理）`
+          this.statusMsg = this.supportsRequests ? '等待桥接器处理，请稍后刷新' : '旧版桥接器无法确认本次结果，请更新固件'
         }
       })
     }, 1000)
@@ -386,12 +424,26 @@ export default {
 
     this.awaitingResult = false
     this.busyId = item.id
+    this.busyAction = 'install'
+    this.busyRequest = newRequestId()
+    if (this.supportsRequests && this.bridgeOnline && item.installedVer === item.version) {
+      this.statusMsg = '正在读取模块状态...'
+      inspectModule(item, this.busyRequest, (ok) => {
+        if (ok) this.waitForBridgeResult(item)
+        else {
+          this.busyId = ''
+          this.statusMsg = '模块查询指令写入失败'
+        }
+      })
+      return
+    }
     this.statusMsg = `${item.title}: 准备下载...`
 
     downloadAndStageModule(
       item,
       this.activeSource,
       this.prefs,
+      this.busyRequest,
       (msg) => {
         this.statusMsg = `${item.title}: ${msg}`
       },
@@ -464,7 +516,7 @@ export default {
         if (!this.pageVisible || timer !== this.pollTimer) return
         this.applyStatus(st)
         const msg = st && st.last_msg
-        if (st && st.last_id === item.id &&
+        if (matchesRequest(st, this.busyRequest) && st.last_id === item.id &&
             (expectedOk.indexOf(msg) >= 0 || msg === expectedErr || msg === 'invalid_cmd')) {
           this.finishManageResult(item, action, st)
           return
@@ -474,7 +526,7 @@ export default {
           this.awaitingResult = false
           this.busyId = ''
           this.busyAction = 'install'
-          this.statusMsg = `${item.title} 指令已发送（等待桥接器处理）`
+          this.statusMsg = this.supportsRequests ? '等待桥接器处理，请稍后刷新' : '旧版桥接器无法确认本次结果，请更新固件'
         }
       })
     }, 1000)
@@ -487,7 +539,8 @@ export default {
     this.busyId = item.id
     this.busyAction = 'disable'
     this.statusMsg = `${item.title}: 正在禁用...`
-    sendDisableModule(item.id, (ok, err) => {
+    this.busyRequest = newRequestId()
+    sendDisableModule(item.id, this.busyRequest, (ok, err) => {
       if (!ok) {
         this.busyId = ''
         this.busyAction = 'install'
@@ -514,7 +567,8 @@ export default {
     this.busyId = item.id
     this.busyAction = 'remove'
     this.statusMsg = `${item.title}: 正在卸载...`
-    sendRemoveModule(item.id, (ok, err) => {
+    this.busyRequest = newRequestId()
+    sendRemoveModule(item.id, this.busyRequest, (ok, err) => {
       if (!ok) {
         this.busyId = ''
         this.busyAction = 'install'
@@ -549,7 +603,7 @@ export default {
         if (!this.pageVisible || timer !== this.pollTimer) return
         this.applyStatus(st)
         const msg = st && st.last_msg
-        if (st && (Number(st.last_rc) === -28 || terminalMsgs.indexOf(msg) >= 0)) {
+        if (matchesRequest(st, this.busyRequest) && (Number(st.last_rc) === -28 || terminalMsgs.indexOf(msg) >= 0)) {
           this.stopBridgePoll()
           this.awaitingResult = false
           this.busyId = ''
@@ -590,7 +644,8 @@ export default {
     this.busyId = `mass:${clean}`
     this.busyAction = 'mass_install'
     this.statusMsg = `正在从 MASS 安装 ${clean}...`
-    sendMassInstall(clean, (ok, err) => {
+    this.busyRequest = newRequestId()
+    sendMassInstall(clean, this.busyRequest, (ok, err) => {
       if (!ok) {
         this.busyId = ''
         this.busyAction = 'install'
@@ -607,7 +662,7 @@ export default {
     const busyId = this.awaitingResult ? this.busyId : ''
     this.stopBridgePoll()
     o65mCore.saveTombstone(
-      { statusMsg: this.statusMsg, busyId },
+      { statusMsg: this.statusMsg, busyId, busyRequest: this.busyRequest, busyAction: this.busyAction },
       {
         ttlSec: 1800,
         pinIsland: Boolean(busyId),

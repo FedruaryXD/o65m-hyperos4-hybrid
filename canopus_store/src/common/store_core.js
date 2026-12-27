@@ -239,8 +239,24 @@ export function formatBytes(bytes) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`
 }
 
-export function buildInstallCommand(mod) {
-  return `install ${mod.id} ${mod.version} ${mod.sha256} ${mod.filename}\n`
+let requestSeq = 0
+
+export function newRequestId() {
+  return Date.now().toString(36) + '-' + (++requestSeq).toString(36)
+}
+
+function requestSuffix(id) {
+  if (!id) return ''
+  if (!/^[a-z0-9-]{1,23}$/.test(id)) throw new Error('Invalid bridge request ID')
+  return ' ' + id
+}
+
+export function matchesRequest(st, requestId) {
+  return Boolean(st && requestId && st.request_id === requestId)
+}
+
+export function buildInstallCommand(mod, requestId) {
+  return `install ${mod.id} ${mod.version} ${mod.sha256} ${mod.filename}${requestSuffix(requestId)}\n`
 }
 
 const BRIDGE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,30}$/
@@ -249,20 +265,20 @@ export function isSafeCommandId(id) {
   return BRIDGE_ID_RE.test(String(id || '').trim())
 }
 
-export function buildDisableCommand(id) {
+export function buildDisableCommand(id, requestId) {
   const clean = String(id || '').trim()
   if (!BRIDGE_ID_RE.test(clean)) {
     throw new Error(`Invalid module id for disable: ${clean}`)
   }
-  return `disable ${clean}\n`
+  return `disable ${clean}${requestSuffix(requestId)}\n`
 }
 
-export function buildRemoveCommand(id) {
+export function buildRemoveCommand(id, requestId) {
   const clean = String(id || '').trim()
   if (!BRIDGE_ID_RE.test(clean)) {
     throw new Error(`Invalid module id for remove: ${clean}`)
   }
-  return `remove ${clean}\n`
+  return `remove ${clean}${requestSuffix(requestId)}\n`
 }
 
 const SAFE_MASS_FILENAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,94}$/
@@ -275,12 +291,12 @@ export function isSafeMassFilename(filename) {
   return true
 }
 
-export function buildMassInstallCommand(filename) {
+export function buildMassInstallCommand(filename, requestId) {
   const clean = String(filename || '').trim()
   if (!isSafeMassFilename(clean)) {
     throw new Error(`Invalid mass bundle filename: ${clean}`)
   }
-  return `mass_install ${clean}\n`
+  return `mass_install ${clean}${requestSuffix(requestId)}\n`
 }
 
 const BRIDGE_STATUS_MESSAGES = {
@@ -309,7 +325,34 @@ export function describeBridgeResult(statusObj) {
   if (rc === -28) {
     return '上次加载崩溃已自动隔离停用，请更新或卸载该模块'
   }
+  const sup = Number(statusObj.supervisor_error || 0)
+  const activation = Number(statusObj.activation_error || 0)
+  const state = Number(statusObj.module_state || 0)
+  if (activation === -28) return '加载时异常重启，已隔离停用 (-28)'
   const msg = String(statusObj.last_msg || '').trim()
+  if ((msg === 'module_status' || sup === -105) && (Number(statusObj.module_flags) & 2)) {
+    return '已有待切换版本，请重启后检查'
+  }
+  if (activation) {
+    const reason = {
+      '-22': '更新失败，已选回上版，请重启',
+      '-25': '启动不稳定，已停用',
+      4012: '后台时间服务不可用',
+      4101: '快应用框架地址异常',
+      4102: '快应用框架实例异常',
+      4103: '快应用框架版本不匹配',
+      4105: '快应用扩展链表异常',
+    }[activation] || (activation >= 5100 && activation < 5300 ? '后台计时器初始化异常' : '模块加载或激活异常')
+    return reason + ' (' + activation + ')' + (sup ? ' · 管理器 ' + sup : '')
+  }
+  if (sup === -105) return '同版本已存在 (-105)，请检查模块状态'
+  if (sup === -109) return '已安装更新版本，禁止降级 (-109)'
+  if (msg === 'module_status') {
+    if (state === 9 || state === 13) return '模块已激活'
+    if (state === 4 || state === 14) return '模块已禁用或等待重启停用'
+    return state ? '模块状态 ' + state : '未查到模块，请刷新商店'
+  }
+  if (sup) return (BRIDGE_STATUS_MESSAGES[msg] || '操作失败') + ' (' + sup + ')'
   if (msg && Object.prototype.hasOwnProperty.call(BRIDGE_STATUS_MESSAGES, msg)) {
     return BRIDGE_STATUS_MESSAGES[msg]
   }

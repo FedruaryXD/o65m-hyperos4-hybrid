@@ -50,7 +50,7 @@ python3 -m scripts.check_ota_base manifest.json 3.110.078_o65m_os4_code_slim.zip
 
 - `hrv_daemon.wasm`：独立沙箱 HRV 后台引擎（默认 `ch_mode=1` 单通道低功耗 PPG、可切 `ch:12` 双路融合；默认 `sched_mode=3` 节能策略：睡眠 `30 min` / 清醒 `60 min` 并保留 `10 min` DailyHR 整点搭便车对齐；息屏空闲态改用单路 `screen_status0` `poll()` 零唤醒等待，亮屏 `500 ms` 轮询，仅亮屏执行历史同步与每秒刷写 `live.json`，`ppg_open_err` 退避 `10 min`，息屏采样批读间隔 `400 ms`；仍严禁对多路传感器 latched uORB 使用 `poll()`）。
 - `cpu_freq`（v2.0.0，Canopus 商店独立模块）：已将原 `ui_boost.wasm` 的亮屏持续升频与 1.8 s 唤醒预提频完整迁移至 Canopus 原生模块（直接调用内核 `cpufreq_qos` + `CANOPUS_BUS_TOPIC_SCREEN`，息屏零唤醒、100% eSIM 安全），两款固件均不再内置 `ui_boost.wasm`。
-- `canopus_store_bridge.wasm`：监听 `canopus_store`（`v1.2.6`）暂存目录，经 `/dev/canopus` CPC2 协议完成模块安装、旧冲突模块自动清理、禁用/卸载与 `mass_install`；并承接表端 eSIM 增量固件 OTA 暂存（30% 电量门禁、`reqId` 竞态防重、分片 SHA-256 校验期间主动让出 CPU 防阻塞 UI/BLE、以及原子重命名落盘）。商店默认采用三级回退源：`store-cf.luomu-theend.xyz`（国内反代）→ `canopus-store-o65m.pages.dev`（Cloudflare Pages）→ GitHub Releases。
+- `canopus_store_bridge.wasm`：监听 `canopus_store`（`v1.3.0`）暂存目录，经 `/dev/canopus` CPC2 协议完成模块安装、旧冲突模块自动清理、禁用/卸载与 `mass_install`；并承接表端 eSIM 增量固件 OTA 暂存（30% 电量门禁、`reqId` 竞态防重、分片 SHA-256 校验期间主动让出 CPU 防阻塞 UI/BLE、以及原子重命名落盘）。商店默认采用三级回退源：`store-cf.luomu-theend.xyz`（国内反代）→ `canopus-store-o65m.pages.dev`（Cloudflare Pages）→ GitHub Releases。
 - `debug_agent.wasm` + [`debug_bridge/debug_server.py`](../debug_bridge/debug_server.py) + [`debug_quickapp/`](../debug_quickapp/)（v1.1.0）：经 `bt-net` 主动出站的按需唤醒反向 TCP `ap>` root 终端（开机默认待命休眠、零蓝牙唤醒，可通过快应用写入 `debug_cmd.txt` (`wake`/`sleep`) 一键切换并读取 `debug_status.json` 实时状态；可选 `auto_connect` 开启开机自连；活跃态息屏 `poll(-1)` 零唤醒挂起、亮屏 `5s×3 → 15s → 30s → 60s` 指数退避、连续 5 分钟不可达自动回休眠）。
 
 ## 三、Canopus `o65m` 原生模块开发
@@ -94,7 +94,7 @@ python3 -m scripts.check_ota_base manifest.json 3.110.078_o65m_os4_code_slim.zip
   4. **内置 HRV 只读状态摘要**（`core_hrv_reader.inc.c`）：后台零轮询，仅在打开 `o65m_core` 面板时按需读取固件内置 `hrv_daemon.wasm` 落盘的 `/data/quickapp/files/com.hrv.o65m/hrv_history.jsonl` 最近一条完整 RMSSD 记录。读取器按守护进程的 384 字节行缓冲区处理跨块记录，忽略未写完的末行，并兼容 `bpm` 和旧版 `hr` 字段。
 - **HyperOS 4 风格原生前端与 Rust/音频扩展模块**（位于 `canopus/modules/`）：
   - `sleep-h4-o65m`（`sleep_h4 v2.1.0`）、`pressure-h4-o65m`（`pressure_h4 v1.1.0`）、`breath-h4-o65m`（`breath_h4 v1.1.0`）：共享 `h4_health_ui.h`，其中 `sleep_h4 v2.1.0` 解析原厂 `view_sleep_v1` + `<YYYYMMDD>_stage_for_ui`（含 7 天睡眠趋势与 V6 JSONL 快照导出）、流式切片 `hrv_history.jsonl` 聚合昨夜睡眠 HRV，并内置 60s 手动测量与本地 Docker (`POST /hrv-export/daemon-sync`) 局域网导出，空闲零轮询。
-  - `astrolink-o65m`（`astrolink v0.1.3`，Rust，`version_code = 49`）：为快应用提供 BLE 设备发现与双向 L2CAP LE CoC 通信；`v0.1.3` 修复 `qjs/legacy.rs` 在商店打开时因检测到活跃快应用返回 `-1104` 以及开机早启 `*D_FRAMEWORK == 0` 返回 `-1101` 的激活失败问题。
+  - `astrolink-o65m`（`astrolink v0.1.4`，Rust，`version_code = 50`）为快应用提供 BLE 设备发现和双向 L2CAP LE CoC 通信。注册前验证环形链表，空闲且关闭请求与事件处理完毕后暂停定时器。详见下方诊断说明。
   - `audio-probe-o65m`（`audio_probe v1.0.0`，C）与 `vib-player-o65m`（`vib_player v1.1.0`，Rust）：前者直调 `mediad`（`Music` / `InMedia1`）验证扬声器发声、硬浮点音量与淡出退出；后者移植自 vibplayer，提供本地曲库、歌单、封面、LRC 歌词与扬声器外放（VHAP 自动转 WAV + MP3/M4A/OGG/WAV）。
 - **`bt-net` 明文 HTTP 高速传输与 TLS 卸载（`rec_export v1.3.0` + `rec_server.py`）**：
   - `rec_export v1.3.0`（`canopus/modules/rec-export-o65m/`）通过 `task_create`（`0x605c8811`）+ `waitpid`（`0x605c569d`）+ `curl_main`（`0x60769255`）以 `prio = 60` 后台拉起明文 HTTP `curl -T` 上传：采用 `--limit-rate 100k` 稳态限速 + `-H "Expect:"` 跳过 `Expect: 100-continue` RTT 停顿 + `500 ms` 文件间冷却间隔 + `20 KB` 栈（防止 `bt-net` / NuttX IOB 耗尽重启；所有 `argv_curl` 字符串字面量严格保留在 `SHF_STRINGS` `.rodata.str1.1` 以通过 Canopus `elf-verifier`），并在表端提供「修改电脑接收 IP」编辑子页与基于 `failed_list.txt` 持久化的「仅导出失败的录音」重试能力（同步支持 `PUSH_FAILED` / `LIST_FAILED` 蓝牙命令），并在 `v1.3.0` 中配合 `rec_server.py` `/upload_status/<name>?size=<N>` 与 `.part` + `Content-Range`（`curl -C <offset> -T`）实现大文件断点续传、已传秒过与动态 `--max-time`（300–7200 s）。
@@ -205,7 +205,7 @@ cargo run -p canopus-cli -- package --manifest modules/sleep-h4-o65m/Canopus.tom
 
 - **统一 SDK 源文件**：`canopus/modules/o65m-core-o65m/quickapp_sdk/o65m_core_sdk.js`（直接复制到快应用 `src/common/` 即可；未安装 `o65m_core` 时所有接口自动优雅降级为 `{ ok: false }`，不抛异常）。
 - **新增原生 IPC 指令**：
-  - `op: "glass_capture"`：将实时模糊液态玻璃 PNG 渲染至调用方自己的 `internal://files/<out>`（严格限制单层文件名，防路径穿越）；SDK 交替使用 `*_0.png` / `*_1.png` 双槽位无查询串 URI 并经 `file.get` 校验文件存在且大小 `>= 68` 字节（异常时优雅回退纯黑背景），页面侧必须将 `<image class="glass-bg">` 置于常驻 `<div class="glass-layer">` 内作为 `<stack>` 第 0 个子节点，避免异步 `if` 挂载置顶遮挡触控（`canopus_store v1.2.6`、`debug_quickapp v1.3.1` 及 `hrv_quickapp` 均已同步修复，并修正商店卡片右侧与调试桥左上角圆角安全边距）。
+  - `op: "glass_capture"`：将实时模糊液态玻璃 PNG 渲染至调用方自己的 `internal://files/<out>`（严格限制单层文件名，防路径穿越）；SDK 交替使用 `*_0.png` / `*_1.png` 双槽位无查询串 URI 并经 `file.get` 校验文件存在且大小 `>= 68` 字节（异常时优雅回退纯黑背景），页面侧必须将 `<image class="glass-bg">` 置于常驻 `<div class="glass-layer">` 内作为 `<stack>` 第 0 个子节点，避免异步 `if` 挂载置顶遮挡触控（`canopus_store v1.3.0`、`debug_quickapp v1.3.1` 及 `hrv_quickapp` 均已同步修复，并修正商店卡片右侧与调试桥左上角圆角安全边距）。
   - `op: "motion_demo"`：触发原生 60 FPS VelaMotion VG-Lite 矢量形变演示（`mode`: `pill` | `morph` | `breath` | `gauge`）。
   - 超级岛 2.0 & 通知：`showIsland()`、`scheduleNotify()`、`startLiveCountdown()`、`startLiveStopwatch()`、`updateLive()`、`endLive()`、`updateMediaIsland()`、`clearMediaIsland()`、`consumePendingAction(router)`。
 - **三个官方参考样例**：
@@ -288,3 +288,12 @@ cargo run -p canopus-cli -- package --manifest modules/sleep-h4-o65m/Canopus.tom
 - `bg_lease` 不申请系统保活，也无法强制结束进程。仅 `hosted` 倒计时跨重启恢复，`lease` 随模块退出释放。副按钮取消计时后写入动作文件，由应用处理业务命令。计时结束不能证明业务已完成。
 - 在手表上交叉检查来电、系统通知、媒体切歌替换浮窗，检查 × 与副按钮命中区域、返回栈、熄屏后再次抬腕、安装途中切后台、手动采集冷启动停止与调试桥休眠确认。主机测试不覆盖固件触摸事件与真实功耗。
 - 仅在合并 `breath.res` 动画时启用 `deduplicate=True`。对其他应用全局去重会改变 ROMFS 中后续文件的偏移，放大按位置计算的 OTA 差分。新版 Lab 的 `breath.res` 随 ROM 分发。Pages 仍向旧设备提供同一份资源的兼容下载，不要从新版 ROM 删除该文件。
+
+### AstroLink 0.1.4 诊断与集成
+
+Hybrid 构建使用 Canopus 的 `feat/o65m` 分支。首次包含即时激活保护的合并提交为 [90cbe709](https://github.com/xxvinciaxx/Canopus/commit/90cbe709)。构建固件时需使用同一修订版生成的 Supervisor、配套商店桥接器和模块。仓库旧版预编译文件仅供历史参考。商店 1.3.0 使用请求编号关联操作，即使用户退出页面再返回，也只消费本次请求的响应。
+
+- `store_status.json` 中的 `result_state` 是操作结果，5 表示完成，6 表示失败，8 表示等待重启。`supervisor_error` 是管理器最近一次操作的错误，`activation_error` 是对应模块的激活记录。模块状态查询不会发出启用请求。
+- 模块返回 4011 或 4012 时检查时间服务。5100 和 5200 段分别用于计时器创建与后台启动错误。4101 至 4103 对应 Framework 地址、实现地址、虚表检查，4105 表示原生扩展链表无效。旧版 0.1.3 的计时器错误可能与 4105 重叠。
+- 模块自身的 AST1 状态依次包含标识、阶段、错误、细节。后两项按有符号整数解释。细节 105 表示注册完成，203 表示新启动的快应用已取得原生接口，204 表示已有绑定。-1200 至 -1203 检查上下文、运行时、应用和分发表，-1204 至 -1207 检查所有者、对象分配、方法定义和全局发布。
+- 激活失败没有可回退版本时取消自动加载。启动中断遗留的 `load.astrolink.dirty` 会触发 -28 隔离。该标记覆盖同步加载和激活阶段，后续快应用运行期间的故障需结合 Crash 日志定位。
