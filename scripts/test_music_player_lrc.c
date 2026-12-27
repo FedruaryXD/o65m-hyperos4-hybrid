@@ -203,6 +203,112 @@ static void test_island_formatting(void)
     CHECK(strcmp(sub, "已暂停 · 1:05 / 3:20") == 0, "no-LRC paused sub mismatch");
 }
 
+static void test_audio_tag_parser(void)
+{
+    char title[64];
+    char artist[64];
+
+    /* 1. Synthetic ID3v2.3 with UTF-8 TIT2 + UTF-16LE BOM TPE1 */
+    const uint8_t tit2_txt[] = "夜曲";
+    const uint8_t tpe1_txt[] = { 0x01, 0xFF, 0xFE, 'J', 0, 'a', 0, 'y', 0 };
+    uint8_t id3[128];
+    uint32_t pos = 10u;
+    uint32_t f1_sz = 1u + (uint32_t)(sizeof(tit2_txt) - 1u);
+    uint32_t f2_sz = (uint32_t)sizeof(tpe1_txt);
+    memset(id3, 0, sizeof(id3));
+    id3[0] = 'I'; id3[1] = 'D'; id3[2] = '3'; id3[3] = 3u;
+    /* TIT2 */
+    memcpy(id3 + pos, "TIT2", 4);
+    id3[pos + 7] = (uint8_t)f1_sz;
+    id3[pos + 10] = 3u; /* UTF-8 */
+    memcpy(id3 + pos + 11, tit2_txt, sizeof(tit2_txt) - 1u);
+    pos += 10u + f1_sz;
+    /* TPE1 */
+    memcpy(id3 + pos, "TPE1", 4);
+    id3[pos + 7] = (uint8_t)f2_sz;
+    memcpy(id3 + pos + 10, tpe1_txt, f2_sz);
+    pos += 10u + f2_sz;
+    id3[9] = (uint8_t)(pos - 10u);
+
+    CHECK(mp_parse_audio_tags(id3, pos, title, sizeof(title), artist, sizeof(artist)) == 1,
+          "ID3v2.3 should parse");
+    CHECK(strcmp(title, "夜曲") == 0, "ID3v2.3 UTF-8 TIT2 mismatch");
+    CHECK(strcmp(artist, "Jay") == 0, "ID3v2.3 UTF-16LE TPE1 mismatch");
+
+    /* 2. Synthetic ID3v2.4 ISO-8859-1 */
+    uint8_t id3_v4[64];
+    memset(id3_v4, 0, sizeof(id3_v4));
+    id3_v4[0] = 'I'; id3_v4[1] = 'D'; id3_v4[2] = '3'; id3_v4[3] = 4u;
+    id3_v4[9] = 16u;
+    memcpy(id3_v4 + 10, "TIT2", 4);
+    id3_v4[17] = 6u;
+    id3_v4[20] = 0u; /* ISO-8859-1 */
+    memcpy(id3_v4 + 21, "Hello", 5);
+    CHECK(mp_parse_audio_tags(id3_v4, 26u, title, sizeof(title), artist, sizeof(artist)) == 1,
+          "ID3v2.4 ISO-8859-1 should parse");
+    CHECK(strcmp(title, "Hello") == 0, "ID3v2.4 title mismatch");
+
+    /* 3. Synthetic FLAC VORBIS_COMMENT */
+    uint8_t flac[96];
+    const char *vendor = "lavf";
+    const char *c1 = "TITLE=稻香";
+    const char *c2 = "artist=周杰伦";
+    uint32_t vlen = (uint32_t)strlen(vendor);
+    uint32_t c1l = (uint32_t)strlen(c1);
+    uint32_t c2l = (uint32_t)strlen(c2);
+    uint32_t bsz = 4u + vlen + 4u + 4u + c1l + 4u + c2l;
+    memset(flac, 0, sizeof(flac));
+    memcpy(flac, "fLaC", 4);
+    flac[4] = 0x84u; /* last + VORBIS_COMMENT */
+    flac[7] = (uint8_t)bsz;
+    pos = 8u;
+    flac[pos] = (uint8_t)vlen; pos += 4u;
+    memcpy(flac + pos, vendor, vlen); pos += vlen;
+    flac[pos] = 2u; pos += 4u;
+    flac[pos] = (uint8_t)c1l; pos += 4u;
+    memcpy(flac + pos, c1, c1l); pos += c1l;
+    flac[pos] = (uint8_t)c2l; pos += 4u;
+    memcpy(flac + pos, c2, c2l); pos += c2l;
+    CHECK(mp_parse_audio_tags(flac, pos, title, sizeof(title), artist, sizeof(artist)) == 1,
+          "FLAC Vorbis comment should parse");
+    CHECK(strcmp(title, "稻香") == 0, "FLAC TITLE mismatch");
+    CHECK(strcmp(artist, "周杰伦") == 0, "FLAC artist mismatch");
+
+    /* 4. Truncated/malformed buffers must not crash */
+    CHECK(mp_parse_audio_tags(id3, 5u, title, sizeof(title), artist, sizeof(artist)) == 0,
+          "truncated header returns 0");
+    CHECK(mp_parse_audio_tags((const uint8_t *)"NOTAUDIO1234", 12u, title, sizeof(title), artist, sizeof(artist)) == 0,
+          "unknown magic returns 0");
+}
+
+static void test_sync_and_shuffle_helpers(void)
+{
+    char enc[96];
+    char name[64];
+    uint32_t sz = 0u;
+    uint32_t rng = 0x12345678u;
+    int i;
+
+    (void)mp_url_encode("a b-c_1.夜曲.mp3", enc, sizeof(enc));
+    CHECK(strcmp(enc, "a%20b-c_1.%E5%A4%9C%E6%9B%B2.mp3") == 0, "URL percent-encode mismatch");
+
+    CHECK(mp_parse_sync_manifest_line("12345\t夜曲.mp3\r\n", 18u, &sz, name, sizeof(name)) == 1,
+          "valid mp3 manifest line");
+    CHECK(sz == 12345u && strcmp(name, "夜曲.mp3") == 0, "manifest fields mismatch");
+    CHECK(mp_parse_sync_manifest_line("512\t夜曲.lrc", 14u, &sz, name, sizeof(name)) == 1,
+          "valid lrc manifest line");
+    CHECK(mp_parse_sync_manifest_line("10\t../evil.mp3", 14u, &sz, name, sizeof(name)) == 0,
+          "reject traversal in manifest");
+    CHECK(mp_parse_sync_manifest_line("10\tbad.exe", 10u, &sz, name, sizeof(name)) == 0,
+          "reject disallowed extension in manifest");
+
+    for (i = 0; i < 32; i++) {
+        uint32_t next = mp_pick_shuffle_index(2u, 5u, &rng);
+        CHECK(next < 5u && next != 2u, "shuffle must never repeat current when count > 1");
+    }
+    CHECK(mp_pick_shuffle_index(0u, 1u, &rng) == 0u, "shuffle count=1 returns 0");
+}
+
 int main(void)
 {
     test_volume_table();
@@ -210,6 +316,8 @@ int main(void)
     test_lrc_before_first_line();
     test_utf8_trunc_and_split();
     test_island_formatting();
+    test_audio_tag_parser();
+    test_sync_and_shuffle_helpers();
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s)\n", g_failures);
         return 1;

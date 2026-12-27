@@ -64,9 +64,11 @@ class RecServerTest(unittest.TestCase):
         self.rec_dir = self.root / "WatchRecordings"
         self.video_dir = self.root / "WatchVideos"
         self.log_dir = self.root / "WatchLogs"
+        self.music_dir = self.root / "WatchMusic"
         self.rec_dir.mkdir(parents=True, exist_ok=True)
         self.video_dir.mkdir(parents=True, exist_ok=True)
         self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.music_dir.mkdir(parents=True, exist_ok=True)
 
         self.sample_video = b"FTYPMP4_DEMO_PAYLOAD_0123456789"
         (self.video_dir / "demo.mp4").write_bytes(self.sample_video)
@@ -76,6 +78,7 @@ class RecServerTest(unittest.TestCase):
             video_dir=self.video_dir,
             allow_lan_proxy=False,
             log_dir=self.log_dir,
+            music_dir=self.music_dir,
         )
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.port = self.server.server_address[1]
@@ -268,6 +271,84 @@ class RecServerTest(unittest.TestCase):
         for bad in ("log_crash_..etc", "log_crash_", "log_unknown_a.log"):
             status, _, _ = self._request("PUT", f"/upload/{bad}", body=b"x", headers={"Content-Length": "1"})
             self.assertEqual(status, 400)
+
+    def test_music_manifest_and_download(self) -> None:
+        mp3_data = b"ID3_DEMO_AUDIO_PAYLOAD_0123456789"
+        lrc_data = "[00:01.00]你好世界\n".encode("utf-8")
+        (self.music_dir / "夜曲.mp3").write_bytes(mp3_data)
+        (self.music_dir / "夜曲.lrc").write_bytes(lrc_data)
+
+        status, _, body = self._request("GET", "/music.json")
+        self.assertEqual(status, 200)
+        info = json.loads(body.decode("utf-8"))
+        names = [f["name"] for f in info["files"]]
+        self.assertEqual(names, ["夜曲.lrc", "夜曲.mp3"])
+
+        status, _, body = self._request("GET", "/music_manifest.txt")
+        self.assertEqual(status, 200)
+        lines = body.decode("utf-8").strip().splitlines()
+        self.assertEqual(lines, [f"{len(lrc_data)}\t夜曲.lrc", f"{len(mp3_data)}\t夜曲.mp3"])
+
+        status, hdrs, body = self._request("GET", f"/music/{quote('夜曲.mp3')}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, mp3_data)
+        self.assertEqual(hdrs.get("accept-ranges"), "bytes")
+
+        status, _, body = self._request(
+            "GET", f"/music/{quote('夜曲.mp3')}", headers={"Range": "bytes=4-9"}
+        )
+        self.assertEqual(status, 206)
+        self.assertEqual(body, mp3_data[4:10])
+
+    def test_music_upload_and_delete(self) -> None:
+        mp3 = b"FAKE_MP3_BYTES_1234"
+        lrc = "[00:02.00]测试歌词\n".encode("utf-8")
+
+        # Raw upload (.mp3)
+        status, _, body = self._request(
+            "POST",
+            f"/music/upload?name={quote('测试歌.mp3')}",
+            body=mp3,
+            headers={"Content-Length": str(len(mp3))},
+        )
+        self.assertEqual(status, 200)
+        res = json.loads(body.decode("utf-8"))
+        self.assertTrue(res["ok"])
+        self.assertEqual((self.music_dir / "测试歌.mp3").read_bytes(), mp3)
+
+        # Multipart upload (.lrc)
+        boundary = "----WatchMusicTestBoundary"
+        mp_body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="测试歌.lrc"\r\n'
+            f"Content-Type: text/plain\r\n\r\n"
+        ).encode("utf-8") + lrc + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        status, _, body = self._request(
+            "POST",
+            "/music/upload",
+            body=mp_body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Content-Length": str(len(mp_body)),
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual((self.music_dir / "测试歌.lrc").read_bytes(), lrc)
+
+        # Reject path traversal / disallowed extensions
+        for bad in ("../evil.mp3", "bad.sh", ".hidden.mp3"):
+            status, _, _ = self._request(
+                "POST",
+                f"/music/upload?name={quote(bad)}",
+                body=b"x",
+                headers={"Content-Length": "1"},
+            )
+            self.assertEqual(status, 400)
+
+        # Delete
+        status, _, _ = self._request("POST", f"/music/delete?name={quote('测试歌.mp3')}")
+        self.assertEqual(status, 200)
+        self.assertFalse((self.music_dir / "测试歌.mp3").exists())
 
 
 if __name__ == "__main__":

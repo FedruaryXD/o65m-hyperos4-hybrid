@@ -341,9 +341,11 @@ enum {
     O65M_MVG_PILL_EV_DISMISS   = 2u,
     O65M_MVG_PILL_EV_EXPIRED   = 3u,
     O65M_MVG_PILL_EV_SECONDARY = 4u,
-    O65M_MVG_PILL_EV_MEDIA_PREV = 5u,
-    O65M_MVG_PILL_EV_MEDIA_PLAY = 6u,
-    O65M_MVG_PILL_EV_MEDIA_NEXT = 7u,
+    O65M_MVG_PILL_EV_MEDIA_PREV     = 5u,
+    O65M_MVG_PILL_EV_MEDIA_PLAY     = 6u,
+    O65M_MVG_PILL_EV_MEDIA_NEXT     = 7u,
+    O65M_MVG_PILL_EV_MEDIA_VOL_DOWN = 8u,
+    O65M_MVG_PILL_EV_MEDIA_VOL_UP   = 9u,
 };
 
 typedef void (*o65m_mvg_pill_cb_t)(uint32_t pill_id, uint32_t event, void *user_data);
@@ -363,7 +365,9 @@ typedef struct {
     const char        *compact_text; /* Optional compact pill text (e.g. live lyric); NULL/empty -> title */
     const char        *subtitle;     /* Expanded card body (e.g. full live lyric or status/time) */
     uint8_t            playing;      /* 1 = playing, 0 = paused */
-    uint8_t            reserved[3];
+    uint8_t            vol_valid;    /* 1 = show expanded volume row with vol_pct (0..100) */
+    uint8_t            vol_pct;      /* 0..100 */
+    uint8_t            reserved0;
     int32_t            progress_pct; /* -1 = hide bar, 0..100 = progress bar % */
     uint32_t           accent_rgb;   /* 0 = default media purple 0xA78BFA */
     o65m_mvg_pill_cb_t cb;           /* Receives MEDIA_PREV/PLAY/NEXT/DISMISS/TAP */
