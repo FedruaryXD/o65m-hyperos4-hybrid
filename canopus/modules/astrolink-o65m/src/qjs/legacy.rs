@@ -65,18 +65,29 @@ pub unsafe fn install(ctx: *const CanopusContext, adapter: &'static Adapter) -> 
         return Ok(());
     }
     crate::activation_detail(101);
+    // Legacy-host installation only copies read-only Application vtable entries
+    // into module RAM and links EXTENSION into the static @aiot/core list
+    // sentinel; it never patches Framework or already-running Applications.
+    // Allow activation both during early boot (before Framework::getInstance
+    // runs) and while a QuickApp such as Canopus Store is open (only newly
+    // launched QuickApps run initialize_extension).
     let framework = ptr::read_volatile(abi::D_FRAMEWORK as *const usize);
-    if !ram_object(framework) {
-        return Err(-1101);
-    }
-    let implementation =
-        ptr::read_unaligned((framework + abi::FRAMEWORK_IMPLEMENTATION) as *const usize);
-    if !ram_object(implementation) {
-        return Err(-1102);
-    }
-    if ptr::read_volatile(framework as *const usize) != FRAMEWORK_VTABLE {
-        return Err(-1103);
-    }
+    let framework_mutex = if framework != 0 {
+        if !ram_object(framework) {
+            return Err(-1101);
+        }
+        let implementation =
+            ptr::read_unaligned((framework + abi::FRAMEWORK_IMPLEMENTATION) as *const usize);
+        if !ram_object(implementation) {
+            return Err(-1102);
+        }
+        if ptr::read_volatile(framework as *const usize) != FRAMEWORK_VTABLE {
+            return Err(-1103);
+        }
+        (implementation + abi::FRAMEWORK_MUTEX) as *mut c_void
+    } else {
+        ptr::null_mut()
+    };
     let rc = fw!(
         abi::F_UV_MUTEX_INIT,
         unsafe extern "C" fn(*mut c_void) -> i32
@@ -95,15 +106,9 @@ pub unsafe fn install(ctx: *const CanopusContext, adapter: &'static Adapter) -> 
         destroy_application as *const () as usize;
     (*STATE.0.get()).adapter = Some(adapter);
 
-    let framework_mutex = (implementation + abi::FRAMEWORK_MUTEX) as *mut c_void;
     crate::activation_detail(102);
-    fw!(abi::F_UV_MUTEX_LOCK, unsafe extern "C" fn(*mut c_void))(framework_mutex);
-    let first = ptr::read_unaligned((implementation + abi::FRAMEWORK_APPS_BEGIN) as *const usize);
-    let end = ptr::read_unaligned((implementation + abi::FRAMEWORK_APPS_END) as *const usize);
-    if first != end {
-        fw!(abi::F_UV_MUTEX_UNLOCK, unsafe extern "C" fn(*mut c_void))(framework_mutex);
-        (*STATE.0.get()).adapter = None;
-        return Err(-1104);
+    if !framework_mutex.is_null() {
+        fw!(abi::F_UV_MUTEX_LOCK, unsafe extern "C" fn(*mut c_void))(framework_mutex);
     }
     let sentinel = abi::LEGACY_EXTENSION_LIST;
     crate::activation_detail(103);
@@ -112,7 +117,9 @@ pub unsafe fn install(ctx: *const CanopusContext, adapter: &'static Adapter) -> 
         && (!ram_object(first_extension)
             || ptr::read_unaligned(first_extension as *const usize) != sentinel)
     {
-        fw!(abi::F_UV_MUTEX_UNLOCK, unsafe extern "C" fn(*mut c_void))(framework_mutex);
+        if !framework_mutex.is_null() {
+            fw!(abi::F_UV_MUTEX_UNLOCK, unsafe extern "C" fn(*mut c_void))(framework_mutex);
+        }
         (*STATE.0.get()).adapter = None;
         return Err(-1105);
     }
@@ -121,7 +128,9 @@ pub unsafe fn install(ctx: *const CanopusContext, adapter: &'static Adapter) -> 
     append_extension();
     INSTALLED.store(true, Ordering::Release);
     crate::activation_detail(105);
-    fw!(abi::F_UV_MUTEX_UNLOCK, unsafe extern "C" fn(*mut c_void))(framework_mutex);
+    if !framework_mutex.is_null() {
+        fw!(abi::F_UV_MUTEX_UNLOCK, unsafe extern "C" fn(*mut c_void))(framework_mutex);
+    }
     Ok(())
 }
 

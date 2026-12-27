@@ -63,8 +63,10 @@ class RecServerTest(unittest.TestCase):
         self.root = Path(self._tmp.name)
         self.rec_dir = self.root / "WatchRecordings"
         self.video_dir = self.root / "WatchVideos"
+        self.log_dir = self.root / "WatchLogs"
         self.rec_dir.mkdir(parents=True, exist_ok=True)
         self.video_dir.mkdir(parents=True, exist_ok=True)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
 
         self.sample_video = b"FTYPMP4_DEMO_PAYLOAD_0123456789"
         (self.video_dir / "demo.mp4").write_bytes(self.sample_video)
@@ -73,6 +75,7 @@ class RecServerTest(unittest.TestCase):
             self.rec_dir,
             video_dir=self.video_dir,
             allow_lan_proxy=False,
+            log_dir=self.log_dir,
         )
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.port = self.server.server_address[1]
@@ -223,6 +226,48 @@ class RecServerTest(unittest.TestCase):
         status, _, body = self._request("GET", f"/upload_status/{name}?size={total}")
         self.assertEqual(status, 200)
         self.assertEqual(body.decode().strip(), f"DONE {total}")
+
+
+    def test_system_log_upload_status_fetch_and_security(self) -> None:
+        cases = [
+            ("log_crash_crash.txt", "crash", "crash.txt", b"PANIC pc=0x60001234\n"),
+            ("log_power_tdp0.log", "power", "tdp0.log", b"soc=88% vbat=4120mV\n"),
+            ("log_canopus_boot.log", "canopus", "boot.log", b"[canopus] loaded rec_export\n"),
+        ]
+        for raw_name, category, leaf, payload in cases:
+            status, _, body = self._request(
+                "GET", f"/upload_status/{raw_name}?size={len(payload)}"
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(body.decode().strip(), "NONE 0")
+
+            status, _, body = self._request(
+                "PUT",
+                f"/upload/{raw_name}",
+                body=payload,
+                headers={"Content-Length": str(len(payload))},
+            )
+            self.assertEqual(status, 200)
+            self.assertIn(f"OK {category}/{leaf} {len(payload)}".encode(), body)
+            saved = self.log_dir / category / leaf
+            self.assertTrue(saved.is_file())
+            self.assertEqual(saved.read_bytes(), payload)
+
+            status, _, body = self._request(
+                "GET", f"/upload_status/{raw_name}?size={len(payload)}"
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(body.decode().strip(), f"DONE {len(payload)}")
+
+            status, hdrs, fetched = self._request("GET", f"/logs/{category}/{leaf}")
+            self.assertEqual(status, 200)
+            self.assertIn("text/plain", hdrs.get("content-type", ""))
+            self.assertEqual(fetched, payload)
+
+        # Reject traversal / invalid log filenames
+        for bad in ("log_crash_..etc", "log_crash_", "log_unknown_a.log"):
+            status, _, _ = self._request("PUT", f"/upload/{bad}", body=b"x", headers={"Content-Length": "1"})
+            self.assertEqual(status, 400)
 
 
 if __name__ == "__main__":

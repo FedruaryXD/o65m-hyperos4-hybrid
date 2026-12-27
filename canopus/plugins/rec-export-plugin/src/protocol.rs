@@ -84,12 +84,26 @@ pub fn supports_getm(version: Option<&str>) -> bool {
     major > 1 || (major == 1 && minor >= 1)
 }
 
+pub fn supports_logs(version: Option<&str>) -> bool {
+    let Some(ver) = version else {
+        return false;
+    };
+    let mut parts = ver.trim().split('.');
+    let major = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    major > 1 || (major == 1 && minor >= 4)
+}
+
 pub fn cmd_ping() -> String {
     "PING".to_string()
 }
 
 pub fn cmd_list(start: u32) -> String {
     format!("LIST {start}")
+}
+
+pub fn cmd_list_logs(start: u32) -> String {
+    format!("LIST_LOGS {start}")
 }
 
 pub fn cmd_open(name: &str) -> String {
@@ -298,7 +312,58 @@ fn parse_recorder_timestamp(raw_name: &str) -> Option<(i64, Option<&str>)> {
     Some((ts, seq))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogCategory {
+    Crash,
+    Power,
+    Canopus,
+}
+
+impl LogCategory {
+    pub fn badge(self) -> &'static str {
+        match self {
+            LogCategory::Crash => "Crash 日志",
+            LogCategory::Power => "电池日志",
+            LogCategory::Canopus => "Canopus 日志",
+        }
+    }
+
+    pub fn file_prefix(self) -> &'static str {
+        match self {
+            LogCategory::Crash => "crash",
+            LogCategory::Power => "power",
+            LogCategory::Canopus => "canopus",
+        }
+    }
+}
+
+pub fn log_category(raw_name: &str) -> Option<(LogCategory, &str)> {
+    if let Some(leaf) = raw_name.strip_prefix("log_crash_") {
+        if !leaf.is_empty() {
+            return Some((LogCategory::Crash, leaf));
+        }
+    }
+    if let Some(leaf) = raw_name.strip_prefix("log_power_") {
+        if !leaf.is_empty() {
+            return Some((LogCategory::Power, leaf));
+        }
+    }
+    if let Some(leaf) = raw_name.strip_prefix("log_canopus_") {
+        if !leaf.is_empty() {
+            return Some((LogCategory::Canopus, leaf));
+        }
+    }
+    None
+}
+
+pub fn is_log_entry(raw_name: &str) -> bool {
+    log_category(raw_name).is_some()
+}
+
 pub fn format_recording_title(raw_name: &str) -> String {
+    if let Some((cat, leaf)) = log_category(raw_name) {
+        return format!("[{}] {}", cat.badge(), leaf);
+    }
     if let Some((ts, seq)) = parse_recorder_timestamp(raw_name) {
         let (y, m, d, hh, mm, ss) = unix_to_utc8_parts(ts);
         match seq {
@@ -311,6 +376,9 @@ pub fn format_recording_title(raw_name: &str) -> String {
 }
 
 pub fn default_save_filename(raw_name: &str) -> String {
+    if let Some((cat, leaf)) = log_category(raw_name) {
+        return format!("{}_{}", cat.file_prefix(), leaf);
+    }
     if let Some((ts, seq)) = parse_recorder_timestamp(raw_name) {
         let (y, m, d, hh, mm, ss) = unix_to_utc8_parts(ts);
         match seq {
@@ -322,6 +390,18 @@ pub fn default_save_filename(raw_name: &str) -> String {
     } else {
         format!("{raw_name}.opus")
     }
+}
+
+pub fn save_file_extensions(raw_name: &str) -> Vec<String> {
+    if let Some((_, leaf)) = log_category(raw_name) {
+        if let Some((_, ext)) = leaf.rsplit_once('.') {
+            if !ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return vec![ext.to_ascii_lowercase()];
+            }
+        }
+        return vec!["log".to_string(), "txt".to_string()];
+    }
+    vec!["opus".to_string()]
 }
 
 #[cfg(test)]
@@ -391,5 +471,31 @@ mod tests {
         assert!(parsed.eof);
         assert_eq!(parsed.offset, 464);
         assert_eq!(parsed.data, payload);
+    }
+
+    #[test]
+    fn test_log_protocol_and_naming() {
+        assert!(!supports_logs(None));
+        assert!(!supports_logs(Some("1.3.0")));
+        assert!(supports_logs(Some("1.4.0")));
+        assert!(supports_logs(Some("2.0.0")));
+        assert_eq!(cmd_list_logs(0), "LIST_LOGS 0");
+        assert_eq!(cmd_list_logs(8), "LIST_LOGS 8");
+
+        assert_eq!(log_category("log_crash_crash.txt"), Some((LogCategory::Crash, "crash.txt")));
+        assert_eq!(log_category("log_power_tdp0.log"), Some((LogCategory::Power, "tdp0.log")));
+        assert_eq!(log_category("log_canopus_boot.log"), Some((LogCategory::Canopus, "boot.log")));
+        assert_eq!(log_category("1797593715-02"), None);
+
+        assert_eq!(format_recording_title("log_crash_crash.txt"), "[Crash 日志] crash.txt");
+        assert_eq!(format_recording_title("log_power_tdp0.log"), "[电池日志] tdp0.log");
+        assert_eq!(format_recording_title("log_canopus_boot.log"), "[Canopus 日志] boot.log");
+
+        assert_eq!(default_save_filename("log_crash_crash.txt"), "crash_crash.txt");
+        assert_eq!(default_save_filename("log_power_tdp0.log"), "power_tdp0.log");
+        assert_eq!(default_save_filename("log_canopus_boot.log"), "canopus_boot.log");
+        assert_eq!(save_file_extensions("log_crash_crash.txt"), vec!["txt"]);
+        assert_eq!(save_file_extensions("log_power_tdp0.log"), vec!["log"]);
+        assert_eq!(save_file_extensions("1797593715-02"), vec!["opus"]);
     }
 }

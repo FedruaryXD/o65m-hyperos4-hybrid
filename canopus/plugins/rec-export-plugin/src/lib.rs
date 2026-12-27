@@ -3,9 +3,10 @@ mod protocol;
 use std::sync::{Mutex, OnceLock};
 
 use protocol::{
-    cmd_close, cmd_del, cmd_get, cmd_getm, cmd_list, cmd_open, cmd_ping, default_save_filename,
-    format_duration, format_recording_title, format_size, parse_chunk_frame, parse_text_response,
-    supports_getm, RecordingEntry, TextResponse, BURST_WINDOW_CHUNKS, MAX_CHUNK_LEN, MODULE_ID,
+    cmd_close, cmd_del, cmd_get, cmd_getm, cmd_list, cmd_list_logs, cmd_open, cmd_ping,
+    default_save_filename, format_duration, format_recording_title, format_size, is_log_entry,
+    log_category, parse_chunk_frame, parse_text_response, save_file_extensions, supports_getm,
+    supports_logs, RecordingEntry, TextResponse, BURST_WINDOW_CHUNKS, MAX_CHUNK_LEN, MODULE_ID,
     REFILL_BATCH_CHUNKS,
 };
 
@@ -46,6 +47,13 @@ struct TransferState {
     retries: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ActiveTab {
+    #[default]
+    Recordings,
+    Logs,
+}
+
 #[derive(Debug, Default)]
 struct PluginState {
     root_element_id: Option<String>,
@@ -54,7 +62,9 @@ struct PluginState {
     listening: bool,
     module_version: Option<String>,
     status: String,
+    active_tab: ActiveTab,
     recordings: Vec<RecordingEntry>,
+    logs: Vec<RecordingEntry>,
     list_loading: bool,
     transfer: Option<TransferState>,
 }
@@ -93,7 +103,7 @@ fn render_ui(element_id: &str) {
         .padding(16)
         .width_full();
 
-    let title = Element::new(ElementType::P, Some("手表录音导出 (o65m CanopusConnect)"))
+    let title = Element::new(ElementType::P, Some("手表录音与日志导出 (o65m CanopusConnect)"))
         .size(18)
         .margin_bottom(6);
 
@@ -113,6 +123,34 @@ fn render_ui(element_id: &str) {
         .size(13)
         .text_color("#8892A0")
         .margin_bottom(10);
+
+    let mut tab_bar = Element::new(ElementType::Div, None)
+        .flex()
+        .flex_direction(FlexDirection::Row)
+        .margin_bottom(10);
+
+    let rec_tab_label = format!("录音 ({})", guard.recordings.len());
+    let mut rec_tab_btn = Element::new(ElementType::Button, Some(&rec_tab_label))
+        .padding(8)
+        .radius(8)
+        .bg(if guard.active_tab == ActiveTab::Recordings { "#2B5BE8" } else { "#252D3D" })
+        .text_color("#FFFFFF")
+        .margin_right(8)
+        .on(UiEvent::Click, "tab:recordings");
+
+    let log_tab_label = format!("系统日志 ({})", guard.logs.len());
+    let mut log_tab_btn = Element::new(ElementType::Button, Some(&log_tab_label))
+        .padding(8)
+        .radius(8)
+        .bg(if guard.active_tab == ActiveTab::Logs { "#2B5BE8" } else { "#252D3D" })
+        .text_color("#FFFFFF")
+        .on(UiEvent::Click, "tab:logs");
+
+    if guard.transfer.is_some() || guard.list_loading {
+        rec_tab_btn = rec_tab_btn.disabled();
+        log_tab_btn = log_tab_btn.disabled();
+    }
+    tab_bar = tab_bar.child(rec_tab_btn).child(log_tab_btn);
 
     let mut bar = Element::new(ElementType::Div, None)
         .flex()
@@ -180,27 +218,38 @@ fn render_ui(element_id: &str) {
     root = root
         .child(title)
         .child(dev_el)
+        .child(tab_bar)
         .child(bar)
         .child(status_box);
 
-    if guard.recordings.is_empty() {
-        let empty = Element::new(
-            ElementType::P,
-            Some("暂无录音文件（确认手表已启用 rec_export 模块并录有音频）"),
-        )
-        .size(13)
-        .text_color("#8892A0");
+    let items = match guard.active_tab {
+        ActiveTab::Recordings => &guard.recordings,
+        ActiveTab::Logs => &guard.logs,
+    };
+
+    if items.is_empty() {
+        let empty_msg = match guard.active_tab {
+            ActiveTab::Recordings => "暂无录音文件（确认手表已启用 rec_export 模块并录有音频）",
+            ActiveTab::Logs => "暂无系统日志（包含 Crash / 电池 / Canopus 模块日志，需手表 rec_export v1.4.0+）",
+        };
+        let empty = Element::new(ElementType::P, Some(empty_msg))
+            .size(13)
+            .text_color("#8892A0");
         root = root.child(empty);
     } else {
         let busy = guard.transfer.is_some();
-        for (i, rec) in guard.recordings.iter().enumerate() {
+        for (i, rec) in items.iter().enumerate() {
             let rec_title = format_recording_title(&rec.name);
-            let meta = format!(
-                "{} · {} · {} (16kHz Opus)",
-                format_size(rec.size),
-                format_duration(rec.duration_sec, rec.size),
-                rec.name
-            );
+            let meta = if let Some((cat, leaf)) = log_category(&rec.name) {
+                format!("{} · {} · {}", format_size(rec.size), cat.badge(), leaf)
+            } else {
+                format!(
+                    "{} · {} · {} (16kHz Opus)",
+                    format_size(rec.size),
+                    format_duration(rec.duration_sec, rec.size),
+                    rec.name
+                )
+            };
 
             let info_col = Element::new(ElementType::Div, None)
                 .flex()
@@ -224,24 +273,28 @@ fn render_ui(element_id: &str) {
                 .margin_right(6)
                 .on(UiEvent::Click, &format!("export:{i}"));
 
-            let mut del_btn = Element::new(ElementType::Button, Some("删除"))
-                .padding(8)
-                .radius(6)
-                .bg("#6B2737")
-                .text_color("#FFFFFF")
-                .on(UiEvent::Click, &format!("del:{i}"));
-
             if busy {
                 export_btn = export_btn.disabled();
-                del_btn = del_btn.disabled();
             }
 
-            let btn_row = Element::new(ElementType::Div, None)
+            let mut btn_row = Element::new(ElementType::Div, None)
                 .flex()
                 .flex_direction(FlexDirection::Row)
                 .margin_top(6)
-                .child(export_btn)
-                .child(del_btn);
+                .child(export_btn);
+
+            if !is_log_entry(&rec.name) {
+                let mut del_btn = Element::new(ElementType::Button, Some("删除"))
+                    .padding(8)
+                    .radius(6)
+                    .bg("#6B2737")
+                    .text_color("#FFFFFF")
+                    .on(UiEvent::Click, &format!("del:{i}"));
+                if busy {
+                    del_btn = del_btn.disabled();
+                }
+                btn_row = btn_row.child(del_btn);
+            }
 
             let card = Element::new(ElementType::Div, None)
                 .flex()
@@ -280,9 +333,17 @@ async fn ensure_connected_and_refresh() {
         let changed = g.device_addr.as_deref() != Some(dev.addr.as_str()) || !g.listening;
         g.device_addr = Some(dev.addr.clone());
         g.device_name = Some(dev.name.clone());
-        g.recordings.clear();
+        match g.active_tab {
+            ActiveTab::Recordings => {
+                g.recordings.clear();
+                g.status = "正在建立 CanopusConnect 通道并获取录音列表...".to_string();
+            }
+            ActiveTab::Logs => {
+                g.logs.clear();
+                g.status = "正在建立 CanopusConnect 通道并获取系统日志列表...".to_string();
+            }
+        }
         g.list_loading = true;
-        g.status = "正在建立 CanopusConnect 通道并获取录音列表...".to_string();
         changed
     };
     rerender_current();
@@ -311,6 +372,62 @@ async fn ensure_connected_and_refresh() {
     }
 }
 
+async fn switch_tab(tab: ActiveTab) {
+    let action = {
+        let mut g = state().lock().unwrap();
+        if g.transfer.is_some() || g.list_loading || g.active_tab == tab {
+            return;
+        }
+        g.active_tab = tab;
+        if let (Some(addr), true, Some(ver)) = (
+            g.device_addr.clone(),
+            g.listening,
+            g.module_version.clone(),
+        ) {
+            match tab {
+                ActiveTab::Recordings => {
+                    g.recordings.clear();
+                    g.list_loading = true;
+                    g.status = "正在扫描录音列表...".to_string();
+                    Some(Ok((addr, cmd_list(0))))
+                }
+                ActiveTab::Logs => {
+                    if supports_logs(Some(ver.as_str())) {
+                        g.logs.clear();
+                        g.list_loading = true;
+                        g.status = "正在扫描系统日志 (Crash / 电池 / Canopus)...".to_string();
+                        Some(Ok((addr, cmd_list_logs(0))))
+                    } else {
+                        g.logs.clear();
+                        g.status = format!(
+                            "手表 rec_export v{ver} 不支持日志导出，请升级至 v1.4.0+"
+                        );
+                        Some(Err(()))
+                    }
+                }
+            }
+        } else {
+            None
+        }
+    };
+    rerender_current();
+    match action {
+        Some(Ok((addr, cmd))) => {
+            if let Err(err) = send_cmd(&addr, cmd).await {
+                let mut g = state().lock().unwrap();
+                g.list_loading = false;
+                g.status = format!("请求列表失败: {err}");
+                drop(g);
+                rerender_current();
+            }
+        }
+        Some(Err(())) => {}
+        None => {
+            ensure_connected_and_refresh().await;
+        }
+    }
+}
+
 async fn start_export(idx: usize) {
     let (addr, entry, use_burst) = {
         let g = state().lock().unwrap();
@@ -320,7 +437,11 @@ async fn start_export(idx: usize) {
         let Some(addr) = g.device_addr.clone() else {
             return;
         };
-        let Some(entry) = g.recordings.get(idx).cloned() else {
+        let list = match g.active_tab {
+            ActiveTab::Recordings => &g.recordings,
+            ActiveTab::Logs => &g.logs,
+        };
+        let Some(entry) = list.get(idx).cloned() else {
             return;
         };
         let use_burst = supports_getm(g.module_version.as_deref());
@@ -329,10 +450,11 @@ async fn start_export(idx: usize) {
 
     let display_name = format_recording_title(&entry.name);
     let save_name = default_save_filename(&entry.name);
+    let extensions = save_file_extensions(&entry.name);
 
     let session = match dialog::save_file_start(FilterConfig {
         multiple: false,
-        extensions: vec!["opus".to_string()],
+        extensions,
         default_directory: String::new(),
         default_file_name: save_name,
     })
@@ -449,29 +571,65 @@ async fn confirm_and_delete(idx: usize) {
 async fn handle_text_message(device_addr: &str, text: &str) {
     match parse_text_response(text) {
         TextResponse::Pong { version, .. } => {
-            {
+            let next_cmd = {
                 let mut g = state().lock().unwrap();
-                g.module_version = Some(version);
-                g.recordings.clear();
+                g.module_version = Some(version.clone());
+                match g.active_tab {
+                    ActiveTab::Recordings => {
+                        g.recordings.clear();
+                        Some(cmd_list(0))
+                    }
+                    ActiveTab::Logs => {
+                        g.logs.clear();
+                        if supports_logs(Some(version.as_str())) {
+                            Some(cmd_list_logs(0))
+                        } else {
+                            g.list_loading = false;
+                            g.status = format!(
+                                "手表 rec_export v{version} 不支持日志导出，请升级至 v1.4.0+"
+                            );
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(cmd) = next_cmd {
+                let _ = send_cmd(device_addr, cmd).await;
+            } else {
+                rerender_current();
             }
-            let _ = send_cmd(device_addr, cmd_list(0)).await;
         }
         TextResponse::List(page) => {
-            let next_start = {
+            let next_cmd = {
                 let mut g = state().lock().unwrap();
-                g.recordings.extend(page.entries);
-                let loaded = g.recordings.len() as u32;
-                if page.returned > 0 && loaded < page.total {
-                    Some(loaded)
-                } else {
-                    g.list_loading = false;
-                    g.status = format!("已发现 {} 条录音", g.recordings.len());
-                    None
+                match g.active_tab {
+                    ActiveTab::Recordings => {
+                        g.recordings.extend(page.entries);
+                        let loaded = g.recordings.len() as u32;
+                        if page.returned > 0 && loaded < page.total {
+                            Some(cmd_list(loaded))
+                        } else {
+                            g.list_loading = false;
+                            g.status = format!("已发现 {} 条录音", g.recordings.len());
+                            None
+                        }
+                    }
+                    ActiveTab::Logs => {
+                        g.logs.extend(page.entries);
+                        let loaded = g.logs.len() as u32;
+                        if page.returned > 0 && loaded < page.total {
+                            Some(cmd_list_logs(loaded))
+                        } else {
+                            g.list_loading = false;
+                            g.status = format!("已发现 {} 个系统日志文件", g.logs.len());
+                            None
+                        }
+                    }
                 }
             };
             rerender_current();
-            if let Some(start) = next_start {
-                let _ = send_cmd(device_addr, cmd_list(start)).await;
+            if let Some(cmd) = next_cmd {
+                let _ = send_cmd(device_addr, cmd).await;
             }
         }
         TextResponse::OkOpen { size, name } => {
@@ -794,6 +952,10 @@ impl plugin_event::Guest for RecExportPlugin {
     ) -> String {
         if event_id == "refresh" {
             ensure_connected_and_refresh().await;
+        } else if event_id == "tab:recordings" {
+            switch_tab(ActiveTab::Recordings).await;
+        } else if event_id == "tab:logs" {
+            switch_tab(ActiveTab::Logs).await;
         } else if event_id == "cancel-export" {
             cancel_export().await;
         } else if let Some(idx_str) = event_id.strip_prefix("export:") {

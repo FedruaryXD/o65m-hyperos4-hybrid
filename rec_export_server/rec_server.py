@@ -58,6 +58,12 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 SAFE_UPLOAD_RE = re.compile(r"^[A-Za-z0-9._-]{1,95}$")
 SAFE_OPUS_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}\.opus$", re.IGNORECASE)
 DISALLOWED_NAMES = {"flag.bin", "flagtmp.bin"}
+LOG_PREFIX_MAP = {
+    "log_crash_": "crash",
+    "log_power_": "power",
+    "log_canopus_": "canopus",
+}
+LOG_CATEGORIES = ("crash", "power", "canopus")
 
 VIDEO_CONTENT_TYPES = {
     ".mp4": "video/mp4",
@@ -94,6 +100,14 @@ def detect_default_video_dir() -> Path:
     return Path.cwd() / "WatchVideos"
 
 
+def detect_default_log_dir() -> Path:
+    """Use Android Downloads/WatchLogs automatically when running inside Termux."""
+    termux_downloads = Path.home() / "storage" / "downloads"
+    if termux_downloads.is_dir():
+        return termux_downloads / "WatchLogs"
+    return Path.cwd() / "WatchLogs"
+
+
 def detect_lan_ips() -> list[str]:
     ips: list[str] = []
     try:
@@ -115,9 +129,26 @@ def format_size(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
+def normalize_log_upload(raw_name: str) -> tuple[str, str] | None:
+    """Validate virtual log name (log_crash_/log_power_/log_canopus_) -> (category, leaf)."""
+    if not raw_name or raw_name.startswith(".") or "/" in raw_name or "\\" in raw_name or ".." in raw_name:
+        return None
+    if not SAFE_UPLOAD_RE.match(raw_name):
+        return None
+    for prefix, category in LOG_PREFIX_MAP.items():
+        if raw_name.startswith(prefix):
+            leaf = raw_name[len(prefix):]
+            if not leaf or leaf.startswith(".") or ".." in leaf:
+                return None
+            if leaf.lower() in DISALLOWED_NAMES:
+                return None
+            return category, leaf
+    return None
+
+
 def normalize_upload_name(raw_name: str) -> str | None:
     """Validate incoming filename and ensure saved file ends with .opus."""
-    if not raw_name or raw_name.startswith(".") or "/" in raw_name or "\\" in raw_name:
+    if not raw_name or raw_name.startswith(".") or "/" in raw_name or "\\" in raw_name or ".." in raw_name:
         return None
     if raw_name.lower() in DISALLOWED_NAMES:
         return None
@@ -128,6 +159,25 @@ def normalize_upload_name(raw_name: str) -> str | None:
     if "." in raw_name and not raw_name.lower().endswith(".opus"):
         return None
     return raw_name if raw_name.lower().endswith(".opus") else f"{raw_name}.opus"
+
+
+def resolve_upload_target(
+    raw_name: str,
+    out_dir: Path,
+    log_dir: Path,
+) -> tuple[Path, Path, str, bool] | None:
+    """Resolve upload name to (final_path, part_path, display_name, is_log)."""
+    if raw_name.startswith("log_"):
+        log_parsed = normalize_log_upload(raw_name)
+        if log_parsed is None:
+            return None
+        category, leaf = log_parsed
+        cat_dir = log_dir / category
+        return cat_dir / leaf, cat_dir / f".{leaf}.part", f"{category}/{leaf}", True
+    save_name = normalize_upload_name(raw_name)
+    if not save_name:
+        return None
+    return out_dir / save_name, out_dir / f".{save_name}.part", save_name, False
 
 
 def is_safe_opus_name(name: str) -> bool:
@@ -200,8 +250,10 @@ def make_handler(
     out_dir: Path,
     video_dir: Path | None = None,
     allow_lan_proxy: bool = False,
+    log_dir: Path | None = None,
 ):
     resolved_video_dir = video_dir if video_dir is not None else out_dir.parent / "WatchVideos"
+    resolved_log_dir = log_dir if log_dir is not None else out_dir.parent / "WatchLogs"
 
     class RecHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -338,10 +390,11 @@ def make_handler(
             parsed = urlparse(self.path)
             path = parsed.path
             raw_name = unquote(path[len("/upload_status/"):]).strip()
-            save_name = normalize_upload_name(raw_name)
-            if not save_name:
+            resolved = resolve_upload_target(raw_name, out_dir, resolved_log_dir)
+            if resolved is None:
                 self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_FILENAME\n")
                 return
+            final_path, part_path, _disp_name, _is_log = resolved
 
             qs = parse_qs(parsed.query)
             expected_size: int | None = None
@@ -354,9 +407,7 @@ def make_handler(
                 except ValueError:
                     expected_size = None
 
-            out_dir.mkdir(parents=True, exist_ok=True)
-            final_path = out_dir / save_name
-            part_path = out_dir / f".{save_name}.part"
+            final_path.parent.mkdir(parents=True, exist_ok=True)
 
             if final_path.is_file():
                 fsz = final_path.stat().st_size
@@ -386,10 +437,11 @@ def make_handler(
                 return
 
             raw_name = unquote(path[len("/upload/"):]).strip()
-            save_name = normalize_upload_name(raw_name)
-            if not save_name:
+            resolved = resolve_upload_target(raw_name, out_dir, resolved_log_dir)
+            if resolved is None:
                 self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_FILENAME\n")
                 return
+            final_path, part_path, save_name, _is_log = resolved
 
             length_hdr = self.headers.get("Content-Length")
             transfer_enc = (self.headers.get("Transfer-Encoding") or "").lower()
@@ -402,9 +454,7 @@ def make_handler(
                     self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_CONTENT_RANGE\n")
                     return
 
-            out_dir.mkdir(parents=True, exist_ok=True)
-            final_path = out_dir / save_name
-            part_path = out_dir / f".{save_name}.part"
+            final_path.parent.mkdir(parents=True, exist_ok=True)
 
             resume_start = 0
             if cr is not None:
@@ -567,6 +617,43 @@ def make_handler(
                 self._serve_video(raw_name, head_only=False)
                 return
 
+            if path.startswith("/logs/"):
+                rel = unquote(path[len("/logs/"):]).strip()
+                parts = rel.split("/", 1)
+                if len(parts) != 2:
+                    self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_FILENAME\n")
+                    return
+                category, leaf = parts[0], parts[1]
+                if (
+                    category not in LOG_CATEGORIES
+                    or not leaf
+                    or leaf.startswith(".")
+                    or "/" in leaf
+                    or "\\" in leaf
+                    or ".." in leaf
+                    or not SAFE_UPLOAD_RE.match(leaf)
+                ):
+                    self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_FILENAME\n")
+                    return
+                target = resolved_log_dir / category / leaf
+                if not target.is_file():
+                    self._send_text(HTTPStatus.NOT_FOUND, "ERR NOT_FOUND\n")
+                    return
+                size = target.stat().st_size
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(size))
+                self.send_header("Content-Disposition", f'inline; filename="{category}_{leaf}"')
+                self.send_header("Connection", "close")
+                self.end_headers()
+                with target.open("rb") as f:
+                    while True:
+                        buf = f.read(65536)
+                        if not buf:
+                            break
+                        self.wfile.write(buf)
+                return
+
             if path.startswith("/files/"):
                 raw_name = unquote(path[len("/files/"):]).strip()
                 if not is_safe_opus_name(raw_name):
@@ -594,6 +681,7 @@ def make_handler(
             if path == "/" or path == "/index.html":
                 out_dir.mkdir(parents=True, exist_ok=True)
                 resolved_video_dir.mkdir(parents=True, exist_ok=True)
+                resolved_log_dir.mkdir(parents=True, exist_ok=True)
                 files = sorted(
                     [p for p in out_dir.iterdir() if p.is_file() and is_safe_opus_name(p.name)],
                     key=lambda p: p.stat().st_mtime,
@@ -649,6 +737,35 @@ def make_handler(
                     else "\n".join(vid_rows)
                 )
 
+                log_entries: list[tuple[str, Path]] = []
+                for cat in LOG_CATEGORIES:
+                    cdir = resolved_log_dir / cat
+                    if cdir.is_dir():
+                        for p in cdir.iterdir():
+                            if p.is_file() and not p.name.startswith("."):
+                                log_entries.append((cat, p))
+                log_entries.sort(key=lambda item: item[1].stat().st_mtime, reverse=True)
+                log_rows = []
+                for cat, p in log_entries:
+                    st = p.stat()
+                    mtime = dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+                    safe_disp = html.escape(f"[{cat}] {p.name}")
+                    safe_url = f"/logs/{quote(cat)}/{quote(p.name)}"
+                    dl_name = html.escape(f"{cat}_{p.name}")
+                    log_rows.append(
+                        f'<div class="card">'
+                        f'<div class="meta"><strong>{safe_disp}</strong>'
+                        f'<span>{format_size(st.st_size)} · {mtime}</span></div>'
+                        f'<div class="actions"><a class="btn" href="{safe_url}" download="{dl_name}">查看 / 下载日志</a></div>'
+                        f'</div>'
+                    )
+                empty_log_html = (
+                    '<div class="empty">还没有收到系统日志。<br>'
+                    '请在手表打开 <strong>Canopus Manager → 录音与日志导出 → 一键高速导出系统日志</strong>。</div>'
+                    if not log_rows
+                    else "\n".join(log_rows)
+                )
+
                 page = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -685,6 +802,9 @@ def make_handler(
   <h2>二、明文高速视频源（共 {len(vids)} 个）</h2>
   <div class="sub">视频目录：{html.escape(str(resolved_video_dir))} · 支持 Range 断点续传与零 TLS 边下边播</div>
   {empty_vid_html}
+  <h2>三、已接收系统日志（共 {len(log_entries)} 个）</h2>
+  <div class="sub">日志目录：{html.escape(str(resolved_log_dir))} · 按 crash / power / canopus 分类保存</div>
+  {empty_log_html}
 </div>
 </body>
 </html>
@@ -714,6 +834,11 @@ def main() -> int:
         help="Directory of local .mp4/.m3u8 videos served over plain HTTP /videos/ (auto-detects Termux WatchVideos or ./WatchVideos)",
     )
     parser.add_argument(
+        "--log-dir",
+        default="",
+        help="Output directory for exported watch logs (auto-detects Termux WatchLogs or ./WatchLogs)",
+    )
+    parser.add_argument(
         "--allow-lan-proxy",
         action="store_true",
         help="Allow LAN clients (not only 127.0.0.1) to use /proxy TLS-offload endpoint",
@@ -722,12 +847,14 @@ def main() -> int:
 
     out_dir = Path(args.dir).expanduser().resolve() if args.dir else detect_default_output_dir()
     video_dir = Path(args.video_dir).expanduser().resolve() if args.video_dir else detect_default_video_dir()
+    log_dir = Path(args.log_dir).expanduser().resolve() if args.log_dir else detect_default_log_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
     video_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
 
     server = ThreadingHTTPServer(
         (args.host, args.port),
-        make_handler(out_dir, video_dir=video_dir, allow_lan_proxy=args.allow_lan_proxy),
+        make_handler(out_dir, video_dir=video_dir, allow_lan_proxy=args.allow_lan_proxy, log_dir=log_dir),
     )
     lan_ips = detect_lan_ips()
 
@@ -736,6 +863,7 @@ def main() -> int:
     print("=" * 64)
     print(f"  录音保存目录 : {out_dir}")
     print(f"  视频托管目录 : {video_dir}")
+    print(f"  日志保存目录 : {log_dir}")
     print(f"  监听端口     : {args.host}:{args.port}")
     print(f"  手机 Termux  : http://127.0.0.1:{args.port}  (手表默认地址，零 TLS 开销)")
     print(f"  视频直链前缀 : http://127.0.0.1:{args.port}/videos/<文件名>.mp4")

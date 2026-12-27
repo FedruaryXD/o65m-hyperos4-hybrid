@@ -34,9 +34,17 @@
 #include <stdint.h>
 
 #define REC_MODULE_ID        "rec_export"
-#define REC_MODULE_VERSION   "1.3.0"
+#define REC_MODULE_VERSION   "1.4.0"
 #define REC_PROBE_TMP_PATH   "/data/canopus/rec_probe.tmp"
 #define REC_DIR_PATH         "/data/app/recorder"
+#define LOG_CRASH_DIR        "/data/log"
+#define LOG_POWER_DIR        "/data/log/power"
+#define LOG_CANOPUS_DIR      "/data/canopus"
+#define LOG_AUDIO_PROBE_PATH "/data/audio_probe.log"
+#define LOG_PFX_CRASH        "log_crash_"
+#define LOG_PFX_POWER        "log_power_"
+#define LOG_PFX_CANOPUS      "log_canopus_"
+#define NUTTX_DTYPE_DIR      4u
 #define REC_URL_CFG_FILE     "server_url.txt"
 #define REC_FAIL_LIST_FILE   "failed_list.txt"
 #define REC_DEFAULT_URL      "http://127.0.0.1:8768"
@@ -108,6 +116,7 @@
 #define EV_RESET_URL         403u
 #define EV_OPEN_IP_EDITOR    404u
 #define EV_PUSH_FAILED       405u
+#define EV_PUSH_LOGS         406u
 #define EV_IP_CYCLE_SUBNET   410u
 #define EV_IP_NEXT_OCT       411u
 #define EV_IP_ADD_100        412u
@@ -182,8 +191,13 @@ struct rec_state {
     /* Cached directory scan summary for UI */
     uint32_t scan_count;
     uint32_t scan_total_bytes;
+    uint32_t scan_log_count;
+    uint32_t scan_log_bytes;
     char     ui_files_buf[96];
+    char     ui_logs_buf[96];
     char     ui_stat_buf[128];
+    char     log_vname_buf[REC_NAME_MAX];
+    char     log_path_buf[REC_PATH_MAX];
 
     /* High-speed bt-net HTTP push state */
     char             server_url[REC_URL_MAX];
@@ -272,6 +286,35 @@ static int rec_starts_with(const char *s, const char *prefix)
             return 0;
         }
         i++;
+    }
+    return 1;
+}
+
+static int rec_ends_with(const char *s, const char *suffix)
+{
+    uint32_t slen;
+    uint32_t suflen;
+    uint32_t i;
+    if (s == 0 || suffix == 0) {
+        return 0;
+    }
+    slen = rec_strlen(s);
+    suflen = rec_strlen(suffix);
+    if (suflen > slen) {
+        return 0;
+    }
+    for (i = 0u; i < suflen; i++) {
+        char a = s[slen - suflen + i];
+        char b = suffix[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = (char)(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = (char)(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return 0;
+        }
     }
     return 1;
 }
@@ -532,6 +575,8 @@ static void rec_ensure_init(const struct canopus_context_v1 *ctx)
         g_rec.ui_retry_sub[0] = '\0';
         g_rec.scan_count = 0u;
         g_rec.scan_total_bytes = 0u;
+        g_rec.scan_log_count = 0u;
+        g_rec.scan_log_bytes = 0u;
         g_rec.ui_open = 0u;
         g_rec.ui_ctx = 0;
         rec_copy_str(g_rec.server_url, REC_URL_MAX, REC_DEFAULT_URL);
@@ -589,6 +634,9 @@ static int rec_is_safe_name(const char *name, int allow_flag_bin)
         if (c == '/' || c == '\\' || c == ' ' || c == '\r' || c == '\n' || c == '\t') {
             return 0;
         }
+        if (c == '.' && name[i + 1u] == '.') {
+            return 0;
+        }
         if (i + 1u >= REC_NAME_MAX) {
             return 0;
         }
@@ -603,9 +651,73 @@ static int rec_is_safe_name(const char *name, int allow_flag_bin)
     return 1;
 }
 
+static int rec_is_log_name(const char *name)
+{
+    if (name == 0) {
+        return 0;
+    }
+    if (rec_starts_with(name, LOG_PFX_CRASH) && name[10] != '\0') {
+        return 1;
+    }
+    if (rec_starts_with(name, LOG_PFX_POWER) && name[10] != '\0') {
+        return 1;
+    }
+    if (rec_starts_with(name, LOG_PFX_CANOPUS) && name[12] != '\0') {
+        return 1;
+    }
+    return 0;
+}
+
+static int rec_is_canopus_log_leaf(const char *leaf)
+{
+    if (!rec_is_safe_name(leaf, 0)) {
+        return 0;
+    }
+    if (rec_streq(leaf, "rec_probe.tmp")) {
+        return 0;
+    }
+    return rec_ends_with(leaf, ".log") ||
+           rec_ends_with(leaf, ".txt") ||
+           rec_ends_with(leaf, ".dirty");
+}
+
 static int rec_build_path(char *out, uint32_t cap, const char *name)
 {
     uint32_t pos = 0u;
+    if (rec_starts_with(name, LOG_PFX_CRASH) && name[10] != '\0') {
+        const char *leaf = name + 10u;
+        if (!rec_is_safe_name(leaf, 0)) {
+            return 0;
+        }
+        pos = rec_append_str(out, pos, cap, LOG_CRASH_DIR);
+        pos = rec_append_str(out, pos, cap, "/");
+        pos = rec_append_str(out, pos, cap, leaf);
+        return pos + 1u < cap;
+    }
+    if (rec_starts_with(name, LOG_PFX_POWER) && name[10] != '\0') {
+        const char *leaf = name + 10u;
+        if (!rec_is_safe_name(leaf, 0)) {
+            return 0;
+        }
+        pos = rec_append_str(out, pos, cap, LOG_POWER_DIR);
+        pos = rec_append_str(out, pos, cap, "/");
+        pos = rec_append_str(out, pos, cap, leaf);
+        return pos + 1u < cap;
+    }
+    if (rec_starts_with(name, LOG_PFX_CANOPUS) && name[12] != '\0') {
+        const char *leaf = name + 12u;
+        if (!rec_is_canopus_log_leaf(leaf)) {
+            return 0;
+        }
+        if (rec_streq(leaf, "audio_probe.log")) {
+            pos = rec_append_str(out, pos, cap, LOG_AUDIO_PROBE_PATH);
+            return pos + 1u < cap;
+        }
+        pos = rec_append_str(out, pos, cap, LOG_CANOPUS_DIR);
+        pos = rec_append_str(out, pos, cap, "/");
+        pos = rec_append_str(out, pos, cap, leaf);
+        return pos + 1u < cap;
+    }
     pos = rec_append_str(out, pos, cap, REC_DIR_PATH);
     pos = rec_append_str(out, pos, cap, "/");
     pos = rec_append_str(out, pos, cap, name);
@@ -763,12 +875,93 @@ static void rec_load_failed_list(const struct canopus_context_v1 *ctx)
     }
 }
 
+typedef void (*rec_log_enum_cb_t)(const char *vname, uint32_t size, void *ud);
+
+static void rec_enum_log_dir(const char *dir_path,
+                             const char *vprefix,
+                             int canopus_filter,
+                             rec_log_enum_cb_t cb,
+                             void *ud)
+{
+    void *dirp;
+    struct o65m_dirent *de;
+
+    dirp = vfs_opendir(dir_path);
+    if (dirp == 0) {
+        return;
+    }
+    while ((de = vfs_readdir(dirp)) != 0) {
+        const char *leaf = de->d_name;
+        uint32_t vpos = 0u;
+        uint32_t ppos = 0u;
+        uint32_t sz;
+        if (de->d_type == NUTTX_DTYPE_DIR) {
+            continue;
+        }
+        if (!rec_is_safe_name(leaf, 0)) {
+            continue;
+        }
+        if (canopus_filter) {
+            if (!rec_is_canopus_log_leaf(leaf)) {
+                continue;
+            }
+        } else if (rec_streq(leaf, "power")) {
+            continue;
+        }
+        if (rec_strlen(vprefix) + rec_strlen(leaf) + 1u >= REC_NAME_MAX) {
+            continue;
+        }
+        g_rec.log_path_buf[0] = '\0';
+        ppos = rec_append_str(g_rec.log_path_buf, ppos, REC_PATH_MAX, dir_path);
+        ppos = rec_append_str(g_rec.log_path_buf, ppos, REC_PATH_MAX, "/");
+        ppos = rec_append_str(g_rec.log_path_buf, ppos, REC_PATH_MAX, leaf);
+        if (ppos + 1u >= REC_PATH_MAX) {
+            continue;
+        }
+        sz = rec_file_size(g_rec.log_path_buf);
+        if (sz == 0u) {
+            continue;
+        }
+        g_rec.log_vname_buf[0] = '\0';
+        vpos = rec_append_str(g_rec.log_vname_buf, vpos, REC_NAME_MAX, vprefix);
+        (void)rec_append_str(g_rec.log_vname_buf, vpos, REC_NAME_MAX, leaf);
+        cb(g_rec.log_vname_buf, sz, ud);
+    }
+    (void)vfs_closedir(dirp);
+}
+
+static void rec_enum_all_logs(rec_log_enum_cb_t cb, void *ud)
+{
+    uint32_t probe_sz;
+    rec_enum_log_dir(LOG_CRASH_DIR, LOG_PFX_CRASH, 0, cb, ud);
+    rec_enum_log_dir(LOG_POWER_DIR, LOG_PFX_POWER, 0, cb, ud);
+    rec_enum_log_dir(LOG_CANOPUS_DIR, LOG_PFX_CANOPUS, 1, cb, ud);
+    probe_sz = rec_file_size(LOG_AUDIO_PROBE_PATH);
+    if (probe_sz > 0u) {
+        cb("log_canopus_audio_probe.log", probe_sz, ud);
+    }
+}
+
+struct rec_log_scan_acc {
+    uint32_t count;
+    uint32_t bytes;
+};
+
+static void rec_log_scan_cb(const char *vname, uint32_t size, void *ud)
+{
+    struct rec_log_scan_acc *acc = (struct rec_log_scan_acc *)ud;
+    (void)vname;
+    acc->count++;
+    acc->bytes += size;
+}
+
 static void rec_scan_summary(void)
 {
     void *dirp;
     struct o65m_dirent *de;
     uint32_t count = 0u;
     uint32_t bytes = 0u;
+    struct rec_log_scan_acc lacc;
 
     dirp = vfs_opendir(REC_DIR_PATH);
     if (dirp != 0) {
@@ -786,6 +979,12 @@ static void rec_scan_summary(void)
     }
     g_rec.scan_count = count;
     g_rec.scan_total_bytes = bytes;
+
+    lacc.count = 0u;
+    lacc.bytes = 0u;
+    rec_enum_all_logs(rec_log_scan_cb, &lacc);
+    g_rec.scan_log_count = lacc.count;
+    g_rec.scan_log_bytes = lacc.bytes;
 }
 
 /*
@@ -1313,6 +1512,53 @@ static int rec_begin_push_all(const char *override_url)
     return (int)count;
 }
 
+struct rec_log_queue_acc {
+    uint32_t count;
+};
+
+static void rec_log_queue_cb(const char *vname, uint32_t size, void *ud)
+{
+    struct rec_log_queue_acc *acc = (struct rec_log_queue_acc *)ud;
+    (void)size;
+    if (acc->count < REC_PUSH_QUEUE_MAX) {
+        rec_copy_str(g_rec.push_queue[acc->count], REC_NAME_MAX, vname);
+        acc->count++;
+    }
+}
+
+static int rec_begin_push_logs(const char *override_url)
+{
+    struct rec_log_queue_acc acc;
+
+    if (g_rec.push_state == REC_PUSH_RUNNING || g_rec.curl_pid > 0) {
+        return -1; /* BUSY */
+    }
+    if (override_url != 0 && override_url[0] != '\0') {
+        rec_normalize_url(g_rec.push_base_url, REC_URL_MAX, override_url);
+        if (!rec_is_valid_url(g_rec.push_base_url)) {
+            return -4; /* BAD_URL */
+        }
+    } else {
+        rec_copy_str(g_rec.push_base_url, REC_URL_MAX, g_rec.server_url);
+    }
+
+    acc.count = 0u;
+    rec_enum_all_logs(rec_log_queue_cb, &acc);
+    if (acc.count == 0u) {
+        return 0; /* EMPTY */
+    }
+
+    g_rec.push_total = acc.count;
+    g_rec.push_index = 0u;
+    g_rec.push_ok = 0u;
+    g_rec.push_fail = 0u;
+    g_rec.push_skipped = 0u;
+    g_rec.cur_resume_off = 0u;
+    g_rec.push_phase = REC_PHASE_NONE;
+    rec_start_next_push();
+    return (int)acc.count;
+}
+
 static int rec_begin_push_failed(const char *override_url)
 {
     uint32_t i;
@@ -1524,6 +1770,56 @@ static void rec_handle_list(const struct canopus_context_v1 *ctx, uint32_t start
     rec_send_text(ctx, g_rec.text_buf);
 }
 
+struct rec_log_list_acc {
+    uint32_t start;
+    uint32_t total;
+    uint32_t returned;
+    uint32_t lpos;
+};
+
+static void rec_log_list_cb(const char *vname, uint32_t sz, void *ud)
+{
+    struct rec_log_list_acc *acc = (struct rec_log_list_acc *)ud;
+    if (acc->total >= acc->start && acc->returned < 8u) {
+        uint32_t est_len = rec_strlen(vname) + 32u;
+        if (acc->lpos + est_len < REC_LINES_BUF_MAX) {
+            acc->lpos = rec_append_str(g_rec.lines_buf, acc->lpos, REC_LINES_BUF_MAX, "\n");
+            acc->lpos = rec_append_u32(g_rec.lines_buf, acc->lpos, REC_LINES_BUF_MAX, acc->total);
+            acc->lpos = rec_append_str(g_rec.lines_buf, acc->lpos, REC_LINES_BUF_MAX, " ");
+            acc->lpos = rec_append_u32(g_rec.lines_buf, acc->lpos, REC_LINES_BUF_MAX, sz);
+            acc->lpos = rec_append_str(g_rec.lines_buf, acc->lpos, REC_LINES_BUF_MAX, " 0 ");
+            acc->lpos = rec_append_str(g_rec.lines_buf, acc->lpos, REC_LINES_BUF_MAX, vname);
+            acc->returned++;
+        }
+    }
+    acc->total++;
+}
+
+static void rec_handle_list_logs(const struct canopus_context_v1 *ctx, uint32_t start)
+{
+    struct rec_log_list_acc acc;
+    uint32_t hpos = 0u;
+
+    rec_pump_stop(ctx);
+    g_rec.lines_buf[0] = '\0';
+    acc.start = start;
+    acc.total = 0u;
+    acc.returned = 0u;
+    acc.lpos = 0u;
+    rec_enum_all_logs(rec_log_list_cb, &acc);
+
+    g_rec.text_buf[0] = '\0';
+    hpos = rec_append_str(g_rec.text_buf, hpos, REC_TEXT_RESP_MAX, "LIST ");
+    hpos = rec_append_u32(g_rec.text_buf, hpos, REC_TEXT_RESP_MAX, acc.total);
+    hpos = rec_append_str(g_rec.text_buf, hpos, REC_TEXT_RESP_MAX, " ");
+    hpos = rec_append_u32(g_rec.text_buf, hpos, REC_TEXT_RESP_MAX, start);
+    hpos = rec_append_str(g_rec.text_buf, hpos, REC_TEXT_RESP_MAX, " ");
+    hpos = rec_append_u32(g_rec.text_buf, hpos, REC_TEXT_RESP_MAX, acc.returned);
+    hpos = rec_append_str(g_rec.text_buf, hpos, REC_TEXT_RESP_MAX, g_rec.lines_buf);
+    (void)hpos;
+    rec_send_text(ctx, g_rec.text_buf);
+}
+
 static void rec_handle_open(const struct canopus_context_v1 *ctx, const char *name)
 {
     int fd;
@@ -1647,6 +1943,10 @@ static void rec_handle_del(const struct canopus_context_v1 *ctx, const char *nam
 {
     uint32_t pos = 0u;
 
+    if (rec_is_log_name(name)) {
+        rec_send_text(ctx, "ERR READ_ONLY");
+        return;
+    }
     if (!rec_is_safe_name(name, 0)) {
         rec_send_text(ctx, "ERR BAD_NAME");
         return;
@@ -1735,6 +2035,10 @@ static void rec_on_connect_msg(const struct canopus_context_v1 *ctx,
 
     if (rec_streq(g_rec.cmd_buf, "PING")) {
         rec_send_text(ctx, "PONG " REC_MODULE_ID " " REC_MODULE_VERSION);
+    } else if (rec_streq(g_rec.cmd_buf, "LIST_LOGS")) {
+        rec_handle_list_logs(ctx, 0u);
+    } else if (rec_starts_with(g_rec.cmd_buf, "LIST_LOGS ")) {
+        rec_handle_list_logs(ctx, rec_parse_u32(g_rec.cmd_buf + 10u, 0));
     } else if (rec_streq(g_rec.cmd_buf, "LIST")) {
         rec_handle_list(ctx, 0u);
     } else if (rec_starts_with(g_rec.cmd_buf, "LIST ")) {
@@ -1824,6 +2128,32 @@ static void rec_on_connect_msg(const struct canopus_context_v1 *ctx,
             rec_refresh_ui_if_open();
         } else if (rc == 0) {
             rec_send_text(ctx, "ERR NO_FAILED");
+        } else if (rc == -1) {
+            rec_send_text(ctx, "ERR BUSY");
+        } else if (rc == -4) {
+            rec_send_text(ctx, "ERR BAD_URL");
+        } else {
+            rec_send_text(ctx, "ERR PUSH_FAIL");
+        }
+    } else if (rec_streq(g_rec.cmd_buf, "PUSH_LOGS") || rec_starts_with(g_rec.cmd_buf, "PUSH_LOGS ")) {
+        const char *url = 0;
+        int rc;
+        if (rec_starts_with(g_rec.cmd_buf, "PUSH_LOGS ")) {
+            url = g_rec.cmd_buf + 10u;
+            while (*url == ' ') {
+                url++;
+            }
+        }
+        rc = rec_begin_push_logs(url);
+        if (rc > 0) {
+            uint32_t pos = 0u;
+            g_rec.text_buf[0] = '\0';
+            pos = rec_append_str(g_rec.text_buf, pos, REC_TEXT_RESP_MAX, "OK PUSH_START ");
+            (void)rec_append_u32(g_rec.text_buf, pos, REC_TEXT_RESP_MAX, (uint32_t)rc);
+            rec_send_text(ctx, g_rec.text_buf);
+            rec_refresh_ui_if_open();
+        } else if (rc == 0) {
+            rec_send_text(ctx, "ERR EMPTY");
         } else if (rc == -1) {
             rec_send_text(ctx, "ERR BUSY");
         } else if (rc == -4) {
@@ -2208,6 +2538,7 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
     struct canopus_ui_tree_v1 *tree = 0;
     uint32_t pos;
     uint32_t can_push;
+    uint32_t can_push_logs;
     uint32_t can_retry;
     int32_t rc;
 
@@ -2297,7 +2628,37 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
                              "就绪 · 支持 bt-net 高速导出");
     }
 
+    /* Format system logs summary */
+    g_rec.ui_logs_buf[0] = '\0';
+    if (g_rec.scan_log_count == 0u) {
+        (void)rec_append_str(g_rec.ui_logs_buf, 0u, (uint32_t)sizeof(g_rec.ui_logs_buf),
+                             "暂无系统日志");
+    } else {
+        uint32_t lkb = (g_rec.scan_log_bytes + 1023u) / 1024u;
+        pos = rec_append_u32(g_rec.ui_logs_buf, 0u, (uint32_t)sizeof(g_rec.ui_logs_buf),
+                             g_rec.scan_log_count);
+        pos = rec_append_str(g_rec.ui_logs_buf, pos, (uint32_t)sizeof(g_rec.ui_logs_buf),
+                             " 个文件 (");
+        if (lkb >= 1024u) {
+            uint32_t lmb10 = (lkb * 10u) / 1024u;
+            pos = rec_append_u32(g_rec.ui_logs_buf, pos, (uint32_t)sizeof(g_rec.ui_logs_buf),
+                                 lmb10 / 10u);
+            pos = rec_append_str(g_rec.ui_logs_buf, pos, (uint32_t)sizeof(g_rec.ui_logs_buf),
+                                 ".");
+            pos = rec_append_u32(g_rec.ui_logs_buf, pos, (uint32_t)sizeof(g_rec.ui_logs_buf),
+                                 lmb10 % 10u);
+            (void)rec_append_str(g_rec.ui_logs_buf, pos, (uint32_t)sizeof(g_rec.ui_logs_buf),
+                                 " MB)");
+        } else {
+            pos = rec_append_u32(g_rec.ui_logs_buf, pos, (uint32_t)sizeof(g_rec.ui_logs_buf),
+                                 lkb);
+            (void)rec_append_str(g_rec.ui_logs_buf, pos, (uint32_t)sizeof(g_rec.ui_logs_buf),
+                                 " KB)");
+        }
+    }
+
     can_push = (g_rec.push_state != REC_PUSH_RUNNING && g_rec.scan_count > 0u) ? 1u : 0u;
+    can_push_logs = (g_rec.push_state != REC_PUSH_RUNNING && g_rec.scan_log_count > 0u) ? 1u : 0u;
     can_retry = (g_rec.push_state != REC_PUSH_RUNNING && g_rec.fail_count > 0u) ? 1u : 0u;
 
     g_rec.ui_retry_sub[0] = '\0';
@@ -2315,13 +2676,13 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
 
     {
         struct canopus_ui_navigation_page_props_v1 page = {
-            sizeof(page), "录音导出", rec_strlen("录音导出")
+            sizeof(page), "录音与日志导出", rec_strlen("录音与日志导出")
         };
         rc = ctx->ui->navigation_page(tree, 1u, &page);
     }
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_section_props_v1 sec = {
-            sizeof(sec), "bt-net 高速导出 v1.3", rec_strlen("bt-net 高速导出 v1.3")
+            sizeof(sec), "bt-net 高速导出 v1.4", rec_strlen("bt-net 高速导出 v1.4")
         };
         rc = ctx->ui->section(tree, 10u, &sec);
     }
@@ -2331,6 +2692,13 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
             g_rec.ui_files_buf, rec_strlen(g_rec.ui_files_buf)
         };
         rc = ctx->ui->status_row(tree, 11u, &st1);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_status_row_props_v1 st_log = {
+            sizeof(st_log), "系统日志", rec_strlen("系统日志"),
+            g_rec.ui_logs_buf, rec_strlen(g_rec.ui_logs_buf)
+        };
+        rc = ctx->ui->status_row(tree, 19u, &st_log);
     }
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_status_row_props_v1 st2 = {
@@ -2357,6 +2725,16 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
         rc = ctx->ui->action_row(tree, 14u, &act1);
     }
     if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_action_row_props_v1 act_logs = {
+            sizeof(act_logs),
+            "一键高速导出系统日志", rec_strlen("一键高速导出系统日志"),
+            "Crash / 电池 / Canopus 模块日志 (~100KB/s)",
+            rec_strlen("Crash / 电池 / Canopus 模块日志 (~100KB/s)"),
+            EV_PUSH_LOGS, can_push_logs
+        };
+        rc = ctx->ui->action_row(tree, 20u, &act_logs);
+    }
+    if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_action_row_props_v1 act_retry = {
             sizeof(act_retry),
             "仅导出失败的录音", rec_strlen("仅导出失败的录音"),
@@ -2368,9 +2746,9 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_action_row_props_v1 act2 = {
             sizeof(act2),
-            "刷新录音列表", rec_strlen("刷新录音列表"),
-            "重新扫描 /data/app/recorder",
-            rec_strlen("重新扫描 /data/app/recorder"),
+            "刷新录音与日志列表", rec_strlen("刷新录音与日志列表"),
+            "重新扫描录音与 Crash/电池/Canopus 日志",
+            rec_strlen("重新扫描录音与 Crash/电池/Canopus 日志"),
             EV_REFRESH_LIST, 1u
         };
         rc = ctx->ui->action_row(tree, 15u, &act2);
@@ -2439,6 +2817,9 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
     if (event->event_id == EV_PUSH_ALL) {
         rec_scan_summary();
         (void)rec_begin_push_all(0);
+    } else if (event->event_id == EV_PUSH_LOGS) {
+        rec_scan_summary();
+        (void)rec_begin_push_logs(0);
     } else if (event->event_id == EV_PUSH_FAILED) {
         rec_scan_summary();
         (void)rec_begin_push_failed(0);
@@ -2499,7 +2880,7 @@ static void ui_on_close(const struct canopus_context_v1 *ctx, void *user_data)
 
 static const struct canopus_ui_entry_v1 s_ui_entry = {
     sizeof(struct canopus_ui_entry_v1),
-    "录音导出",
+    "录音与日志导出",
     ui_on_open,
     ui_on_event,
     ui_on_back,
