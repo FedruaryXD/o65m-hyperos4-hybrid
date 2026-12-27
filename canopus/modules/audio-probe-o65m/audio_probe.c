@@ -20,7 +20,7 @@
 #include "canopus_veneer.h"
 
 #define PROBE_MODULE_ID      "audio_probe"
-#define PROBE_MODULE_VERSION "1.0.2"
+#define PROBE_MODULE_VERSION "1.0.3"
 
 #define NUTTX_O_RDONLY 0x0001
 #define NUTTX_O_WRONLY 0x0002
@@ -130,6 +130,7 @@ static struct {
     uint8_t  wl_held;
     uint8_t  paused;
     uint8_t  stream_idx; /* 0=Music, 1=Alarm, 2=Ring, 3=Notification, 4=TTS */
+    uint8_t  mp_stream_idx;
     uint8_t  vol_pct; /* 0..100 => 0%..100% (1% stepless granularity) */
     int      vol_set_rc;
     int      vol_get_rc;
@@ -137,12 +138,13 @@ static struct {
     volatile int last_event;
     volatile int last_ret;
     volatile uint32_t ev_count;
+    uint32_t play_count;
     int      last_rc;
     uint32_t last_pos_ms;
     uint32_t last_dur_ms;
     char     active_path[64];
 } s_probe = {
-    0, 0, 0u, 0u, 0u, 80u, 0, 0, -1, 0, 0, 0u, 0, 0u, 0u, ""
+    0, 0, 0u, 0u, 0u, 0xffu, 80u, 0, 0, -1, 0, 0, 0u, 0u, 0, 0u, 0u, ""
 };
 
 /*
@@ -368,44 +370,89 @@ static void stop_and_close(void)
 {
     if (s_probe.mp != 0) {
         fn_mp_simple_t fn_stop = (fn_mp_simple_t)(uintptr_t)FW_MP_STOP;
+        fn_mp_simple_t fn_reset = (fn_mp_simple_t)(uintptr_t)FW_MP_RESET;
+        fn_mp_set_ev_cb_t fn_cb = (fn_mp_set_ev_cb_t)(uintptr_t)FW_MP_SET_EV_CB;
         fn_mp_close_t fn_close = (fn_mp_close_t)(uintptr_t)FW_MP_CLOSE;
         (void)fn_stop(s_probe.mp);
+        (void)fn_reset(s_probe.mp);
+        (void)fn_cb(s_probe.mp, 0, 0);
         (void)fn_close(s_probe.mp, 0);
         s_probe.mp = 0;
     }
+    s_probe.mp_stream_idx = 0xffu;
     s_probe.paused = 0u;
     s_probe.last_pos_ms = 0u;
     s_probe.last_dur_ms = 0u;
     release_wakelock();
 }
 
-static int start_file(const char *path)
+static int ensure_player_ready(void)
 {
     fn_mp_open_t fn_open = (fn_mp_open_t)(uintptr_t)FW_MP_OPEN;
     fn_mp_set_ev_cb_t fn_cb = (fn_mp_set_ev_cb_t)(uintptr_t)FW_MP_SET_EV_CB;
+    fn_mp_simple_t fn_stop = (fn_mp_simple_t)(uintptr_t)FW_MP_STOP;
+    fn_mp_simple_t fn_reset = (fn_mp_simple_t)(uintptr_t)FW_MP_RESET;
+    uint8_t want_idx = (uint8_t)(s_probe.stream_idx % STREAM_COUNT);
+
+    /* Reuse existing mediad session on same stream via stop()+reset() to avoid
+     * leaking sockets / event listeners across repeated open()/close() cycles. */
+    if (s_probe.mp != 0 && s_probe.mp_stream_idx == want_idx) {
+        if (s_probe.last_event != 4 && s_probe.last_event != 6) {
+            (void)fn_stop(s_probe.mp);
+        }
+        if (fn_reset(s_probe.mp) == 0) {
+            s_probe.paused = 0u;
+            s_probe.last_pos_ms = 0u;
+            s_probe.last_dur_ms = 0u;
+            return 0;
+        }
+        /* Reset failed: tear down and reopen fresh */
+        stop_and_close();
+    } else if (s_probe.mp != 0) {
+        stop_and_close();
+    }
+
+    s_probe.mp = fn_open(k_streams[want_idx]);
+    if (s_probe.mp == 0) {
+        return -10;
+    }
+    s_probe.mp_stream_idx = want_idx;
+    (void)fn_cb(s_probe.mp, &s_probe, on_media_event);
+    return 0;
+}
+
+static int start_file(const char *path)
+{
     fn_mp_prepare_t fn_prep = (fn_mp_prepare_t)(uintptr_t)FW_MP_PREPARE;
     fn_mp_simple_t fn_start = (fn_mp_simple_t)(uintptr_t)FW_MP_START;
+    fn_mp_simple_t fn_reset = (fn_mp_simple_t)(uintptr_t)FW_MP_RESET;
     int rc;
 
-    stop_and_close();
     hold_wakelock();
+    rc = ensure_player_ready();
+    if (rc < 0) {
+        release_wakelock();
+        s_probe.last_rc = rc;
+        return rc;
+    }
 
     s_probe.last_event = 0;
     s_probe.last_ret = 0;
-    s_probe.mp = fn_open(k_streams[s_probe.stream_idx % STREAM_COUNT]);
-    if (s_probe.mp == 0) {
-        release_wakelock();
-        s_probe.last_rc = -10;
-        return -10;
-    }
-
-    (void)fn_cb(s_probe.mp, &s_probe, on_media_event);
-
     rc = fn_prep(s_probe.mp, path, 0);
     if (rc < 0) {
-        s_probe.last_rc = rc;
+        /* Retry once on a fresh handle in case mediad recycled the session */
         stop_and_close();
-        return rc;
+        hold_wakelock();
+        rc = ensure_player_ready();
+        if (rc == 0) {
+            rc = fn_prep(s_probe.mp, path, 0);
+        }
+        if (rc < 0) {
+            s_probe.last_rc = rc;
+            if (s_probe.mp != 0) (void)fn_reset(s_probe.mp);
+            release_wakelock();
+            return rc;
+        }
     }
 
     /* Apply volume AFTER prepare() so VolMedia1 filter is initialized */
@@ -414,11 +461,13 @@ static int start_file(const char *path)
     rc = fn_start(s_probe.mp);
     s_probe.last_rc = rc;
     if (rc < 0) {
-        stop_and_close();
+        (void)fn_reset(s_probe.mp);
+        release_wakelock();
         return rc;
     }
 
     s_probe.paused = 0u;
+    s_probe.play_count++;
     (void)append_str(s_probe.active_path, 0u, sizeof(s_probe.active_path), path);
     return 0;
 }
@@ -505,8 +554,8 @@ static int32_t render(const struct canopus_context_v1 *ctx, struct canopus_ui_co
     p = append_str(state_buf, p, sizeof(state_buf), event_name(s_probe.last_event));
     p = append_str(state_buf, p, sizeof(state_buf), " rc=");
     p = append_i32(state_buf, p, sizeof(state_buf), s_probe.last_rc);
-    p = append_str(state_buf, p, sizeof(state_buf), " ev=");
-    p = append_i32(state_buf, p, sizeof(state_buf), (int32_t)s_probe.ev_count);
+    p = append_str(state_buf, p, sizeof(state_buf), " #");
+    p = append_i32(state_buf, p, sizeof(state_buf), (int32_t)s_probe.play_count);
     p = append_str(state_buf, p, sizeof(state_buf), " ret=");
     (void)append_i32(state_buf, p, sizeof(state_buf), s_probe.last_ret);
 
