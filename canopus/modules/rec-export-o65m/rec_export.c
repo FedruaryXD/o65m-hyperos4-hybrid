@@ -34,7 +34,7 @@
 #include <stdint.h>
 
 #define REC_MODULE_ID        "rec_export"
-#define REC_MODULE_VERSION   "1.5.0"
+#define REC_MODULE_VERSION   "1.6.0"
 #define REC_FEEDBACK_URL     "https://canopus-store-o65m.pages.dev/api/feedback/upload"
 #define REC_CA_BUNDLE_PATH   "/resource/misc/ssl/curl/ca-certificates.crt"
 #define REC_FB_MAX_FILE_BYTES (25u * 1024u * 1024u)
@@ -42,6 +42,9 @@
 #define REC_FB_MASK_POWER    0x02u
 #define REC_FB_MASK_CANOPUS  0x04u
 #define REC_PROBE_TMP_PATH   "/data/canopus/rec_probe.tmp"
+#define REC_MUSIC_LIST_TMP   "/data/canopus/rec_music_list.tmp"
+#define REC_MUSIC_DIR_PATH   "/data/music"
+#define REC_MUSIC_ENC_MAX    240u
 #define REC_DIR_PATH         "/data/app/recorder"
 #define LOG_CRASH_DIR        "/data/log"
 #define LOG_POWER_DIR        "/data/log/power"
@@ -127,6 +130,7 @@
 #define EV_PUSH_LOGS         406u
 #define EV_CANCEL_PUSH       407u
 #define EV_OPEN_FEEDBACK     408u
+#define EV_PULL_MUSIC        409u
 #define EV_FB_TOGGLE_CRASH   420u
 #define EV_FB_TOGGLE_POWER   421u
 #define EV_FB_TOGGLE_CANOPUS 422u
@@ -173,9 +177,11 @@ typedef enum {
 } rec_push_state_t;
 
 typedef enum {
-    REC_PHASE_NONE   = 0,
-    REC_PHASE_PROBE  = 1,
-    REC_PHASE_UPLOAD = 2,
+    REC_PHASE_NONE       = 0,
+    REC_PHASE_PROBE      = 1,
+    REC_PHASE_UPLOAD     = 2,
+    REC_PHASE_MUSIC_LIST = 3,
+    REC_PHASE_MUSIC_DL   = 4,
 } rec_push_phase_t;
 
 /*
@@ -259,6 +265,7 @@ struct rec_state {
     /* BleNet one-click feedback log upload state */
     uint8_t          fb_sel_mask;
     uint8_t          push_is_feedback;
+    uint8_t          push_is_music;
     char             fb_batch_id[24];
     char             ui_fb_sum_buf[96];
     char             ui_fb_crash_sub[64];
@@ -268,10 +275,14 @@ struct rec_state {
 
 static struct rec_state g_rec;
 static char s_fail_io_buf[REC_FAIL_FILE_MAX];
+static char s_music_enc_queue[REC_PUSH_QUEUE_MAX][REC_MUSIC_ENC_MAX];
+static uint32_t s_music_size_queue[REC_PUSH_QUEUE_MAX];
+static char s_music_list_buf[8192];
 
 static int32_t render_ui(const struct canopus_context_v1 *ctx,
                          struct canopus_ui_context_v1 *ui);
 static void rec_start_next_push(void);
+static void rec_start_next_music_dl(void);
 static void rec_on_curl_poll(const struct canopus_context_v1 *ctx,
                              int32_t timer_id, void *user_data);
 
@@ -606,6 +617,7 @@ static void rec_ensure_init(const struct canopus_context_v1 *ctx)
         g_rec.scan_total_bytes = 0u;
         g_rec.fb_sel_mask = REC_FB_MASK_CRASH | REC_FB_MASK_POWER | REC_FB_MASK_CANOPUS;
         g_rec.push_is_feedback = 0u;
+    g_rec.push_is_music = 0u;
         g_rec.fb_batch_id[0] = '\0';
         g_rec.scan_log_count = 0u;
         g_rec.scan_log_bytes = 0u;
@@ -1343,7 +1355,11 @@ static void rec_on_curl_poll(const struct canopus_context_v1 *ctx,
         g_rec.push_cooldown--;
         if (g_rec.push_cooldown == 0u && g_rec.push_state == REC_PUSH_RUNNING) {
             if (g_rec.push_index < g_rec.push_total) {
-                rec_start_next_push();
+                if (g_rec.push_is_music) {
+                    rec_start_next_music_dl();
+                } else {
+                    rec_start_next_push();
+                }
             } else {
                 g_rec.push_phase = REC_PHASE_NONE;
                 g_rec.push_state = (g_rec.push_fail == 0u) ? REC_PUSH_DONE : REC_PUSH_ERROR;
@@ -1368,6 +1384,134 @@ static void rec_on_curl_poll(const struct canopus_context_v1 *ctx,
     cur_name = (g_rec.push_index < g_rec.push_total)
                    ? g_rec.push_queue[g_rec.push_index]
                    : 0;
+
+    if (g_rec.push_phase == REC_PHASE_MUSIC_LIST) {
+        if (pid > 0 && status == 0) {
+            int fd = vfs_open_ro(REC_MUSIC_LIST_TMP);
+            int32_t n = 0;
+            uint32_t count = 0u;
+            if (fd >= 0) {
+                n = vfs_read(fd, s_music_list_buf, (uint32_t)(sizeof(s_music_list_buf) - 1u));
+                (void)vfs_close(fd);
+            }
+            (void)vfs_unlink(REC_MUSIC_LIST_TMP);
+            if (n > 0) {
+                uint32_t off = 0u;
+                uint32_t total_n = (uint32_t)n;
+                s_music_list_buf[total_n] = '\0';
+                while (off < total_n && count < REC_PUSH_QUEUE_MAX) {
+                    uint32_t line_start = off;
+                    uint32_t line_end = off;
+                    uint32_t t1 = 0u, t2 = 0u;
+                    uint32_t fsz = 0u;
+                    uint32_t k;
+                    while (line_end < total_n &&
+                           s_music_list_buf[line_end] != '\n' &&
+                           s_music_list_buf[line_end] != '\r') {
+                        line_end++;
+                    }
+                    off = line_end;
+                    while (off < total_n &&
+                           (s_music_list_buf[off] == '\n' || s_music_list_buf[off] == '\r')) {
+                        off++;
+                    }
+                    if (line_end <= line_start) {
+                        continue;
+                    }
+                    /* Parse: <size>\t<encoded_name>\t<raw_name> */
+                    k = line_start;
+                    while (k < line_end && s_music_list_buf[k] != '\t') {
+                        char c = s_music_list_buf[k];
+                        if (c >= '0' && c <= '9') {
+                            fsz = fsz * 10u + (uint32_t)(c - '0');
+                        }
+                        k++;
+                    }
+                    if (k >= line_end) continue;
+                    t1 = k + 1u;
+                    k = t1;
+                    while (k < line_end && s_music_list_buf[k] != '\t') {
+                        k++;
+                    }
+                    if (k >= line_end) continue;
+                    t2 = k + 1u;
+                    {
+                        uint32_t enc_len = (t2 - 1u) - t1;
+                        uint32_t raw_len = line_end - t2;
+                        if (enc_len == 0u || enc_len >= REC_MUSIC_ENC_MAX ||
+                            raw_len == 0u || raw_len >= REC_NAME_MAX) {
+                            continue;
+                        }
+                        /* Reject path traversal */
+                        {
+                            uint32_t bad = 0u;
+                            uint32_t j;
+                            for (j = 0u; j < raw_len; j++) {
+                                char rc = s_music_list_buf[t2 + j];
+                                if (rc == '/' || rc == '\\' || (uint8_t)rc < 0x20u) {
+                                    bad = 1u;
+                                    break;
+                                }
+                                if (rc == '.' && j + 1u < raw_len && s_music_list_buf[t2 + j + 1u] == '.') {
+                                    bad = 1u;
+                                    break;
+                                }
+                            }
+                            if (bad || s_music_list_buf[t2] == '.') continue;
+                        }
+                        for (k = 0u; k < enc_len; k++) {
+                            s_music_enc_queue[count][k] = s_music_list_buf[t1 + k];
+                        }
+                        s_music_enc_queue[count][enc_len] = '\0';
+                        for (k = 0u; k < raw_len; k++) {
+                            g_rec.push_queue[count][k] = s_music_list_buf[t2 + k];
+                        }
+                        g_rec.push_queue[count][raw_len] = '\0';
+                        s_music_size_queue[count] = fsz;
+                        count++;
+                    }
+                }
+            }
+            g_rec.push_total = count;
+            g_rec.push_index = 0u;
+            g_rec.push_phase = REC_PHASE_NONE;
+            if (count == 0u) {
+                g_rec.push_state = REC_PUSH_DONE;
+                rec_stop_curl_timer();
+            } else {
+                rec_start_next_music_dl();
+            }
+        } else {
+            (void)vfs_unlink(REC_MUSIC_LIST_TMP);
+            g_rec.push_fail = 1u;
+            g_rec.push_phase = REC_PHASE_NONE;
+            g_rec.push_state = REC_PUSH_ERROR;
+            rec_stop_curl_timer();
+        }
+        rec_refresh_ui_if_open();
+        return;
+    }
+
+    if (g_rec.push_phase == REC_PHASE_MUSIC_DL) {
+        if (pid > 0 && status == 0) {
+            g_rec.push_ok++;
+        } else {
+            g_rec.push_fail++;
+            if (g_rec.curl_src_path[0] != '\0') {
+                (void)vfs_unlink(g_rec.curl_src_path);
+            }
+        }
+        g_rec.push_index++;
+        g_rec.push_phase = REC_PHASE_NONE;
+        if (g_rec.push_index < g_rec.push_total) {
+            g_rec.push_cooldown = 1u;
+        } else {
+            g_rec.push_state = (g_rec.push_fail == 0u) ? REC_PUSH_DONE : REC_PUSH_ERROR;
+            rec_stop_curl_timer();
+        }
+        rec_refresh_ui_if_open();
+        return;
+    }
 
     if (g_rec.push_phase == REC_PHASE_PROBE) {
         uint32_t resume_off = 0u;
@@ -1560,6 +1704,7 @@ static int rec_begin_push_single(const char *name, const char *override_url)
 
     rec_copy_str(g_rec.push_queue[0], REC_NAME_MAX, name);
     g_rec.push_is_feedback = 0u;
+    g_rec.push_is_music = 0u;
     g_rec.push_total = 1u;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -1608,6 +1753,7 @@ static int rec_begin_push_all(const char *override_url)
     }
 
     g_rec.push_is_feedback = 0u;
+    g_rec.push_is_music = 0u;
     g_rec.push_total = count;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -1656,6 +1802,7 @@ static int rec_begin_push_logs(const char *override_url)
     }
 
     g_rec.push_is_feedback = 0u;
+    g_rec.push_is_music = 0u;
     g_rec.push_total = acc.count;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -1708,6 +1855,7 @@ static int rec_begin_push_feedback(uint8_t mask)
 
     rec_make_feedback_batch_id();
     g_rec.push_is_feedback = 1u;
+    g_rec.push_is_music = 0u;
     g_rec.push_total = acc.count;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -1750,6 +1898,7 @@ static int rec_begin_push_failed(const char *override_url)
     }
 
     g_rec.push_is_feedback = 0u;
+    g_rec.push_is_music = 0u;
     g_rec.push_total = count;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -1759,6 +1908,129 @@ static int rec_begin_push_failed(const char *override_url)
     g_rec.push_phase = REC_PHASE_NONE;
     rec_start_next_push();
     return (int)count;
+}
+
+static void rec_start_next_music_dl(void)
+{
+    static char *argv_dl[16];
+    uint32_t pos;
+    int pid;
+
+    while (g_rec.push_index < g_rec.push_total) {
+        const char *raw_name = g_rec.push_queue[g_rec.push_index];
+        const char *enc_name = s_music_enc_queue[g_rec.push_index];
+        uint32_t expected_sz = s_music_size_queue[g_rec.push_index];
+
+        g_rec.curl_src_path[0] = '\0';
+        pos = rec_append_str(g_rec.curl_src_path, 0u, (uint32_t)sizeof(g_rec.curl_src_path),
+                             REC_MUSIC_DIR_PATH "/");
+        (void)rec_append_str(g_rec.curl_src_path, pos, (uint32_t)sizeof(g_rec.curl_src_path),
+                             raw_name);
+
+        if (expected_sz > 0u && rec_file_size(g_rec.curl_src_path) == expected_sz) {
+            g_rec.push_ok++;
+            g_rec.push_skipped++;
+            g_rec.push_index++;
+            continue;
+        }
+
+        g_rec.curl_dst_url[0] = '\0';
+        pos = rec_append_str(g_rec.curl_dst_url, 0u, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             g_rec.push_base_url);
+        pos = rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             "/music/");
+        (void)rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             enc_name);
+
+        argv_dl[0] = (char *)(uintptr_t)"-s";
+        argv_dl[1] = (char *)(uintptr_t)"-f";
+        argv_dl[2] = (char *)(uintptr_t)"-L";
+        argv_dl[3] = (char *)(uintptr_t)"--create-dirs";
+        argv_dl[4] = (char *)(uintptr_t)"--connect-timeout";
+        argv_dl[5] = (char *)(uintptr_t)"15";
+        argv_dl[6] = (char *)(uintptr_t)"--max-time";
+        argv_dl[7] = (char *)(uintptr_t)"300";
+        argv_dl[8] = (char *)(uintptr_t)"--limit-rate";
+        argv_dl[9] = (char *)(uintptr_t)"120k";
+        argv_dl[10] = (char *)(uintptr_t)"-o";
+        argv_dl[11] = g_rec.curl_src_path;
+        argv_dl[12] = g_rec.curl_dst_url;
+        argv_dl[13] = 0;
+
+        pid = CALL_FW(fn_task_create_t, FW_TASK_CREATE)(
+            "rec_mus_dl", CURL_TASK_PRIO, CURL_TASK_STACK,
+            (fn_main_t)(uintptr_t)FW_CURL_MAIN, argv_dl);
+        if (pid > 0) {
+            g_rec.curl_pid = pid;
+            g_rec.push_phase = REC_PHASE_MUSIC_DL;
+            g_rec.push_state = REC_PUSH_RUNNING;
+            rec_ensure_curl_timer();
+            return;
+        }
+        g_rec.push_fail++;
+        g_rec.push_index++;
+    }
+
+    g_rec.push_phase = REC_PHASE_NONE;
+    g_rec.push_state = (g_rec.push_fail == 0u) ? REC_PUSH_DONE : REC_PUSH_ERROR;
+    rec_stop_curl_timer();
+}
+
+static int rec_begin_pull_music(void)
+{
+    static char *argv_list[12];
+    uint32_t pos;
+    int pid;
+
+    if (g_rec.push_state == REC_PUSH_RUNNING || g_rec.curl_pid > 0) {
+        return -1;
+    }
+    rec_copy_str(g_rec.push_base_url, REC_URL_MAX, g_rec.server_url);
+    if (!rec_is_valid_url(g_rec.push_base_url)) {
+        return -4;
+    }
+
+    (void)vfs_unlink(REC_MUSIC_LIST_TMP);
+    g_rec.curl_dst_url[0] = '\0';
+    pos = rec_append_str(g_rec.curl_dst_url, 0u, (uint32_t)sizeof(g_rec.curl_dst_url),
+                         g_rec.push_base_url);
+    (void)rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                         "/music.txt");
+
+    g_rec.push_is_feedback = 0u;
+    g_rec.push_is_music = 1u;
+    g_rec.push_total = 0u;
+    g_rec.push_index = 0u;
+    g_rec.push_ok = 0u;
+    g_rec.push_fail = 0u;
+    g_rec.push_skipped = 0u;
+    g_rec.cur_resume_off = 0u;
+    g_rec.push_cooldown = 0u;
+
+    argv_list[0] = (char *)(uintptr_t)"-s";
+    argv_list[1] = (char *)(uintptr_t)"-f";
+    argv_list[2] = (char *)(uintptr_t)"--connect-timeout";
+    argv_list[3] = (char *)(uintptr_t)"10";
+    argv_list[4] = (char *)(uintptr_t)"--max-time";
+    argv_list[5] = (char *)(uintptr_t)"15";
+    argv_list[6] = (char *)(uintptr_t)"-o";
+    argv_list[7] = (char *)(uintptr_t)REC_MUSIC_LIST_TMP;
+    argv_list[8] = g_rec.curl_dst_url;
+    argv_list[9] = 0;
+
+    pid = CALL_FW(fn_task_create_t, FW_TASK_CREATE)(
+        "rec_mus_ls", CURL_TASK_PRIO, CURL_TASK_STACK,
+        (fn_main_t)(uintptr_t)FW_CURL_MAIN, argv_list);
+    if (pid <= 0) {
+        g_rec.push_fail = 1u;
+        g_rec.push_state = REC_PUSH_ERROR;
+        return -2;
+    }
+    g_rec.curl_pid = pid;
+    g_rec.push_phase = REC_PHASE_MUSIC_LIST;
+    g_rec.push_state = REC_PUSH_RUNNING;
+    rec_ensure_curl_timer();
+    return 1;
 }
 
 /* ---- Background-safe GETM burst pump (zero BUSY deadlock) ---- */
@@ -2908,7 +3180,26 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
 
     /* Format push status */
     g_rec.ui_stat_buf[0] = '\0';
-    if (g_rec.push_state == REC_PUSH_RUNNING) {
+    if (g_rec.push_state == REC_PUSH_RUNNING && g_rec.push_is_music) {
+        if (g_rec.push_phase == REC_PHASE_MUSIC_LIST) {
+            (void)rec_append_str(g_rec.ui_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                                 "正在获取音乐列表...");
+        } else {
+            pos = rec_append_str(g_rec.ui_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                                 "拉取音乐 ");
+            pos = rec_append_u32(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                                 g_rec.push_index + 1u);
+            pos = rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf), "/");
+            pos = rec_append_u32(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                                 g_rec.push_total);
+            if (g_rec.push_index < g_rec.push_total) {
+                pos = rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                                     ": ");
+                (void)rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                                     g_rec.push_queue[g_rec.push_index]);
+            }
+        }
+    } else if (g_rec.push_state == REC_PUSH_RUNNING) {
         pos = rec_append_str(g_rec.ui_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_stat_buf),
                              (g_rec.cur_resume_off > 0u) ? "断点续传中 " : "高速推送中 ");
         pos = rec_append_u32(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
@@ -2921,6 +3212,29 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
                                  ": ");
             (void)rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
                                  g_rec.push_queue[g_rec.push_index]);
+        }
+    } else if (g_rec.push_state == REC_PUSH_DONE && g_rec.push_is_music) {
+        if (g_rec.push_total == 0u) {
+            (void)rec_append_str(g_rec.ui_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                                 "网页端暂无待传音乐 (请先拖歌上传)");
+        } else {
+            pos = rec_append_str(g_rec.ui_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                                 "音乐同步完成 · ");
+            pos = rec_append_u32(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                                 g_rec.push_ok);
+            pos = rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf), "/");
+            pos = rec_append_u32(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                                 g_rec.push_total);
+            if (g_rec.push_skipped > 0u) {
+                pos = rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                                     " (跳过 ");
+                pos = rec_append_u32(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                                     g_rec.push_skipped);
+                pos = rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                                     ")");
+            }
+            (void)rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                                 " · 打开 vibmusic 即可播放");
         }
     } else if (g_rec.push_state == REC_PUSH_DONE) {
         pos = rec_append_str(g_rec.ui_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_stat_buf),
@@ -3008,7 +3322,7 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
     }
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_section_props_v1 sec = {
-            sizeof(sec), "bt-net 高速导出 v1.5", rec_strlen("bt-net 高速导出 v1.5")
+            sizeof(sec), "bt-net 高速传输 v1.6", rec_strlen("bt-net 高速传输 v1.6")
         };
         rc = ctx->ui->section(tree, 10u, &sec);
     }
@@ -3061,6 +3375,17 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
             EV_CANCEL_PUSH, 1u
         };
         rc = ctx->ui->action_row(tree, 22u, &act_cancel);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        uint8_t can_pull_music = (g_rec.push_state != REC_PUSH_RUNNING) ? 1u : 0u;
+        struct canopus_ui_action_row_props_v1 act_music = {
+            sizeof(act_music),
+            "一键拉取手机/电脑音乐", rec_strlen("一键拉取手机/电脑音乐"),
+            "从网页端 WatchMusic 同步至 /data/music/",
+            rec_strlen("从网页端 WatchMusic 同步至 /data/music/"),
+            EV_PULL_MUSIC, can_pull_music
+        };
+        rc = ctx->ui->action_row(tree, 24u, &act_music);
     }
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_action_row_props_v1 act1 = {
@@ -3172,7 +3497,9 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
     }
 
     g_rec.ui_ctx = ui;
-    if (event->event_id == EV_PUSH_ALL) {
+    if (event->event_id == EV_PULL_MUSIC) {
+        (void)rec_begin_pull_music();
+    } else if (event->event_id == EV_PUSH_ALL) {
         (void)rec_begin_push_all(0);
     } else if (event->event_id == EV_PUSH_LOGS) {
         (void)rec_begin_push_logs(0);

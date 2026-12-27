@@ -2,13 +2,13 @@ schema = 1
 
 [module]
 id = "rec_export"
-version = "1.5.0"
-version_code = 16
+version = "1.6.0"
+version_code = 17
 kind = "target"
 language = "c"
 lifecycle = "removable"
 canopus_abi = "2"
-description = "Export stock voice recordings (/data/app/recorder) and system logs (crash, battery/power, Canopus) via high-speed bt-net HTTP push, one-click BleNet HTTPS upload to the official feedback portal (<=25MB/file), or CanopusConnect BLE L2 GETM streaming for REDMI Watch 5 eSIM (o65m 3.110.078)"
+description = "Export stock voice recordings & system logs, one-click BleNet feedback upload, and one-click HTTP music sync to /data/music/ for REDMI Watch 5 eSIM (o65m 3.110.078)"
 
 [build]
 sources = ["rec_export.c"]

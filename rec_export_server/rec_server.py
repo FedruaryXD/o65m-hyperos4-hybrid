@@ -42,15 +42,11 @@ import html
 import json
 import os
 import re
-import shutil
 import socket
-import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
-from email.parser import BytesParser
-from email.policy import default as email_policy_default
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -62,12 +58,6 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 SAFE_UPLOAD_RE = re.compile(r"^[A-Za-z0-9._-]{1,95}$")
 SAFE_OPUS_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}\.opus$", re.IGNORECASE)
 DISALLOWED_NAMES = {"flag.bin", "flagtmp.bin"}
-LOG_PREFIX_MAP = {
-    "log_crash_": "crash",
-    "log_power_": "power",
-    "log_canopus_": "canopus",
-}
-LOG_CATEGORIES = ("crash", "power", "canopus")
 
 VIDEO_CONTENT_TYPES = {
     ".mp4": "video/mp4",
@@ -76,21 +66,16 @@ VIDEO_CONTENT_TYPES = {
     ".ts": "video/mp2t",
     ".m3u8": "application/vnd.apple.mpegurl",
 }
-MUSIC_AUDIO_CONTENT_TYPES = {
+MUSIC_CONTENT_TYPES = {
     ".mp3": "audio/mpeg",
     ".m4a": "audio/mp4",
     ".aac": "audio/aac",
     ".ogg": "audio/ogg",
     ".opus": "audio/ogg",
-    ".flac": "audio/flac",
     ".wav": "audio/wav",
+    ".flac": "audio/flac",
 }
-MUSIC_SYNC_CONTENT_TYPES = {
-    **MUSIC_AUDIO_CONTENT_TYPES,
-    ".lrc": "text/plain; charset=utf-8",
-}
-TRANSCODE_SOURCE_EXTS = {".flac", ".wav", ".ogg", ".m4a"}
-MAX_MUSIC_UPLOAD_BYTES = 128 * 1024 * 1024
+MAX_MUSIC_UPLOAD_BYTES = 64 * 1024 * 1024
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 PROXY_FWD_REQ_HEADERS = ("Range", "Referer", "User-Agent", "Cookie", "Accept")
 PROXY_FWD_RESP_HEADERS = (
@@ -117,14 +102,6 @@ def detect_default_video_dir() -> Path:
     if termux_downloads.is_dir():
         return termux_downloads / "WatchVideos"
     return Path.cwd() / "WatchVideos"
-
-
-def detect_default_log_dir() -> Path:
-    """Use Android Downloads/WatchLogs automatically when running inside Termux."""
-    termux_downloads = Path.home() / "storage" / "downloads"
-    if termux_downloads.is_dir():
-        return termux_downloads / "WatchLogs"
-    return Path.cwd() / "WatchLogs"
 
 
 def detect_default_music_dir() -> Path:
@@ -156,26 +133,9 @@ def format_size(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
-def normalize_log_upload(raw_name: str) -> tuple[str, str] | None:
-    """Validate virtual log name (log_crash_/log_power_/log_canopus_) -> (category, leaf)."""
-    if not raw_name or raw_name.startswith(".") or "/" in raw_name or "\\" in raw_name or ".." in raw_name:
-        return None
-    if not SAFE_UPLOAD_RE.match(raw_name):
-        return None
-    for prefix, category in LOG_PREFIX_MAP.items():
-        if raw_name.startswith(prefix):
-            leaf = raw_name[len(prefix):]
-            if not leaf or leaf.startswith(".") or ".." in leaf:
-                return None
-            if leaf.lower() in DISALLOWED_NAMES:
-                return None
-            return category, leaf
-    return None
-
-
 def normalize_upload_name(raw_name: str) -> str | None:
     """Validate incoming filename and ensure saved file ends with .opus."""
-    if not raw_name or raw_name.startswith(".") or "/" in raw_name or "\\" in raw_name or ".." in raw_name:
+    if not raw_name or raw_name.startswith(".") or "/" in raw_name or "\\" in raw_name:
         return None
     if raw_name.lower() in DISALLOWED_NAMES:
         return None
@@ -186,25 +146,6 @@ def normalize_upload_name(raw_name: str) -> str | None:
     if "." in raw_name and not raw_name.lower().endswith(".opus"):
         return None
     return raw_name if raw_name.lower().endswith(".opus") else f"{raw_name}.opus"
-
-
-def resolve_upload_target(
-    raw_name: str,
-    out_dir: Path,
-    log_dir: Path,
-) -> tuple[Path, Path, str, bool] | None:
-    """Resolve upload name to (final_path, part_path, display_name, is_log)."""
-    if raw_name.startswith("log_"):
-        log_parsed = normalize_log_upload(raw_name)
-        if log_parsed is None:
-            return None
-        category, leaf = log_parsed
-        cat_dir = log_dir / category
-        return cat_dir / leaf, cat_dir / f".{leaf}.part", f"{category}/{leaf}", True
-    save_name = normalize_upload_name(raw_name)
-    if not save_name:
-        return None
-    return out_dir / save_name, out_dir / f".{save_name}.part", save_name, False
 
 
 def is_safe_opus_name(name: str) -> bool:
@@ -219,89 +160,15 @@ def is_safe_video_name(name: str) -> bool:
     return Path(name).suffix.lower() in VIDEO_CONTENT_TYPES
 
 
-def is_safe_music_sync_name(name: str) -> bool:
-    """Allow safe single-segment audio and .lrc lyric filenames (UTF-8 <= 120 bytes)."""
+def is_safe_music_name(name: str) -> bool:
     if not name or name.startswith(".") or "/" in name or "\\" in name or ".." in name:
         return False
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+    if len(name.encode("utf-8")) > 110:
         return False
-    if len(name.encode("utf-8")) > 120:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in "\t\r\n" for ch in name):
         return False
-    if name.lower() in DISALLOWED_NAMES:
-        return False
-    return Path(name).suffix.lower() in MUSIC_SYNC_CONTENT_TYPES
-
-
-def _try_extract_embedded_lrc(audio_path: Path, music_dir: Path) -> str | None:
-    """Best-effort extract embedded lyrics tag via ffprobe if no .lrc file exists."""
-    ffprobe = shutil.which("ffprobe")
-    if not ffprobe:
-        return None
-    lrc_path = music_dir / f"{audio_path.stem}.lrc"
-    if lrc_path.exists():
-        return None
-    try:
-        res = subprocess.run(
-            [ffprobe, "-v", "quiet", "-print_format", "json", "-show_format", str(audio_path)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        if res.returncode != 0 or not res.stdout:
-            return None
-        info = json.loads(res.stdout)
-        tags = (info.get("format") or {}).get("tags") or {}
-        lyric_text = None
-        for k, v in tags.items():
-            kl = str(k).lower()
-            if kl in ("lyrics", "uslt", "unsyncedlyrics") or kl.startswith("lyrics-"):
-                if isinstance(v, str) and v.strip():
-                    lyric_text = v.strip()
-                    break
-        if not lyric_text:
-            return None
-        if not re.search(r"\[\d{1,2}:\d{2}", lyric_text):
-            return None
-        tmp = music_dir / f".{lrc_path.name}.part"
-        tmp.write_text(lyric_text + "\n", encoding="utf-8")
-        tmp.replace(lrc_path)
-        return lrc_path.name
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-
-
-def _try_transcode_to_mp3(src_path: Path, music_dir: Path) -> Path:
-    """Optional 128k MP3 transcode via ffmpeg; falls back cleanly to src_path."""
-    if src_path.suffix.lower() not in TRANSCODE_SOURCE_EXTS:
-        return src_path
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        return src_path
-    dst_path = music_dir / f"{src_path.stem}.mp3"
-    if not is_safe_music_sync_name(dst_path.name):
-        return src_path
-    tmp_path = music_dir / f".{dst_path.name}.transcode.mp3"
-    try:
-        res = subprocess.run(
-            [
-                ffmpeg, "-y", "-v", "error", "-i", str(src_path),
-                "-vn", "-c:a", "libmp3lame", "-b:a", "128k",
-                str(tmp_path),
-            ],
-            capture_output=True,
-            timeout=180,
-            check=False,
-        )
-        if res.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
-            tmp_path.replace(dst_path)
-            if dst_path != src_path:
-                src_path.unlink(missing_ok=True)
-            return dst_path
-    except (OSError, subprocess.SubprocessError):
-        pass
-    tmp_path.unlink(missing_ok=True)
-    return src_path
+    stem = Path(name).stem
+    return bool(stem) and Path(name).suffix.lower() in MUSIC_CONTENT_TYPES
 
 
 def parse_byte_range(range_header: str, file_size: int) -> tuple[int, int] | None:
@@ -361,12 +228,10 @@ def is_loopback_client(ip: str) -> bool:
 def make_handler(
     out_dir: Path,
     video_dir: Path | None = None,
-    allow_lan_proxy: bool = False,
-    log_dir: Path | None = None,
     music_dir: Path | None = None,
+    allow_lan_proxy: bool = False,
 ):
     resolved_video_dir = video_dir if video_dir is not None else out_dir.parent / "WatchVideos"
-    resolved_log_dir = log_dir if log_dir is not None else out_dir.parent / "WatchLogs"
     resolved_music_dir = music_dir if music_dir is not None else out_dir.parent / "WatchMusic"
 
     class RecHandler(BaseHTTPRequestHandler):
@@ -450,6 +315,160 @@ def make_handler(
                 flush=True,
             )
 
+        def _serve_music(self, raw_name: str, head_only: bool = False) -> None:
+            if not is_safe_music_name(raw_name):
+                self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_MUSIC_NAME\n")
+                return
+            target = resolved_music_dir / raw_name
+            if not target.is_file():
+                self._send_text(HTTPStatus.NOT_FOUND, "ERR NOT_FOUND\n")
+                return
+
+            size = target.stat().st_size
+            ctype = MUSIC_CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
+            range_hdr = self.headers.get("Range")
+
+            if range_hdr:
+                parsed = parse_byte_range(range_hdr, size)
+                if parsed is None:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                start, end = parsed
+                length = end - start + 1
+                self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            else:
+                start, end = 0, max(0, size - 1)
+                length = size
+                self.send_response(HTTPStatus.OK)
+
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if head_only or length == 0:
+                return
+
+            t0 = time.monotonic()
+            sent = 0
+            try:
+                with target.open("rb") as f:
+                    if start > 0:
+                        f.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        buf = f.read(min(65536, remaining))
+                        if not buf:
+                            break
+                        self.wfile.write(buf)
+                        sent += len(buf)
+                        remaining -= len(buf)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            elapsed = max(time.monotonic() - t0, 0.001)
+            kbps = (sent / 1024.0) / elapsed
+            ts = dt.datetime.now().strftime("%H:%M:%S")
+            print(
+                f"[{ts}] [MUSIC] 已发送 {raw_name} ({format_size(sent)}, "
+                f"耗时 {elapsed:.2f}s, 速度 {kbps:.1f} KB/s)",
+                flush=True,
+            )
+
+        def _handle_music_upload(self) -> None:
+            path = self.path.split("?", 1)[0]
+            raw_name = unquote(path[len("/api/music/upload/"):]).strip()
+            if not is_safe_music_name(raw_name):
+                self._send_text(
+                    HTTPStatus.BAD_REQUEST,
+                    json.dumps({"ok": False, "error": "不支持的音乐文件名或后缀（仅支持 mp3/m4a/aac/ogg/opus/wav/flac）"}, ensure_ascii=False) + "\n",
+                    "application/json; charset=utf-8",
+                )
+                return
+
+            length_hdr = self.headers.get("Content-Length")
+            if length_hdr is None:
+                self._send_text(
+                    HTTPStatus.LENGTH_REQUIRED,
+                    json.dumps({"ok": False, "error": "缺少 Content-Length"}, ensure_ascii=False) + "\n",
+                    "application/json; charset=utf-8",
+                )
+                return
+            try:
+                total_len = int(length_hdr)
+            except ValueError:
+                self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_LENGTH\n")
+                return
+            if total_len <= 0 or total_len > MAX_MUSIC_UPLOAD_BYTES:
+                self._send_text(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    json.dumps({"ok": False, "error": "单文件需在 1 B ~ 64 MB 之间"}, ensure_ascii=False) + "\n",
+                    "application/json; charset=utf-8",
+                )
+                return
+
+            resolved_music_dir.mkdir(parents=True, exist_ok=True)
+            final_path = resolved_music_dir / raw_name
+            part_path = resolved_music_dir / f".{raw_name}.part"
+            received = 0
+            try:
+                with part_path.open("wb") as f:
+                    remaining = total_len
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk:
+                            raise IOError("unexpected EOF during music upload")
+                        f.write(chunk)
+                        received += len(chunk)
+                        remaining -= len(chunk)
+                    f.flush()
+                os.replace(part_path, final_path)
+            except Exception as exc:
+                try:
+                    if part_path.is_file():
+                        part_path.unlink()
+                except OSError:
+                    pass
+                self._send_text(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    json.dumps({"ok": False, "error": f"写入失败: {exc}"}, ensure_ascii=False) + "\n",
+                    "application/json; charset=utf-8",
+                )
+                return
+
+            ts = dt.datetime.now().strftime("%H:%M:%S")
+            print(f"[{ts}] [MUSIC-WEB] 已上传 {raw_name} ({format_size(received)}) -> {final_path}", flush=True)
+            self._send_text(
+                HTTPStatus.OK,
+                json.dumps({"ok": True, "name": raw_name, "size": received}, ensure_ascii=False) + "\n",
+                "application/json; charset=utf-8",
+            )
+
+        def _handle_music_delete(self) -> None:
+            path = self.path.split("?", 1)[0]
+            raw_name = unquote(path[len("/api/music/"):]).strip()
+            if not is_safe_music_name(raw_name):
+                self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_MUSIC_NAME\n")
+                return
+            target = resolved_music_dir / raw_name
+            if not target.is_file():
+                self._send_text(HTTPStatus.NOT_FOUND, "ERR NOT_FOUND\n")
+                return
+            try:
+                target.unlink()
+            except OSError as exc:
+                self._send_text(HTTPStatus.INTERNAL_SERVER_ERROR, f"ERR DELETE_FAILED: {exc}\n")
+                return
+            self._send_text(
+                HTTPStatus.OK,
+                json.dumps({"ok": True, "deleted": raw_name}, ensure_ascii=False) + "\n",
+                "application/json; charset=utf-8",
+            )
+
         def _handle_proxy(self, head_only: bool = False) -> None:
             client_ip = self.client_address[0]
             if not allow_lan_proxy and not is_loopback_client(client_ip):
@@ -504,11 +523,10 @@ def make_handler(
             parsed = urlparse(self.path)
             path = parsed.path
             raw_name = unquote(path[len("/upload_status/"):]).strip()
-            resolved = resolve_upload_target(raw_name, out_dir, resolved_log_dir)
-            if resolved is None:
+            save_name = normalize_upload_name(raw_name)
+            if not save_name:
                 self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_FILENAME\n")
                 return
-            final_path, part_path, _disp_name, _is_log = resolved
 
             qs = parse_qs(parsed.query)
             expected_size: int | None = None
@@ -521,7 +539,9 @@ def make_handler(
                 except ValueError:
                     expected_size = None
 
-            final_path.parent.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            final_path = out_dir / save_name
+            part_path = out_dir / f".{save_name}.part"
 
             if final_path.is_file():
                 fsz = final_path.stat().st_size
@@ -551,11 +571,10 @@ def make_handler(
                 return
 
             raw_name = unquote(path[len("/upload/"):]).strip()
-            resolved = resolve_upload_target(raw_name, out_dir, resolved_log_dir)
-            if resolved is None:
+            save_name = normalize_upload_name(raw_name)
+            if not save_name:
                 self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_FILENAME\n")
                 return
-            final_path, part_path, save_name, _is_log = resolved
 
             length_hdr = self.headers.get("Content-Length")
             transfer_enc = (self.headers.get("Transfer-Encoding") or "").lower()
@@ -568,7 +587,9 @@ def make_handler(
                     self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_CONTENT_RANGE\n")
                     return
 
-            final_path.parent.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            final_path = out_dir / save_name
+            part_path = out_dir / f".{save_name}.part"
 
             resume_start = 0
             if cr is not None:
@@ -670,176 +691,26 @@ def make_handler(
             )
             self._send_text(HTTPStatus.OK, f"OK {save_name} {total_written}\n")
 
-        def _serve_music(self, raw_name: str, head_only: bool = False) -> None:
-            if not is_safe_music_sync_name(raw_name):
-                self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_MUSIC_NAME\n")
-                return
-            target = resolved_music_dir / raw_name
-            if not target.is_file():
-                self._send_text(HTTPStatus.NOT_FOUND, "ERR NOT_FOUND\n")
-                return
-
-            size = target.stat().st_size
-            ctype = MUSIC_SYNC_CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
-            range_hdr = self.headers.get("Range")
-
-            if range_hdr:
-                parsed = parse_byte_range(range_hdr, size)
-                if parsed is None:
-                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.send_header("Content-Length", "0")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    return
-                start, end = parsed
-                length = end - start + 1
-                self.send_response(HTTPStatus.PARTIAL_CONTENT)
-                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            else:
-                start, end = 0, max(0, size - 1)
-                length = size
-                self.send_response(HTTPStatus.OK)
-
-            self.send_header("Content-Type", ctype)
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(length))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            if head_only or length == 0:
-                return
-
-            try:
-                with target.open("rb") as f:
-                    if start > 0:
-                        f.seek(start)
-                    remaining = length
-                    while remaining > 0:
-                        buf = f.read(min(65536, remaining))
-                        if not buf:
-                            break
-                        self.wfile.write(buf)
-                        remaining -= len(buf)
-            except (BrokenPipeError, ConnectionResetError):
-                return
-
-        def _save_music_file(self, raw_name: str, data: bytes, transcode: bool) -> dict | None:
-            if not raw_name or "/" in raw_name or "\\" in raw_name or ".." in raw_name:
-                return None
-            safe_name = raw_name.strip()
-            if not is_safe_music_sync_name(safe_name):
-                return None
-            resolved_music_dir.mkdir(parents=True, exist_ok=True)
-            final_path = resolved_music_dir / safe_name
-            part_path = resolved_music_dir / f".{safe_name}.part"
-            part_path.write_bytes(data)
-            part_path.replace(final_path)
-
-            extracted_lrc = None
-            if final_path.suffix.lower() in MUSIC_AUDIO_CONTENT_TYPES:
-                extracted_lrc = _try_extract_embedded_lrc(final_path, resolved_music_dir)
-                if transcode:
-                    final_path = _try_transcode_to_mp3(final_path, resolved_music_dir)
-            return {
-                "name": final_path.name,
-                "size": final_path.stat().st_size,
-                "kind": "lyric" if final_path.suffix.lower() == ".lrc" else "audio",
-                "extracted_lrc": extracted_lrc,
-            }
-
-        def _handle_music_upload(self) -> None:
-            parsed = urlparse(self.path)
-            qs = parse_qs(parsed.query)
-            transcode = (qs.get("transcode", ["0"])[0] == "1")
-            try:
-                content_len = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_LENGTH\n")
-                return
-            if content_len <= 0 or content_len > MAX_MUSIC_UPLOAD_BYTES:
-                self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_LENGTH\n")
-                return
-            body = self.rfile.read(content_len)
-            if len(body) != content_len:
-                self._send_text(HTTPStatus.BAD_REQUEST, "ERR TRUNCATED\n")
-                return
-
-            ctype = (self.headers.get("Content-Type") or "").strip()
-            saved: list[dict] = []
-            rejected: list[str] = []
-
-            if ctype.lower().startswith("multipart/form-data"):
-                raw_msg = (
-                    f"Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
-                    + body
-                )
-                msg = BytesParser(policy=email_policy_default).parsebytes(raw_msg)
-                for part in msg.iter_parts():
-                    name_field = part.get_param("name", header="content-disposition")
-                    fname = part.get_filename()
-                    payload = part.get_payload(decode=True)
-                    if name_field == "transcode" and payload is not None:
-                        if payload.strip() in (b"1", b"true", b"on"):
-                            transcode = True
-                        continue
-                    if not fname or payload is None:
-                        continue
-                    info = self._save_music_file(fname, payload, transcode)
-                    if info is None:
-                        rejected.append(fname)
-                    else:
-                        saved.append(info)
-            else:
-                raw_name = unquote((qs.get("name", [""])[0] or "").strip())
-                if not raw_name:
-                    self._send_text(HTTPStatus.BAD_REQUEST, "ERR MISSING_NAME\n")
-                    return
-                info = self._save_music_file(raw_name, body, transcode)
-                if info is None:
-                    self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_MUSIC_NAME\n")
-                    return
-                saved.append(info)
-
-            if not saved:
-                self._send_text(HTTPStatus.BAD_REQUEST, "ERR NO_VALID_FILES\n")
-                return
-            resp = {"ok": True, "saved": saved, "rejected": rejected}
-            self._send_text(
-                HTTPStatus.OK,
-                json.dumps(resp, ensure_ascii=False) + "\n",
-                "application/json; charset=utf-8",
-            )
-
-        def _handle_music_delete(self) -> None:
-            parsed = urlparse(self.path)
-            qs = parse_qs(parsed.query)
-            raw_name = unquote((qs.get("name", [""])[0] or "").strip())
-            if not is_safe_music_sync_name(raw_name):
-                self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_MUSIC_NAME\n")
-                return
-            target = resolved_music_dir / raw_name
-            if not target.is_file():
-                self._send_text(HTTPStatus.NOT_FOUND, "ERR NOT_FOUND\n")
-                return
-            target.unlink()
-            self._send_text(HTTPStatus.OK, f"OK DELETED {raw_name}\n")
-
         def do_PUT(self) -> None:
             path = self.path.split("?", 1)[0]
-            if path == "/music/upload":
+            if path.startswith("/api/music/upload/"):
                 self._handle_music_upload()
                 return
             self._handle_upload()
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
-            if path == "/music/upload":
+            if path.startswith("/api/music/upload/"):
                 self._handle_music_upload()
                 return
-            if path == "/music/delete":
+            self._handle_upload()
+
+        def do_DELETE(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path.startswith("/api/music/"):
                 self._handle_music_delete()
                 return
-            self._handle_upload()
+            self._send_text(HTTPStatus.NOT_FOUND, "ERR NOT_FOUND\n")
 
         def do_HEAD(self) -> None:
             path = self.path.split("?", 1)[0]
@@ -870,22 +741,36 @@ def make_handler(
                 self._handle_proxy(head_only=False)
                 return
 
+            if path == "/music.txt":
+                resolved_music_dir.mkdir(parents=True, exist_ok=True)
+                tracks = sorted(
+                    [p for p in resolved_music_dir.iterdir() if p.is_file() and is_safe_music_name(p.name)],
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )[:64]
+                lines = [
+                    f"{p.stat().st_size}\t{quote(p.name, safe='')}\t{p.name}"
+                    for p in tracks
+                ]
+                self._send_text(HTTPStatus.OK, "\n".join(lines) + ("\n" if lines else ""))
+                return
+
             if path == "/music.json":
                 resolved_music_dir.mkdir(parents=True, exist_ok=True)
-                mfiles = sorted(
-                    [p for p in resolved_music_dir.iterdir() if p.is_file() and is_safe_music_sync_name(p.name)],
-                    key=lambda p: p.name.lower(),
+                tracks = sorted(
+                    [p for p in resolved_music_dir.iterdir() if p.is_file() and is_safe_music_name(p.name)],
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
                 )
                 payload = {
                     "music_dir": str(resolved_music_dir),
-                    "files": [
+                    "tracks": [
                         {
                             "name": p.name,
                             "size": p.stat().st_size,
-                            "kind": "lyric" if p.suffix.lower() == ".lrc" else "audio",
-                            "url": "/music/" + quote(p.name),
+                            "url": "/music/" + quote(p.name, safe=""),
                         }
-                        for p in mfiles
+                        for p in tracks
                     ],
                 }
                 self._send_text(
@@ -893,16 +778,6 @@ def make_handler(
                     json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
                     "application/json; charset=utf-8",
                 )
-                return
-
-            if path == "/music_manifest.txt":
-                resolved_music_dir.mkdir(parents=True, exist_ok=True)
-                mfiles = sorted(
-                    [p for p in resolved_music_dir.iterdir() if p.is_file() and is_safe_music_sync_name(p.name)],
-                    key=lambda p: p.name.lower(),
-                )
-                lines = [f"{p.stat().st_size}\t{p.name}\n" for p in mfiles]
-                self._send_text(HTTPStatus.OK, "".join(lines), "text/plain; charset=utf-8")
                 return
 
             if path.startswith("/music/"):
@@ -940,43 +815,6 @@ def make_handler(
                 self._serve_video(raw_name, head_only=False)
                 return
 
-            if path.startswith("/logs/"):
-                rel = unquote(path[len("/logs/"):]).strip()
-                parts = rel.split("/", 1)
-                if len(parts) != 2:
-                    self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_FILENAME\n")
-                    return
-                category, leaf = parts[0], parts[1]
-                if (
-                    category not in LOG_CATEGORIES
-                    or not leaf
-                    or leaf.startswith(".")
-                    or "/" in leaf
-                    or "\\" in leaf
-                    or ".." in leaf
-                    or not SAFE_UPLOAD_RE.match(leaf)
-                ):
-                    self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_FILENAME\n")
-                    return
-                target = resolved_log_dir / category / leaf
-                if not target.is_file():
-                    self._send_text(HTTPStatus.NOT_FOUND, "ERR NOT_FOUND\n")
-                    return
-                size = target.stat().st_size
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Length", str(size))
-                self.send_header("Content-Disposition", f'inline; filename="{category}_{leaf}"')
-                self.send_header("Connection", "close")
-                self.end_headers()
-                with target.open("rb") as f:
-                    while True:
-                        buf = f.read(65536)
-                        if not buf:
-                            break
-                        self.wfile.write(buf)
-                return
-
             if path.startswith("/files/"):
                 raw_name = unquote(path[len("/files/"):]).strip()
                 if not is_safe_opus_name(raw_name):
@@ -1004,33 +842,11 @@ def make_handler(
             if path == "/" or path == "/index.html":
                 out_dir.mkdir(parents=True, exist_ok=True)
                 resolved_video_dir.mkdir(parents=True, exist_ok=True)
-                resolved_log_dir.mkdir(parents=True, exist_ok=True)
                 resolved_music_dir.mkdir(parents=True, exist_ok=True)
-                mfiles = sorted(
-                    [p for p in resolved_music_dir.iterdir() if p.is_file() and is_safe_music_sync_name(p.name)],
-                    key=lambda p: p.name.lower(),
-                )
-                music_rows = []
-                for p in mfiles:
-                    st = p.stat()
-                    safe_disp = html.escape(p.name)
-                    safe_url = "/music/" + quote(p.name)
-                    kind_tag = "歌词" if p.suffix.lower() == ".lrc" else "音频"
-                    music_rows.append(
-                        f'<div class="card">'
-                        f'<div class="meta"><strong>[{kind_tag}] {safe_disp}</strong>'
-                        f'<span>{format_size(st.st_size)}</span></div>'
-                        f'<div class="actions">'
-                        f'<a class="btn" href="{safe_url}" download="{safe_disp}">下载</a> '
-                        f'<button class="btn btn-del" data-del="{html.escape(quote(p.name))}">删除</button>'
-                        f'</div></div>'
-                    )
-                empty_music_html = (
-                    f'<div class="empty">还没有音乐或歌词文件。<br>'
-                    f'拖拽或选择 <code>.mp3/.m4a/.flac/.wav/.lrc</code> 上传到上方区域，'
-                    f'然后在手表 <strong>音乐播放器 → 同步歌曲与歌词</strong> 一键拉取。</div>'
-                    if not music_rows
-                    else "\n".join(music_rows)
+                tracks = sorted(
+                    [p for p in resolved_music_dir.iterdir() if p.is_file() and is_safe_music_name(p.name)],
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
                 )
                 files = sorted(
                     [p for p in out_dir.iterdir() if p.is_file() and is_safe_opus_name(p.name)],
@@ -1087,33 +903,30 @@ def make_handler(
                     else "\n".join(vid_rows)
                 )
 
-                log_entries: list[tuple[str, Path]] = []
-                for cat in LOG_CATEGORIES:
-                    cdir = resolved_log_dir / cat
-                    if cdir.is_dir():
-                        for p in cdir.iterdir():
-                            if p.is_file() and not p.name.startswith("."):
-                                log_entries.append((cat, p))
-                log_entries.sort(key=lambda item: item[1].stat().st_mtime, reverse=True)
-                log_rows = []
-                for cat, p in log_entries:
+                music_rows = []
+                for p in tracks:
                     st = p.stat()
                     mtime = dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-                    safe_disp = html.escape(f"[{cat}] {p.name}")
-                    safe_url = f"/logs/{quote(cat)}/{quote(p.name)}"
-                    dl_name = html.escape(f"{cat}_{p.name}")
-                    log_rows.append(
+                    safe_disp = html.escape(p.name)
+                    safe_url = "/music/" + quote(p.name, safe="")
+                    enc_name = quote(p.name, safe="")
+                    music_rows.append(
                         f'<div class="card">'
                         f'<div class="meta"><strong>{safe_disp}</strong>'
                         f'<span>{format_size(st.st_size)} · {mtime}</span></div>'
-                        f'<div class="actions"><a class="btn" href="{safe_url}" download="{dl_name}">查看 / 下载日志</a></div>'
+                        f'<audio controls preload="none" src="{safe_url}"></audio>'
+                        f'<div class="actions">'
+                        f'<a class="btn" href="{safe_url}" download="{safe_disp}">下载</a> '
+                        f'<button class="btn btn-del" onclick="delMusic(\'{enc_name}\')">删除</button>'
+                        f'</div>'
                         f'</div>'
                     )
-                empty_log_html = (
-                    '<div class="empty">还没有收到系统日志。<br>'
-                    '请在手表打开 <strong>Canopus Manager → 录音与日志导出 → 一键高速导出系统日志</strong>。</div>'
-                    if not log_rows
-                    else "\n".join(log_rows)
+                empty_music_html = (
+                    '<div class="empty">还没有待传音乐。<br>'
+                    '把 <code>.mp3 / .m4a / .aac / .ogg / .opus / .wav / .flac</code> 拖到上方虚线框（或点击选歌），'
+                    '然后在手表打开 <strong>Canopus Manager → 录音导出 → 一键拉取手机/电脑音乐</strong> 即可自动同步到 <code>/data/music/</code>！</div>'
+                    if not music_rows
+                    else "\n".join(music_rows)
                 )
 
                 page = f"""<!doctype html>
@@ -1138,14 +951,15 @@ def make_handler(
   audio {{ width: 100%; height: 40px; }}
   .actions {{ margin-top: 8px; text-align: right; }}
   .btn {{ display: inline-block; background: #2563eb; color: #fff; text-decoration: none;
-          padding: 6px 12px; border-radius: 8px; font-size: 13px; border: 0; cursor: pointer; }}
-  .btn-del {{ background: #b91c1c; }}
-  .dropzone {{ border: 2px dashed #475569; border-radius: 12px; padding: 18px;
-               text-align: center; background: #1e293b; margin-bottom: 12px; }}
-  .dropzone.drag {{ border-color: #38bdf8; background: #172554; }}
-  .dropzone label {{ display: inline-block; margin-top: 8px; }}
-  .opt-row {{ margin-top: 10px; font-size: 13px; color: #cbd5e1; }}
-  #musicStatus {{ margin-top: 8px; font-size: 13px; color: #38bdf8; min-height: 18px; }}
+          padding: 6px 12px; border-radius: 8px; font-size: 13px; }}
+  .btn-del {{ background: #dc2626; border: none; cursor: pointer; }}
+  .dropzone {{ border: 2px dashed #38bdf8; border-radius: 14px; padding: 22px 16px;
+               text-align: center; background: #172554; cursor: pointer; margin-bottom: 12px;
+               transition: background 0.15s, border-color 0.15s; }}
+  .dropzone.over {{ background: #1e3a8a; border-color: #7dd3fc; }}
+  .dropzone p {{ margin: 4px 0; font-size: 14px; }}
+  .dropzone small {{ color: #94a3b8; font-size: 12px; }}
+  #upload-status {{ font-size: 13px; color: #7dd3fc; margin-bottom: 12px; min-height: 18px; }}
   .empty {{ background: #1e293b; border-radius: 12px; padding: 20px; text-align: center;
             color: #94a3b8; line-height: 1.7; }}
 </style>
@@ -1153,63 +967,66 @@ def make_handler(
 <body>
 <div class="wrap">
   <h1>REDMI Watch 5 eSIM 明文高速传输中转站</h1>
-  <h2>一、已接收录音（共 {len(files)} 条）</h2>
+  <h2>一、传音乐到手表（共 {len(tracks)} 首 · 配合 vib_player v1.2.0）</h2>
+  <div class="sub">音乐目录：{html.escape(str(resolved_music_dir))} · 传完后在手表点「一键拉取手机/电脑音乐」即可同步到 <code>/data/music/</code></div>
+  <div id="dropzone" class="dropzone" onclick="document.getElementById('music-input').click()">
+    <p><strong>拖拽音乐文件到这里，或点击选择本地音乐</strong></p>
+    <small>支持 .mp3 / .m4a / .aac / .ogg / .opus / .wav / .flac（单文件 ≤ 64 MB，支持多选）</small>
+    <input id="music-input" type="file" multiple accept=".mp3,.m4a,.aac,.ogg,.opus,.wav,.flac,audio/*" style="display:none">
+  </div>
+  <div id="upload-status"></div>
+  {empty_music_html}
+  <h2>二、已接收录音（共 {len(files)} 条）</h2>
   <div class="sub">保存目录：{html.escape(str(out_dir))}</div>
   {empty_html}
-  <h2>二、明文高速视频源（共 {len(vids)} 个）</h2>
+  <h2>三、明文高速视频源（共 {len(vids)} 个）</h2>
   <div class="sub">视频目录：{html.escape(str(resolved_video_dir))} · 支持 Range 断点续传与零 TLS 边下边播</div>
   {empty_vid_html}
-  <h2>三、已接收系统日志（共 {len(log_entries)} 个）</h2>
-  <div class="sub">日志目录：{html.escape(str(resolved_log_dir))} · 按 crash / power / canopus 分类保存</div>
-  {empty_log_html}
-  <h2>四、音乐与歌词同步 WatchMusic（共 {len(mfiles)} 个）</h2>
-  <div class="sub">音乐目录：{html.escape(str(resolved_music_dir))} · 清单：<code>/music_manifest.txt</code></div>
-  <div class="dropzone" id="musicDrop">
-    <div>拖拽音频 / <code>.lrc</code> 歌词到此，或点击选择多个文件</div>
-    <label class="btn" for="musicPicker">选择文件上传</label>
-    <input id="musicPicker" type="file" multiple accept=".mp3,.m4a,.aac,.ogg,.opus,.flac,.wav,.lrc" style="display:none">
-    <div class="opt-row"><label><input type="checkbox" id="optTranscode"> 自动转码为 128k MP3 省空间（需本机安装 ffmpeg）</label></div>
-    <div id="musicStatus"></div>
-  </div>
-  {empty_music_html}
 </div>
 <script>
-(function() {{
-  const drop = document.getElementById('musicDrop');
-  const picker = document.getElementById('musicPicker');
-  const statusEl = document.getElementById('musicStatus');
-  const tcEl = document.getElementById('optTranscode');
-  async function uploadFiles(fileList) {{
-    if (!fileList || !fileList.length) return;
-    const fd = new FormData();
-    if (tcEl && tcEl.checked) fd.append('transcode', '1');
-    for (const f of fileList) fd.append('file', f, f.name);
-    statusEl.textContent = '正在上传 ' + fileList.length + ' 个文件...';
+const dz = document.getElementById('dropzone');
+const inp = document.getElementById('music-input');
+const st = document.getElementById('upload-status');
+async function uploadFiles(fileList) {{
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  let ok = 0, fail = 0;
+  for (let i = 0; i < files.length; i++) {{
+    const f = files[i];
+    st.textContent = `正在上传 (${{i + 1}}/${{files.length}}): ${{f.name}} ...`;
     try {{
-      const qs = (tcEl && tcEl.checked) ? '?transcode=1' : '';
-      const r = await fetch('/music/upload' + qs, {{ method: 'POST', body: fd }});
-      const txt = await r.text();
-      if (!r.ok) {{ statusEl.textContent = '上传失败: ' + txt; return; }}
-      statusEl.textContent = '上传成功，正在刷新...';
-      location.reload();
+      const res = await fetch('/api/music/upload/' + encodeURIComponent(f.name), {{
+        method: 'PUT',
+        body: f,
+      }});
+      if (res.ok) {{
+        ok++;
+      }} else {{
+        fail++;
+        const txt = await res.text();
+        st.textContent = `上传失败: ${{f.name}} (${{txt}})`;
+      }}
     }} catch (e) {{
-      statusEl.textContent = '上传异常: ' + e;
+      fail++;
+      st.textContent = `网络错误: ${{f.name}}`;
     }}
   }}
-  if (picker) picker.addEventListener('change', () => uploadFiles(picker.files));
-  if (drop) {{
-    ['dragenter','dragover'].forEach(ev => drop.addEventListener(ev, e => {{ e.preventDefault(); drop.classList.add('drag'); }}));
-    ['dragleave','drop'].forEach(ev => drop.addEventListener(ev, e => {{ e.preventDefault(); drop.classList.remove('drag'); }}));
-    drop.addEventListener('drop', e => uploadFiles(e.dataTransfer && e.dataTransfer.files));
-  }}
-  document.querySelectorAll('[data-del]').forEach(btn => {{
-    btn.addEventListener('click', async () => {{
-      const nm = btn.getAttribute('data-del');
-      const r = await fetch('/music/delete?name=' + nm, {{ method: 'POST' }});
-      if (r.ok) location.reload();
-    }});
-  }});
-}})();
+  st.textContent = `上传完成：成功 ${{ok}} 首` + (fail ? `，失败 ${{fail}} 首` : '，正在刷新列表...');
+  if (ok > 0) setTimeout(() => location.reload(), 500);
+}}
+inp.addEventListener('change', () => uploadFiles(inp.files));
+dz.addEventListener('dragover', (e) => {{ e.preventDefault(); dz.classList.add('over'); }});
+dz.addEventListener('dragleave', () => dz.classList.remove('over'));
+dz.addEventListener('drop', (e) => {{
+  e.preventDefault();
+  dz.classList.remove('over');
+  uploadFiles(e.dataTransfer.files);
+}});
+async function delMusic(encName) {{
+  if (!confirm('确认删除这首待传音乐？')) return;
+  const res = await fetch('/api/music/' + encName, {{ method: 'DELETE' }});
+  if (res.ok) location.reload();
+}}
 </script>
 </body>
 </html>
@@ -1239,14 +1056,9 @@ def main() -> int:
         help="Directory of local .mp4/.m3u8 videos served over plain HTTP /videos/ (auto-detects Termux WatchVideos or ./WatchVideos)",
     )
     parser.add_argument(
-        "--log-dir",
-        default="",
-        help="Output directory for exported watch logs (auto-detects Termux WatchLogs or ./WatchLogs)",
-    )
-    parser.add_argument(
         "--music-dir",
         default="",
-        help="Directory of local audio & .lrc files synced via /music/ (auto-detects Termux WatchMusic or ./WatchMusic)",
+        help="Directory of local music files served over /music/ and web drag-drop upload (auto-detects Termux WatchMusic or ./WatchMusic)",
     )
     parser.add_argument(
         "--allow-lan-proxy",
@@ -1257,36 +1069,26 @@ def main() -> int:
 
     out_dir = Path(args.dir).expanduser().resolve() if args.dir else detect_default_output_dir()
     video_dir = Path(args.video_dir).expanduser().resolve() if args.video_dir else detect_default_video_dir()
-    log_dir = Path(args.log_dir).expanduser().resolve() if args.log_dir else detect_default_log_dir()
     music_dir = Path(args.music_dir).expanduser().resolve() if args.music_dir else detect_default_music_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
     video_dir.mkdir(parents=True, exist_ok=True)
-    log_dir.mkdir(parents=True, exist_ok=True)
     music_dir.mkdir(parents=True, exist_ok=True)
 
     server = ThreadingHTTPServer(
         (args.host, args.port),
-        make_handler(
-            out_dir,
-            video_dir=video_dir,
-            allow_lan_proxy=args.allow_lan_proxy,
-            log_dir=log_dir,
-            music_dir=music_dir,
-        ),
+        make_handler(out_dir, video_dir=video_dir, music_dir=music_dir, allow_lan_proxy=args.allow_lan_proxy),
     )
     lan_ips = detect_lan_ips()
 
     print("=" * 64)
     print("  REDMI Watch 5 eSIM 明文高速传输中转站已启动 (零依赖 Python 版)")
     print("=" * 64)
+    print(f"  音乐中转目录 : {music_dir}  (浏览器打开网页即可拖拽传歌)")
     print(f"  录音保存目录 : {out_dir}")
     print(f"  视频托管目录 : {video_dir}")
-    print(f"  日志保存目录 : {log_dir}")
-    print(f"  音乐同步目录 : {music_dir}")
     print(f"  监听端口     : {args.host}:{args.port}")
     print(f"  手机 Termux  : http://127.0.0.1:{args.port}  (手表默认地址，零 TLS 开销)")
     print(f"  视频直链前缀 : http://127.0.0.1:{args.port}/videos/<文件名>.mp4")
-    print(f"  音乐同步清单 : http://127.0.0.1:{args.port}/music_manifest.txt")
     proxy_scope = "局域网 + 本机" if args.allow_lan_proxy else "仅本机 127.0.0.1 (Termux bt-net)"
     print(f"  TLS 卸载反代 : http://127.0.0.1:{args.port}/proxy?url=<HTTPS地址> ({proxy_scope})")
     for ip in lan_ips:
