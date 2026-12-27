@@ -1,0 +1,18 @@
+schema = 1
+
+[module]
+id = "music_player"
+version = "1.0.0"
+version_code = 1
+kind = "target"
+language = "c"
+lifecycle = "removable"
+canopus_abi = "2"
+description = "Native speaker music player for REDMI Watch 5 eSIM (o65m 3.110.078) via mediad Music stream with 100-step float volume, playlist, seek, loop modes, and background auto-next"
+
+[build]
+sources = ["music_player.c"]
+allowed_constants = ["0x61772d69"]
+
+[targets]
+include = ["redmi-watch-5-esim-3.110.078"]

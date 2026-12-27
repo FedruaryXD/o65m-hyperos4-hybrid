@@ -95,6 +95,12 @@ MODULE_DISPLAY_META: dict[str, dict[str, object]] = {
         "requires_uiboost": False,
         "order": 96,
     },
+    "music_player": {
+        "title": "本地音乐播放器（扬声器原生）",
+        "description": "直调原厂 mediad Music 音频流驱动手表扬声器发声：支持 MP3/M4A/WAV/OGG/AAC/FLAC 曲库扫描、100 档精确音量与持久化记忆、快进/快退 ±15s、顺序/单曲/列表循环与后台自动切歌、防休眠锁及 CanopusConnect 远程控制（与振动马达发声的 VibMusic 互不冲突）。",
+        "requires_uiboost": False,
+        "order": 96,
+    },
     "audio_probe": {
         "title": "纯音频扬声器探针（测试用）",
         "description": "【测试用】直调 mediad 纯音频管线（Music / InMedia1），内置 440Hz 2秒测试 WAV 生成器，用于实机验证扬声器发声、硬浮点音量调节、暂停恢复与退出淡出。",

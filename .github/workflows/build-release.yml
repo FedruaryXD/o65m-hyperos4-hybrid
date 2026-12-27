@@ -300,6 +300,8 @@ jobs:
           test -f "release_assets/breath_h4-${BREATH_H4_VER}.canopus"
           AUDIO_PROBE_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("canopus/modules/audio-probe-o65m/Canopus.toml", "rb"))["module"]["version"])')
           test -f "release_assets/audio_probe-${AUDIO_PROBE_VER}.canopus"
+          MUSIC_PLAYER_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("canopus/modules/music-player-o65m/Canopus.toml", "rb"))["module"]["version"])')
+          test -f "release_assets/music_player-${MUSIC_PLAYER_VER}.canopus"
           VIB_PLAYER_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("canopus/modules/vib-player-o65m/Canopus.toml", "rb"))["module"]["version"])')
           test -f "release_assets/vib_player-${VIB_PLAYER_VER}.canopus"
 
@@ -674,6 +676,11 @@ jobs:
           "$CANOPUS_BIN" package --manifest canopus/modules/audio-probe-o65m/Canopus.toml \
             --output "out_canopus/audio_probe-${AUDIO_PROBE_VER}.canopus"
           "$CANOPUS_BIN" package verify "out_canopus/audio_probe-${AUDIO_PROBE_VER}.canopus"
+          MUSIC_PLAYER_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("canopus/modules/music-player-o65m/Canopus.toml", "rb"))["module"]["version"])')
+          "$CANOPUS_BIN" build --manifest canopus/modules/music-player-o65m/Canopus.toml
+          "$CANOPUS_BIN" package --manifest canopus/modules/music-player-o65m/Canopus.toml \
+            --output "out_canopus/music_player-${MUSIC_PLAYER_VER}.canopus"
+          "$CANOPUS_BIN" package verify "out_canopus/music_player-${MUSIC_PLAYER_VER}.canopus"
           VIB_PLAYER_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("canopus/modules/vib-player-o65m/Canopus.toml", "rb"))["module"]["version"])')
           cp "canopus/modules/vib-player-o65m/vib_player-${VIB_PLAYER_VER}.canopus" \
             "out_canopus/vib_player-${VIB_PLAYER_VER}.canopus"
