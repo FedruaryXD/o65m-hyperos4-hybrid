@@ -67,14 +67,9 @@ class LiquidGlassControlCenterTests(unittest.TestCase):
         open_tile = render_liquid_glass_tile(mask, mode="open")
         self.assertEqual(open_tile.getpixel((0, 0))[3], 0)
         open_bg = open_tile.getpixel((64, 20))
-        self.assertTrue(220 <= open_bg[3] <= 255)
-        self.assertGreaterEqual(open_bg[0], 235)
-        self.assertGreaterEqual(open_bg[1], 240)
-        self.assertGreaterEqual(open_bg[2], 248)
+        self.assertEqual(open_bg, (232, 235, 243, 255))  # exact Q65 #E8EBF3 ceramic ice-white
         open_glyph = open_tile.getpixel((64, 64))
-        self.assertEqual(open_glyph[3], 255)
-        self.assertGreaterEqual(open_glyph[2], 230)
-        self.assertGreaterEqual(open_glyph[2] - open_glyph[0], 180)
+        self.assertEqual(open_glyph, (71, 136, 255, 255))  # exact Q65 #4788FF HyperOS 4 blue
         rt_mask = extract_glyph_mask(open_tile)
         self.assertGreater(rt_mask[64][64], 0.95)
         self.assertLess(rt_mask[14][64], 0.05)
@@ -109,10 +104,15 @@ class LiquidGlassControlCenterTests(unittest.TestCase):
         pil_open = decode_lvgl_v9_i8_to_pil(staged[h_open])
         self.assertTrue(18 <= pil_close.getpixel((64, 20))[3] <= 45)
         pil_open_bg = pil_open.getpixel((64, 20))
-        self.assertTrue(215 <= pil_open_bg[3] <= 255)
-        self.assertGreaterEqual(min(pil_open_bg[:3]), 230)
+        self.assertGreaterEqual(pil_open_bg[3], 250)
+        self.assertTrue(225 <= pil_open_bg[0] <= 240)
+        self.assertTrue(228 <= pil_open_bg[1] <= 242)
+        self.assertTrue(236 <= pil_open_bg[2] <= 250)
         pil_open_glyph = pil_open.getpixel((64, 64))
-        self.assertGreaterEqual(pil_open_glyph[2] - pil_open_glyph[0], 170)
+        # disturb_open uses Q65 iris purple #785AFF (120, 90, 255)
+        self.assertGreaterEqual(pil_open_glyph[2], 240)
+        self.assertGreaterEqual(pil_open_glyph[0], 105)
+        self.assertLessEqual(pil_open_glyph[1], 105)
         self.assertEqual(infer_tile_mode(h_open, pil_open), "open")
 
     def test_charge_white_strips_opaque_black_background(self) -> None:
@@ -189,6 +189,31 @@ class LiquidGlassControlCenterTests(unittest.TestCase):
             sum(1 for y in range(bh) for x in range(bw) if bpx[x, y][3] > 200 and max(bpx[x, y][:3]) < 30),
             0,
         )
+
+
+    def test_q65_synthesized_glyphs_for_o65m_exclusive_tiles(self) -> None:
+        from PIL import Image, ImageDraw
+
+        # Dummy 128x128 stock circular tiles
+        dummy = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+        d = ImageDraw.Draw(dummy)
+        d.ellipse((1, 1, 126, 126), fill=(32, 32, 32, 255))
+        d.rectangle((56, 56, 72, 72), fill=(255, 255, 255, 255))
+        raw = encode_lvgl_v9_i8(dummy, compress=True)
+
+        names = [
+            "air_mode_close.bin", "air_mode_open.bin", "air_mode_forbid.bin",
+            "mobile_network_close.bin", "mobile_network_open.bin", "mobile_network_forbid.bin",
+            "interconnect_close.bin", "interconnect_open.bin",
+        ]
+        entries = {bkdr1313(n): raw for n in names}
+        staged = restyle_control_center_liquid_glass(entries)
+        self.assertEqual(len(staged), len(names))
+        for n in ("air_mode_open.bin", "mobile_network_open.bin", "interconnect_open.bin"):
+            im = decode_lvgl_v9_i8_to_pil(staged[bkdr1313(n)])
+            bg = im.getpixel((64, 16))
+            self.assertGreaterEqual(bg[3], 250)
+            self.assertTrue(225 <= bg[0] <= 240 and 236 <= bg[2] <= 250)
 
 
 if __name__ == "__main__":

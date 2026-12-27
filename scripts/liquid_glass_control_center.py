@@ -67,6 +67,22 @@ CONTROL_CENTER_TILE_MODES: Dict[int, str] = {
     bkdr1313("mobile_network_forbid.bin"): "forbid",
 }
 
+# Exact HyperOS 4 (Q65 Redmi Watch 7) active-tile palette extracted from
+# `app/control_center/icon/{raise_open,game_mode_on,mute_open,not_disturb_open}.bin`:
+#   - Ceramic ice-white disc: #E8EBF3 (232, 235, 243, 255)
+#   - Default active glyph:   #4788FF (71, 136, 255)  (raise/air/cellular/fusion/bright/earphone)
+#   - Mute active glyph:      #FA4238 (250, 66, 56)   (mute_open)
+#   - DND active glyph:       #785AFF (120, 90, 255)  (disturb_open)
+Q65_OPEN_BG_RGB = (232.0, 235.0, 243.0)
+Q65_OPEN_GLYPH_BLUE = (71.0, 136.0, 255.0)
+Q65_OPEN_GLYPH_RED = (250.0, 66.0, 56.0)
+Q65_OPEN_GLYPH_PURPLE = (120.0, 90.0, 255.0)
+
+CONTROL_CENTER_OPEN_GLYPH_RGB: Dict[int, Tuple[float, float, float]] = {
+    bkdr1313("mute_open.bin"): Q65_OPEN_GLYPH_RED,
+    bkdr1313("disturb_open.bin"): Q65_OPEN_GLYPH_PURPLE,
+}
+
 
 def _decode_i8_body(data: bytes) -> Optional[Tuple[int, int, int, int, bytes]]:
     from port_q65_assets import decode_lvgl_v9_i8_body
@@ -206,8 +222,114 @@ def extract_glyph_mask(img) -> list[list[float]]:
     return raw
 
 
-def render_liquid_glass_tile(glyph_mask: list[list[float]], mode: str = "close"):
-    """Render a 128x128 WatchOS-26 / HyperOS-4 Liquid Glass circular button."""
+def _mask_from_ss4(draw_fn) -> list[list[float]]:
+    """Render a 512x512 (4x supersampled) glyph mask and downsample to 128x128."""
+    from PIL import Image, ImageDraw
+
+    scale = 4
+    img = Image.new("L", (128 * scale, 128 * scale), 0)
+    draw = ImageDraw.Draw(img)
+    draw_fn(draw, scale)
+    small = img.resize((128, 128), Image.LANCZOS)
+    px = small.load()
+    return [[px[x, y] / 255.0 for x in range(128)] for y in range(128)]
+
+
+def _draw_rounded_poly(draw, pts, radius: float, fill: int = 255) -> None:
+    draw.polygon(pts, fill=fill)
+    if radius > 0.0:
+        w = max(1, int(round(radius * 2.0)))
+        n = len(pts)
+        for i in range(n):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % n]
+            draw.line([(x1, y1), (x2, y2)], fill=fill, width=w)
+            draw.ellipse((x1 - radius, y1 - radius, x1 + radius, y1 + radius), fill=fill)
+
+
+def _draw_q65_air_mode_glyph(draw, s: int) -> None:
+    """Q65 HyperOS 4 rounded chunky airplane silhouette (for o65m air_mode_*)."""
+    cx, cy = 64.0 * s, 64.0 * s
+    fw = 5.3 * s
+    draw.rounded_rectangle([cx - fw, cy - 28.0 * s, cx + fw, cy + 25.0 * s], radius=fw, fill=255)
+    lw = [
+        (cx - 2.0 * s, cy - 10.0 * s),
+        (cx - 28.0 * s, cy + 4.5 * s),
+        (cx - 28.0 * s, cy + 10.2 * s),
+        (cx - 2.0 * s, cy + 3.2 * s),
+    ]
+    rw = [
+        (cx + 2.0 * s, cy - 10.0 * s),
+        (cx + 28.0 * s, cy + 4.5 * s),
+        (cx + 28.0 * s, cy + 10.2 * s),
+        (cx + 2.0 * s, cy + 3.2 * s),
+    ]
+    _draw_rounded_poly(draw, lw, 2.7 * s, 255)
+    _draw_rounded_poly(draw, rw, 2.7 * s, 255)
+    lt = [
+        (cx - 2.0 * s, cy + 16.5 * s),
+        (cx - 13.0 * s, cy + 22.5 * s),
+        (cx - 13.0 * s, cy + 26.0 * s),
+        (cx - 2.0 * s, cy + 23.2 * s),
+    ]
+    rt = [
+        (cx + 2.0 * s, cy + 16.5 * s),
+        (cx + 13.0 * s, cy + 22.5 * s),
+        (cx + 13.0 * s, cy + 26.0 * s),
+        (cx + 2.0 * s, cy + 23.2 * s),
+    ]
+    _draw_rounded_poly(draw, lt, 2.1 * s, 255)
+    _draw_rounded_poly(draw, rt, 2.1 * s, 255)
+
+
+def _draw_q65_mobile_network_glyph(draw, s: int) -> None:
+    """Q65 HyperOS 4 chunky rounded bidirectional cellular data arrows (for o65m eSIM data)."""
+    cx, cy = 64.0 * s, 64.0 * s
+    sw = 4.4 * s
+    wing_w = int(round(8.2 * s))
+    r_cap = 4.1 * s
+
+    # Left arrow (down)
+    lx = cx - 14.5 * s
+    draw.rounded_rectangle([lx - sw, cy - 25.5 * s, lx + sw, cy + 20.5 * s], radius=sw, fill=255)
+    draw.line([(lx, cy + 22.5 * s), (lx - 11.5 * s, cy + 11.0 * s)], fill=255, width=wing_w)
+    draw.line([(lx, cy + 22.5 * s), (lx + 10.0 * s, cy + 12.5 * s)], fill=255, width=wing_w)
+    for px_, py_ in [(lx, cy + 22.5 * s), (lx - 11.5 * s, cy + 11.0 * s), (lx + 10.0 * s, cy + 12.5 * s)]:
+        draw.ellipse((px_ - r_cap, py_ - r_cap, px_ + r_cap, py_ + r_cap), fill=255)
+
+    # Right arrow (up)
+    rx = cx + 14.5 * s
+    draw.rounded_rectangle([rx - sw, cy - 20.5 * s, rx + sw, cy + 25.5 * s], radius=sw, fill=255)
+    draw.line([(rx, cy - 22.5 * s), (rx + 11.5 * s, cy - 11.0 * s)], fill=255, width=wing_w)
+    draw.line([(rx, cy - 22.5 * s), (rx - 10.0 * s, cy - 12.5 * s)], fill=255, width=wing_w)
+    for px_, py_ in [(rx, cy - 22.5 * s), (rx + 11.5 * s, cy - 11.0 * s), (rx - 10.0 * s, cy - 12.5 * s)]:
+        draw.ellipse((px_ - r_cap, py_ - r_cap, px_ + r_cap, py_ + r_cap), fill=255)
+
+
+def _draw_q65_fusion_glyph(draw, s: int) -> None:
+    """Q65 HyperOS 4 3-circle HyperConnect / Fusion glyph (matching q65 icon/fusion.bin)."""
+    for x, y, r in ((51.5, 53.5, 16.5), (82.5, 59.5, 11.5), (67.5, 81.5, 9.5)):
+        draw.ellipse(((x - r) * s, (y - r) * s, (x + r) * s, (y + r) * s), fill=255)
+
+
+Q65_SYNTHESIZED_GLYPHS = {
+    bkdr1313("air_mode_close.bin"): _draw_q65_air_mode_glyph,
+    bkdr1313("air_mode_open.bin"): _draw_q65_air_mode_glyph,
+    bkdr1313("air_mode_forbid.bin"): _draw_q65_air_mode_glyph,
+    bkdr1313("mobile_network_close.bin"): _draw_q65_mobile_network_glyph,
+    bkdr1313("mobile_network_open.bin"): _draw_q65_mobile_network_glyph,
+    bkdr1313("mobile_network_forbid.bin"): _draw_q65_mobile_network_glyph,
+    bkdr1313("interconnect_close.bin"): _draw_q65_fusion_glyph,
+    bkdr1313("interconnect_open.bin"): _draw_q65_fusion_glyph,
+}
+
+
+def render_liquid_glass_tile(
+    glyph_mask: list[list[float]],
+    mode: str = "close",
+    open_glyph_rgb: Optional[Tuple[float, float, float]] = None,
+):
+    """Render a 128x128 Q65 HyperOS 4 / Liquid Glass circular button."""
     from PIL import Image
 
     w, h = 128, 128
@@ -245,16 +367,14 @@ def render_liquid_glass_tile(glyph_mask: list[list[float]], mode: str = "close")
             rim_band = rim_band * rim_band * (3.0 - 2.0 * rim_band)  # smoothstep
 
             if mode == "open":
-                # Active HyperOS 4 Liquid Glass: luminous ice-white frosted glass body +
-                # crisp pure-white Fresnel specular rim + vivid HyperOS 4 blue glyph.
-                # High opacity (~232..246) keeps the tile unmistakably white over any
-                # blurred watchface while preserving a soft glass rim and round-trip
-                # compatibility with infer_tile_mode() / extract_glyph_mask().
-                body_r, body_g, body_b = 246.0, 249.0, 255.0
-                body_a = 232.0 + 14.0 * (r_norm ** 3.0)
-                rim_a = rim_band * (110.0 + 145.0 * rim_dir)
+                # Authentic Q65 HyperOS 4 active tile: solid ceramic ice-white disc (#E8EBF3,
+                # alpha 255) with a delicate pure-white Fresnel rim + Q65 semantic glyph tint
+                # (#4788FF blue default, #FA4238 red for mute, #785AFF purple for DND).
+                body_r, body_g, body_b = Q65_OPEN_BG_RGB
+                body_a = 255.0
+                rim_a = rim_band * (40.0 + 95.0 * rim_dir)
                 rim_r, rim_g, rim_b = 255.0, 255.0, 255.0
-                glyph_rgb = (24.0, 108.0, 255.0)
+                glyph_rgb = open_glyph_rgb if open_glyph_rgb is not None else Q65_OPEN_GLYPH_BLUE
                 glyph_a = 255.0
             elif mode == "forbid":
                 # Disabled Liquid Glass v2: ultra-sheer smoked glass + muted icon
@@ -363,8 +483,10 @@ def restyle_control_center_liquid_glass(entries: Dict[int, bytes]) -> Dict[int, 
         if src_img is None or not _is_circular_tile(src_img):
             continue
         mode = infer_tile_mode(entry_hash, src_img)
-        glyph_mask = extract_glyph_mask(src_img)
-        glass_img = render_liquid_glass_tile(glyph_mask, mode=mode)
+        synth_fn = Q65_SYNTHESIZED_GLYPHS.get(entry_hash)
+        glyph_mask = _mask_from_ss4(synth_fn) if synth_fn is not None else extract_glyph_mask(src_img)
+        open_rgb = CONTROL_CENTER_OPEN_GLYPH_RGB.get(entry_hash) if mode == "open" else None
+        glass_img = render_liquid_glass_tile(glyph_mask, mode=mode, open_glyph_rgb=open_rgb)
         compress = dec[3] == LV_IMAGE_FLAGS_COMPRESSED
         new_payload = encode_lvgl_v9_i8(glass_img, compress=compress)
         # Round-trip header verification
