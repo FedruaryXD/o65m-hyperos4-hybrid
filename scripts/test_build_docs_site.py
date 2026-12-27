@@ -65,6 +65,7 @@ class TestBuildDocsSite(unittest.TestCase):
             self.assertIn("/api/feedback/upload", fb_html)
             self.assertIn("单文件 ≤ 25 MB", fb_html)
             self.assertIn("/api/feedback/files/", worker_js)
+            self.assertIn("/api/ephemeris", worker_js)
 
 
 if __name__ == "__main__":

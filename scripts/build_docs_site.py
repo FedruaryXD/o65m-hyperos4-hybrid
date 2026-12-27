@@ -474,9 +474,64 @@ async function ensureSchema(db) {
   await db.prepare(ATTACHMENTS_SCHEMA_SQL).run();
 }
 
+const EPH_UPSTREAM_BASE = "https://download.sxsznb.cn/api/Ephemeris/";
+
+async function handleEphemerisProxy(request, url, ctx) {
+  const m = url.pathname.match(/^\/api\/ephemeris\/(gps|bds|gal)$/);
+  if (!m) {
+    return jsonResp({ error: "INVALID_TYPE", message: "type must be gps, bds, or gal" }, 400);
+  }
+  const kind = m[1];
+  const cache = caches.default;
+  const cacheKey = new Request(url.origin + "/api/ephemeris/" + kind, { method: "GET" });
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    return cached;
+  }
+  try {
+    const upResp = await fetch(EPH_UPSTREAM_BASE + kind, {
+      headers: { "User-Agent": "o65m-canopus-ephemeris/1.0" },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!upResp.ok) {
+      return jsonResp({ error: "UPSTREAM_ERROR", status: upResp.status }, 502);
+    }
+    const buf = await upResp.arrayBuffer();
+    const len = buf.byteLength;
+    if (len < 4032 || len > 131072 || (len % 72) !== 0) {
+      return jsonResp({ error: "INVALID_ELPO_SIZE", size: len }, 502);
+    }
+    const resp = new Response(buf, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(len),
+        "Cache-Control": "public, max-age=1800",
+        "X-Ephemeris-Kind": kind,
+        ...CORS_HEADERS,
+      },
+    });
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+    }
+    return resp;
+  } catch (err) {
+    return jsonResp({ error: "UPSTREAM_FETCH_FAILED", detail: String(err) }, 502);
+  }
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/api/ephemeris")) {
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: CORS_HEADERS });
+      }
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return jsonResp({ error: "METHOD_NOT_ALLOWED" }, 405);
+      }
+      return handleEphemerisProxy(request, url, ctx);
+    }
     if (!url.pathname.startsWith("/api/feedback")) {
       return env.ASSETS.fetch(request);
     }
