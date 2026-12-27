@@ -155,6 +155,10 @@
 #define MVG_NO_SPRING_ANIM_PATH        "/data/no_spring_anim"
 #define MVG_NO_MEDIA_ISLAND_PATH       "/data/no_media_island"
 #define MVG_NO_STATUS_ISLAND_PATH      "/data/no_status_island"
+#ifndef FW_LV_IMAGE_SET_INNER_ALIGN
+#define FW_LV_IMAGE_SET_INNER_ALIGN    0x60aa2fb9u /* lv_image_set_inner_align */
+#endif
+#define MVG_IMAGE_ALIGN_TOP_LEFT       1u          /* LV_IMAGE_ALIGN_TOP_LEFT */
 #define MVG_STYLE_WIDTH                1u
 #define MVG_STYLE_CLIP_CORNER          13u
 #define MVG_EVENT_PRESSED              1u
@@ -1020,6 +1024,8 @@ static void mvg_island_apply_layout(int32_t w, int32_t h, int32_t y)
                 {
                     mvg_lv_image_dsc_t *dsc = &g_mvg.pill_blur_dsc[g_mvg.pill_blur_dsc_idx];
                     CALL_FW(fn_lv_image_set_src_t, FW_LV_IMAGE_SET_SRC)(g_mvg.pill_blur_img, dsc);
+                    CALL_FW(fn_lv_image_set_inner_align_t, FW_LV_IMAGE_SET_INNER_ALIGN)(
+                        g_mvg.pill_blur_img, MVG_IMAGE_ALIGN_TOP_LEFT);
                     CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(g_mvg.pill_blur_img, (int32_t)bw, (int32_t)bh);
                     CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(g_mvg.pill_blur_img, MVG_ALIGN_TOP_LEFT, 0, 0);
                     CALL_FW(fn_lv_obj_invalidate_t, FW_LV_OBJ_INVALIDATE)(g_mvg.pill_blur_img);
@@ -1786,6 +1792,8 @@ static int32_t mvg_show_island_ex(const char *banner_text, const char *expanded_
             g_mvg.pill_blur_img = bimg;
             CALL_FW(fn_lv_obj_remove_style_all_t, FW_LV_OBJ_REMOVE_STYLE_ALL)(bimg);
             CALL_FW(fn_lv_image_set_src_t, FW_LV_IMAGE_SET_SRC)(bimg, &g_mvg.pill_blur_dsc[0]);
+            CALL_FW(fn_lv_image_set_inner_align_t, FW_LV_IMAGE_SET_INNER_ALIGN)(
+                bimg, MVG_IMAGE_ALIGN_TOP_LEFT);
             CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(bimg, 102, 30);
             CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(bimg, MVG_FLAG_CLICKABLE);
             CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(bimg, MVG_FLAG_SCROLLABLE);
