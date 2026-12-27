@@ -245,13 +245,16 @@ def render_liquid_glass_tile(glyph_mask: list[list[float]], mode: str = "close")
             rim_band = rim_band * rim_band * (3.0 - 2.0 * rim_band)  # smoothstep
 
             if mode == "open":
-                # Active Liquid Glass v2: clean uniform sheer sapphire-blue glass + single crisp Fresnel rim
-                # (no inner bevel band so 256-color I8 quantization never creates a double-ring halo).
-                body_r, body_g, body_b = 34.0, 128.0, 255.0
-                body_a = 104.0 + 14.0 * (r_norm ** 3.0)
-                rim_a = rim_band * (68.0 + 158.0 * rim_dir)
-                rim_r, rim_g, rim_b = 232.0, 246.0, 255.0
-                glyph_rgb = (255.0, 255.0, 255.0)
+                # Active HyperOS 4 Liquid Glass: luminous ice-white frosted glass body +
+                # crisp pure-white Fresnel specular rim + vivid HyperOS 4 blue glyph.
+                # High opacity (~232..246) keeps the tile unmistakably white over any
+                # blurred watchface while preserving a soft glass rim and round-trip
+                # compatibility with infer_tile_mode() / extract_glyph_mask().
+                body_r, body_g, body_b = 246.0, 249.0, 255.0
+                body_a = 232.0 + 14.0 * (r_norm ** 3.0)
+                rim_a = rim_band * (110.0 + 145.0 * rim_dir)
+                rim_r, rim_g, rim_b = 255.0, 255.0, 255.0
+                glyph_rgb = (24.0, 108.0, 255.0)
                 glyph_a = 255.0
             elif mode == "forbid":
                 # Disabled Liquid Glass v2: ultra-sheer smoked glass + muted icon
@@ -389,7 +392,7 @@ def render_preview_mockup(entries: Dict[int, bytes], preview_path: Path) -> None
     dim = Image.new("RGBA", (432, 514), (10, 8, 18, 72))
     canvas = Image.alpha_composite(bg.convert("RGBA"), dim)
 
-    # 3x3 grid: mix of off-state glass buttons and 2 on-state blue glass buttons
+    # 3x3 grid: mix of off-state glass buttons and 2 on-state white-bg blue-icon HyperOS 4 buttons
     grid_names = [
         "findphone_all.bin", "flashlight_all.bin", "drain_all_OS2.bin",
         "setting_all.bin", "raise_close.bin", "mute_open.bin",

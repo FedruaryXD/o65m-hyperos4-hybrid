@@ -67,9 +67,17 @@ class LiquidGlassControlCenterTests(unittest.TestCase):
         open_tile = render_liquid_glass_tile(mask, mode="open")
         self.assertEqual(open_tile.getpixel((0, 0))[3], 0)
         open_bg = open_tile.getpixel((64, 20))
-        self.assertTrue(95 <= open_bg[3] <= 135)
-        self.assertGreater(open_bg[2], open_bg[0] + 150)  # vibrant blue
-        self.assertEqual(open_tile.getpixel((64, 64)), (255, 255, 255, 255))
+        self.assertTrue(220 <= open_bg[3] <= 255)
+        self.assertGreaterEqual(open_bg[0], 235)
+        self.assertGreaterEqual(open_bg[1], 240)
+        self.assertGreaterEqual(open_bg[2], 248)
+        open_glyph = open_tile.getpixel((64, 64))
+        self.assertEqual(open_glyph[3], 255)
+        self.assertGreaterEqual(open_glyph[2], 230)
+        self.assertGreaterEqual(open_glyph[2] - open_glyph[0], 180)
+        rt_mask = extract_glyph_mask(open_tile)
+        self.assertGreater(rt_mask[64][64], 0.95)
+        self.assertLess(rt_mask[14][64], 0.05)
 
         forbid_tile = render_liquid_glass_tile(mask, mode="forbid")
         self.assertTrue(12 <= forbid_tile.getpixel((64, 20))[3] <= 32)
@@ -100,7 +108,11 @@ class LiquidGlassControlCenterTests(unittest.TestCase):
         pil_close = decode_lvgl_v9_i8_to_pil(staged[h_close])
         pil_open = decode_lvgl_v9_i8_to_pil(staged[h_open])
         self.assertTrue(18 <= pil_close.getpixel((64, 20))[3] <= 45)
-        self.assertTrue(95 <= pil_open.getpixel((64, 20))[3] <= 140)
+        pil_open_bg = pil_open.getpixel((64, 20))
+        self.assertTrue(215 <= pil_open_bg[3] <= 255)
+        self.assertGreaterEqual(min(pil_open_bg[:3]), 230)
+        pil_open_glyph = pil_open.getpixel((64, 64))
+        self.assertGreaterEqual(pil_open_glyph[2] - pil_open_glyph[0], 170)
         self.assertEqual(infer_tile_mode(h_open, pil_open), "open")
 
     def test_charge_white_strips_opaque_black_background(self) -> None:
