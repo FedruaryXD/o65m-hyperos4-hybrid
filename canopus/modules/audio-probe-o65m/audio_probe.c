@@ -1,19 +1,17 @@
 /*
- * audio_probe.c (v1.0.0) — Pure-Audio media_player_* Probe for o65m (3.110.078)
+ * audio_probe.c (v1.0.1) — Pure-Audio media_player_* Probe for o65m (3.110.078)
  *
  * Verifies Vela mediad synchronous pure-audio pipeline ("Music" -> InMedia1 ->
  * afadext -> VolMedia1 -> amix@mix2 -> /dev/audio/pcm0p) without VPU/MPU hacks.
  *
- * Features:
- *   - Built-in 2s 12 kHz s16le mono 440 Hz WAV generator (/data/test.wav) so
- *     playback can be tested immediately without pushing any file.
- *   - Scans /data/test.mp3, /data/test.m4a, /data/test.ogg, /data/test.wav,
- *     /data/music.mp3.
- *   - Exercises open("Music"), set_event_callback, prepare, start, pause,
- *     stop, close, get_position, get_duration, is_playing, and hard-float
- *     set_volume (0.0..1.0 via vmov s0, r1).
- *   - Holds wakelock during active playback and logs events to
- *     /data/audio_probe.log.
+ * v1.0.1 fixes:
+ *   - Standard 16 kHz and 44.1 kHz s16le mono WAV generators (replacing 12 kHz)
+ *     using a 4 KB static write buffer and caching existing files to avoid UI stutter.
+ *   - 100-step (0%..100%, 1% granularity) hard-float volume control via
+ *     media_player_set_volume() called AFTER media_player_prepare(), plus
+ *     live media_player_get_volume() readback.
+ *   - Skips redundant blocking mediad RPCs after COMPLETED/STOPPED so the UI
+ *     stays responsive.
  */
 
 #include "canopus_module_entry.h"
@@ -22,7 +20,7 @@
 #include "canopus_veneer.h"
 
 #define PROBE_MODULE_ID      "audio_probe"
-#define PROBE_MODULE_VERSION "1.0.0"
+#define PROBE_MODULE_VERSION "1.0.1"
 
 #define NUTTX_O_RDONLY 0x0001
 #define NUTTX_O_WRONLY 0x0002
@@ -42,6 +40,7 @@
 #define FW_MP_GET_POS    0x60d8f8a9u
 #define FW_MP_GET_DUR    0x60d8f8e9u
 #define FW_MP_SET_VOL    0x60d8f929u
+#define FW_MP_GET_VOL    0x60d8f965u
 
 #define FW_WL_CREATE     0x60f0498du
 #define FW_WL_ACQUIRE    0x60f04ae1u
@@ -61,51 +60,74 @@ typedef int (*fn_nuttx_write_t)(int fd, const void *buf, uint32_t len);
 typedef int (*fn_nuttx_close_t)(int fd);
 
 enum {
-    EV_PLAY_SCAN = 1u,
-    EV_GEN_WAV   = 2u,
-    EV_PAUSE_RES = 3u,
-    EV_STOP      = 4u,
-    EV_VOL_DOWN  = 5u,
-    EV_VOL_UP    = 6u,
-    EV_REFRESH   = 7u,
+    EV_PLAY_SCAN  = 1u,
+    EV_GEN_WAV_16 = 2u,
+    EV_GEN_WAV_44 = 3u,
+    EV_PAUSE_RES  = 4u,
+    EV_STOP       = 5u,
+    EV_VOL_DOWN10 = 6u,
+    EV_VOL_UP10   = 7u,
+    EV_VOL_DOWN1  = 8u,
+    EV_VOL_UP1    = 9u,
+    EV_REFRESH    = 10u,
 };
 
-/* IEEE-754 float32 bit patterns for 0.0, 0.1, ..., 1.0 (zero soft-float libgcc) */
-static const uint32_t k_vol_f32_bits[11] = {
-    0x00000000u, /* 0.0 */
-    0x3dcccccdu, /* 0.1 */
-    0x3e4ccccdu, /* 0.2 */
-    0x3e99999au, /* 0.3 */
-    0x3ecccccdu, /* 0.4 */
-    0x3f000000u, /* 0.5 */
-    0x3f19999au, /* 0.6 */
-    0x3f333333u, /* 0.7 */
-    0x3f4ccccdu, /* 0.8 */
-    0x3f666666u, /* 0.9 */
-    0x3f800000u, /* 1.0 */
+/* Exact IEEE-754 float32 bit patterns for 0.00..1.00 (101 steps, zero libgcc) */
+static const uint32_t k_vol_101_f32[101] = {
+    0x00000000u, 0x3c23d70au, 0x3ca3d70au, 0x3cf5c28fu, 0x3d23d70au,
+    0x3d4ccccdu, 0x3d75c28fu, 0x3d8f5c29u, 0x3da3d70au, 0x3db851ecu,
+    0x3dcccccdu, 0x3de147aeu, 0x3df5c28fu, 0x3e051eb8u, 0x3e0f5c29u,
+    0x3e19999au, 0x3e23d70au, 0x3e2e147bu, 0x3e3851ecu, 0x3e428f5cu,
+    0x3e4ccccdu, 0x3e570a3du, 0x3e6147aeu, 0x3e6b851fu, 0x3e75c28fu,
+    0x3e800000u, 0x3e851eb8u, 0x3e8a3d71u, 0x3e8f5c29u, 0x3e947ae1u,
+    0x3e99999au, 0x3e9eb852u, 0x3ea3d70au, 0x3ea8f5c3u, 0x3eae147bu,
+    0x3eb33333u, 0x3eb851ecu, 0x3ebd70a4u, 0x3ec28f5cu, 0x3ec7ae14u,
+    0x3ecccccdu, 0x3ed1eb85u, 0x3ed70a3du, 0x3edc28f6u, 0x3ee147aeu,
+    0x3ee66666u, 0x3eeb851fu, 0x3ef0a3d7u, 0x3ef5c28fu, 0x3efae148u,
+    0x3f000000u, 0x3f028f5cu, 0x3f051eb8u, 0x3f07ae14u, 0x3f0a3d71u,
+    0x3f0ccccdu, 0x3f0f5c29u, 0x3f11eb85u, 0x3f147ae1u, 0x3f170a3du,
+    0x3f19999au, 0x3f1c28f6u, 0x3f1eb852u, 0x3f2147aeu, 0x3f23d70au,
+    0x3f266666u, 0x3f28f5c3u, 0x3f2b851fu, 0x3f2e147bu, 0x3f30a3d7u,
+    0x3f333333u, 0x3f35c28fu, 0x3f3851ecu, 0x3f3ae148u, 0x3f3d70a4u,
+    0x3f400000u, 0x3f428f5cu, 0x3f451eb8u, 0x3f47ae14u, 0x3f4a3d71u,
+    0x3f4ccccdu, 0x3f4f5c29u, 0x3f51eb85u, 0x3f547ae1u, 0x3f570a3du,
+    0x3f59999au, 0x3f5c28f6u, 0x3f5eb852u, 0x3f6147aeu, 0x3f63d70au,
+    0x3f666666u, 0x3f68f5c3u, 0x3f6b851fu, 0x3f6e147bu, 0x3f70a3d7u,
+    0x3f733333u, 0x3f75c28fu, 0x3f7851ecu, 0x3f7ae148u, 0x3f7d70a4u,
+    0x3f800000u,
 };
 
 static const char *const k_candidates[] = {
     "/data/test.mp3",
     "/data/test.m4a",
     "/data/test.ogg",
+    "/data/test_44k.wav",
+    "/data/test_16k.wav",
     "/data/test.wav",
     "/data/music.mp3",
 };
+
+/* 4 KB static WAV write buffer to minimize synchronous Flash write() calls */
+static int16_t s_wav_chunk[2048];
 
 static struct {
     void    *mp;
     void    *wl;
     uint8_t  wl_held;
     uint8_t  paused;
-    uint8_t  vol_step; /* 0..10 => 0%..100% */
+    uint8_t  vol_pct; /* 0..100 => 0%..100% (1% stepless granularity) */
+    int      vol_set_rc;
+    int      vol_get_rc;
+    int32_t  vol_readback_pct; /* -1 if unread */
     volatile int last_event;
     volatile int last_ret;
     volatile uint32_t ev_count;
     int      last_rc;
+    uint32_t last_pos_ms;
+    uint32_t last_dur_ms;
     char     active_path[64];
 } s_probe = {
-    0, 0, 0u, 0u, 6u, 0, 0, 0u, 0, ""
+    0, 0, 0u, 0u, 80u, 0, 0, -1, 0, 0, 0u, 0, 0u, 0u, ""
 };
 
 /*
@@ -126,6 +148,37 @@ static int call_mp_set_volume_bits(void *handle, uint32_t f32_bits)
         : "r3", "r12", "lr", "memory", "cc"
     );
     return (int)(intptr_t)r0;
+}
+
+static int32_t f32_bits_to_pct(uint32_t bits)
+{
+    uint32_t exp;
+    uint32_t mant;
+    uint32_t val_q23;
+    uint32_t pct;
+    if ((bits >> 31) != 0u) return 0;
+    exp = (bits >> 23) & 0xffu;
+    if (exp < 119u) return 0;
+    if (exp >= 127u) return 100;
+    mant = (1u << 23) | (bits & 0x7fffffu);
+    val_q23 = mant >> (127u - exp);
+    pct = (((val_q23 >> 8) * 100u) + (1u << 14)) >> 15;
+    if (pct > 100u) pct = 100u;
+    return (int32_t)pct;
+}
+
+static void apply_and_read_volume(void)
+{
+    fn_mp_get_u32_t fn_get_vol = (fn_mp_get_u32_t)(uintptr_t)FW_MP_GET_VOL;
+    uint32_t raw_bits = 0u;
+    if (s_probe.mp == 0) return;
+    s_probe.vol_set_rc = call_mp_set_volume_bits(s_probe.mp, k_vol_101_f32[s_probe.vol_pct]);
+    s_probe.vol_get_rc = fn_get_vol(s_probe.mp, &raw_bits);
+    if (s_probe.vol_get_rc == 0) {
+        s_probe.vol_readback_pct = f32_bits_to_pct(raw_bits);
+    } else {
+        s_probe.vol_readback_pct = -1;
+    }
 }
 
 static uint32_t str_len(const char *s)
@@ -194,23 +247,26 @@ static void put_le32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)((v >> 24) & 0xffu);
 }
 
-/* Generate 2-second 12 kHz s16le mono 440 Hz triangle-wave test WAV at /data/test.wav */
-static int generate_test_wav(void)
+/* Generate 2-second s16le mono 440 Hz triangle-wave WAV using 4 KB buffered writes */
+static int ensure_test_wav(const char *path, uint32_t sample_rate)
 {
     fn_nuttx_open_t fn_open = (fn_nuttx_open_t)(uintptr_t)CANOPUS_SUP_NUTTX_OPEN;
     fn_nuttx_write_t fn_write = (fn_nuttx_write_t)(uintptr_t)CANOPUS_SUP_NUTTX_WRITE;
     fn_nuttx_close_t fn_close = (fn_nuttx_close_t)(uintptr_t)CANOPUS_SUP_NUTTX_CLOSE;
 
-    const uint32_t sample_rate = 12000u;
-    const uint32_t total_samples = 24000u; /* 2.0 s */
+    const uint32_t total_samples = sample_rate * 2u; /* 2.0 s */
     const uint32_t data_bytes = total_samples * 2u;
+    const uint32_t half_sr = sample_rate / 2u;
     uint8_t hdr[44];
-    int16_t chunk[240]; /* 20 ms per write, 480 B on stack */
     int fd;
     uint32_t idx = 0u;
-    uint32_t phase = 0u; /* 0..12000, increments by 440 per sample */
+    uint32_t phase = 0u;
 
-    fd = fn_open("/data/test.wav", NUTTX_O_WRONLY | NUTTX_O_CREAT | NUTTX_O_TRUNC, 0666);
+    if (file_exists(path)) {
+        return 0;
+    }
+
+    fd = fn_open(path, NUTTX_O_WRONLY | NUTTX_O_CREAT | NUTTX_O_TRUNC, 0666);
     if (fd < 0) return fd;
 
     hdr[0] = 'R'; hdr[1] = 'I'; hdr[2] = 'F'; hdr[3] = 'F';
@@ -235,20 +291,20 @@ static int generate_test_wav(void)
     while (idx < total_samples) {
         uint32_t n = total_samples - idx;
         uint32_t i;
-        if (n > 240u) n = 240u;
+        if (n > 2048u) n = 2048u;
         for (i = 0u; i < n; i++) {
-            /* Triangle wave in [-12000, +12000] */
+            /* Triangle wave in [-16000, +16000] */
             int32_t val;
-            if (phase < 6000u) {
-                val = (int32_t)(phase * 4u) - 12000;
+            if (phase < half_sr) {
+                val = (int32_t)((phase * 32000u) / half_sr) - 16000;
             } else {
-                val = 12000 - (int32_t)((phase - 6000u) * 4u);
+                val = 16000 - (int32_t)(((phase - half_sr) * 32000u) / half_sr);
             }
-            chunk[i] = (int16_t)val;
+            s_wav_chunk[i] = (int16_t)val;
             phase += 440u;
-            if (phase >= 12000u) phase -= 12000u;
+            if (phase >= sample_rate) phase -= sample_rate;
         }
-        if (fn_write(fd, chunk, n * 2u) != (int)(n * 2u)) {
+        if (fn_write(fd, s_wav_chunk, n * 2u) != (int)(n * 2u)) {
             fn_close(fd);
             return -2;
         }
@@ -303,6 +359,8 @@ static void stop_and_close(void)
         s_probe.mp = 0;
     }
     s_probe.paused = 0u;
+    s_probe.last_pos_ms = 0u;
+    s_probe.last_dur_ms = 0u;
     release_wakelock();
 }
 
@@ -317,6 +375,8 @@ static int start_file(const char *path)
     stop_and_close();
     hold_wakelock();
 
+    s_probe.last_event = 0;
+    s_probe.last_ret = 0;
     s_probe.mp = fn_open("Music");
     if (s_probe.mp == 0) {
         release_wakelock();
@@ -325,7 +385,6 @@ static int start_file(const char *path)
     }
 
     (void)fn_cb(s_probe.mp, &s_probe, on_media_event);
-    (void)call_mp_set_volume_bits(s_probe.mp, k_vol_f32_bits[s_probe.vol_step]);
 
     rc = fn_prep(s_probe.mp, path, 0);
     if (rc < 0) {
@@ -333,6 +392,9 @@ static int start_file(const char *path)
         stop_and_close();
         return rc;
     }
+
+    /* Apply volume AFTER prepare() so VolMedia1 filter is initialized */
+    apply_and_read_volume();
 
     rc = fn_start(s_probe.mp);
     s_probe.last_rc = rc;
@@ -392,19 +454,23 @@ static int32_t render(const struct canopus_context_v1 *ctx, struct canopus_ui_co
     struct canopus_ui_tree_v1 *tree = 0;
     char state_buf[48];
     char pos_buf[40];
-    char vol_buf[24];
-    uint32_t pos_ms = 0u, dur_ms = 0u;
+    char vol_buf[40];
+    uint32_t pos_ms = s_probe.last_pos_ms;
+    uint32_t dur_ms = s_probe.last_dur_ms;
     int playing = 0;
     uint32_t p;
     int32_t rc;
 
-    if (s_probe.mp != 0) {
+    /* Avoid blocking mediad RPCs once playback has completed or stopped */
+    if (s_probe.mp != 0 && s_probe.last_event != 4 && s_probe.last_event != 6) {
         fn_mp_simple_t fn_playing = (fn_mp_simple_t)(uintptr_t)FW_MP_IS_PLAYING;
         fn_mp_get_u32_t fn_pos = (fn_mp_get_u32_t)(uintptr_t)FW_MP_GET_POS;
         fn_mp_get_u32_t fn_dur = (fn_mp_get_u32_t)(uintptr_t)FW_MP_GET_DUR;
         playing = fn_playing(s_probe.mp);
         (void)fn_pos(s_probe.mp, &pos_ms);
         (void)fn_dur(s_probe.mp, &dur_ms);
+        s_probe.last_pos_ms = pos_ms;
+        s_probe.last_dur_ms = dur_ms;
     }
 
     p = 0u;
@@ -421,8 +487,17 @@ static int32_t render(const struct canopus_context_v1 *ctx, struct canopus_ui_co
     (void)append_str(pos_buf, p, sizeof(pos_buf), " ms");
 
     p = 0u;
-    p = append_i32(vol_buf, p, sizeof(vol_buf), (int32_t)(s_probe.vol_step * 10u));
-    (void)append_str(vol_buf, p, sizeof(vol_buf), "%");
+    p = append_i32(vol_buf, p, sizeof(vol_buf), (int32_t)s_probe.vol_pct);
+    p = append_str(vol_buf, p, sizeof(vol_buf), "%");
+    if (s_probe.vol_readback_pct >= 0) {
+        p = append_str(vol_buf, p, sizeof(vol_buf), " (读回 ");
+        p = append_i32(vol_buf, p, sizeof(vol_buf), s_probe.vol_readback_pct);
+        (void)append_str(vol_buf, p, sizeof(vol_buf), "%)");
+    } else if (s_probe.vol_set_rc != 0) {
+        p = append_str(vol_buf, p, sizeof(vol_buf), " (set=");
+        p = append_i32(vol_buf, p, sizeof(vol_buf), s_probe.vol_set_rc);
+        (void)append_str(vol_buf, p, sizeof(vol_buf), ")");
+    }
 
     rc = ctx->ui->tree_begin(ui, &tree);
     if (rc != CANOPUS_UI_OK) return rc;
@@ -446,36 +521,45 @@ static int32_t render(const struct canopus_context_v1 *ctx, struct canopus_ui_co
     }
     if (rc == CANOPUS_UI_OK) rc = add_status(ctx, tree, 4u, "事件 / 状态", state_buf);
     if (rc == CANOPUS_UI_OK) rc = add_status(ctx, tree, 5u, "播放进度", pos_buf);
-    if (rc == CANOPUS_UI_OK) rc = add_status(ctx, tree, 6u, "软件音量", vol_buf);
+    if (rc == CANOPUS_UI_OK) rc = add_status(ctx, tree, 6u, "100档音量", vol_buf);
     if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
 
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_section_props_v1 sec = {
-            sizeof(sec), "控制操作", str_len("控制操作")
+            sizeof(sec), "标准采样率测试", str_len("标准采样率测试")
         };
         rc = ctx->ui->section(tree, 7u, &sec);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 8u, "生成并播 440Hz WAV", "/data/test.wav (2秒)", EV_GEN_WAV);
+        rc = add_action(ctx, tree, 8u, "播放 16kHz WAV", "/data/test_16k.wav (2秒)", EV_GEN_WAV_16);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 9u, "扫描播放 /data/test.*", "mp3/m4a/ogg/wav", EV_PLAY_SCAN);
+        rc = add_action(ctx, tree, 9u, "播放 44.1kHz WAV", "/data/test_44k.wav (2秒)", EV_GEN_WAV_44);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 10u, s_probe.paused ? "恢复播放" : "暂停播放",
+        rc = add_action(ctx, tree, 10u, "扫描播放 /data/test.*", "mp3/m4a/ogg/wav", EV_PLAY_SCAN);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = add_action(ctx, tree, 11u, s_probe.paused ? "恢复播放" : "暂停播放",
                         "pause / start", EV_PAUSE_RES);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 11u, "停止并释放", "stop + close", EV_STOP);
+        rc = add_action(ctx, tree, 12u, "停止并释放", "stop + close", EV_STOP);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 12u, "音量 +10%", "hard-float s0", EV_VOL_UP);
+        rc = add_action(ctx, tree, 13u, "音量 +1% (精调)", "0..100 连续浮点", EV_VOL_UP1);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 13u, "音量 -10%", "hard-float s0", EV_VOL_DOWN);
+        rc = add_action(ctx, tree, 14u, "音量 -1% (精调)", "0..100 连续浮点", EV_VOL_DOWN1);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 14u, "刷新进度", "读取 position/duration", EV_REFRESH);
+        rc = add_action(ctx, tree, 15u, "音量 +10%", "快速调节", EV_VOL_UP10);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = add_action(ctx, tree, 16u, "音量 -10%", "快速调节", EV_VOL_DOWN10);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = add_action(ctx, tree, 17u, "刷新状态", "读取 position/duration", EV_REFRESH);
     }
     if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
     if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
@@ -501,10 +585,16 @@ static int32_t on_event(const struct canopus_context_v1 *ctx, struct canopus_ui_
     if (event == 0) return CANOPUS_UI_ERR_ARGUMENT;
 
     switch (event->event_id) {
-    case EV_GEN_WAV:
-        s_probe.last_rc = generate_test_wav();
+    case EV_GEN_WAV_16:
+        s_probe.last_rc = ensure_test_wav("/data/test_16k.wav", 16000u);
         if (s_probe.last_rc == 0) {
-            (void)start_file("/data/test.wav");
+            (void)start_file("/data/test_16k.wav");
+        }
+        break;
+    case EV_GEN_WAV_44:
+        s_probe.last_rc = ensure_test_wav("/data/test_44k.wav", 44100u);
+        if (s_probe.last_rc == 0) {
+            (void)start_file("/data/test_44k.wav");
         }
         break;
     case EV_PLAY_SCAN: {
@@ -535,17 +625,21 @@ static int32_t on_event(const struct canopus_context_v1 *ctx, struct canopus_ui_
         stop_and_close();
         s_probe.last_rc = 0;
         break;
-    case EV_VOL_UP:
-        if (s_probe.vol_step < 10u) s_probe.vol_step++;
-        if (s_probe.mp != 0) {
-            s_probe.last_rc = call_mp_set_volume_bits(s_probe.mp, k_vol_f32_bits[s_probe.vol_step]);
-        }
+    case EV_VOL_UP1:
+        if (s_probe.vol_pct < 100u) s_probe.vol_pct++;
+        apply_and_read_volume();
         break;
-    case EV_VOL_DOWN:
-        if (s_probe.vol_step > 0u) s_probe.vol_step--;
-        if (s_probe.mp != 0) {
-            s_probe.last_rc = call_mp_set_volume_bits(s_probe.mp, k_vol_f32_bits[s_probe.vol_step]);
-        }
+    case EV_VOL_DOWN1:
+        if (s_probe.vol_pct > 0u) s_probe.vol_pct--;
+        apply_and_read_volume();
+        break;
+    case EV_VOL_UP10:
+        s_probe.vol_pct = (s_probe.vol_pct + 10u > 100u) ? 100u : (uint8_t)(s_probe.vol_pct + 10u);
+        apply_and_read_volume();
+        break;
+    case EV_VOL_DOWN10:
+        s_probe.vol_pct = (s_probe.vol_pct < 10u) ? 0u : (uint8_t)(s_probe.vol_pct - 10u);
+        apply_and_read_volume();
         break;
     case EV_REFRESH:
         break;
