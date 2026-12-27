@@ -45,7 +45,7 @@
 #include "motion_backdrop.h"
 
 #define O65M_CORE_MODULE_ID       "o65m_core"
-#define O65M_CORE_MODULE_VERSION  "1.5.4"
+#define O65M_CORE_MODULE_VERSION  "1.5.5"
 #define O65M_CORE_TICK_MS         500u
 
 #ifndef CANOPUS_TARGET_ID
@@ -87,10 +87,15 @@ static o65m_core_state_t g_core;
 #include "core_fw_version.inc.c"
 #include "core_mass_gc.inc.c"
 #include "core_screenshot.inc.c"
+#include "core_gps_sync.inc.c"
+
+static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
+                              struct canopus_ui_context_v1 *ui);
 
 static void core_on_shared_tick(const struct canopus_context_v1 *ctx,
                                 int32_t timer_id, void *user_data)
 {
+    uint8_t prev_gps_st = g_gps.state;
     (void)timer_id;
     (void)user_data;
     if (!g_core.conflict_fg) fg_subsys_tick(ctx);
@@ -98,6 +103,13 @@ static void core_on_shared_tick(const struct canopus_context_v1 *ctx,
     nb_subsys_tick(ctx);
     mass_gc_subsys_tick(ctx);
     shot_subsys_tick(ctx);
+    gps_sync_subsys_tick(ctx);
+    if (g_core.ui_open && g_core.ui_ctx != (struct canopus_ui_context_v1 *)0) {
+        if (prev_gps_st != g_gps.state ||
+            (g_gps.state == GPS_ST_SEARCHING && (g_gps.elapsed_ticks & 1u) == 0u)) {
+            (void)core_render_ui(ctx, g_core.ui_ctx);
+        }
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -120,6 +132,7 @@ enum {
     CORE_EV_TOGGLE_CC_BLUR = 114u,
     CORE_EV_SYS_VOL_UP5    = 115u,
     CORE_EV_SYS_VOL_DOWN5  = 116u,
+    CORE_EV_GPS_TIME_SYNC  = 117u,
 };
 
 static int32_t core_add_switch(const struct canopus_context_v1 *ctx,
@@ -342,6 +355,14 @@ static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
         }
     }
     if (rc == CANOPUS_UI_OK) {
+        char gps_detail[64];
+        gps_sync_format_detail(gps_detail, sizeof(gps_detail));
+        rc = core_add_action(ctx, tree, 35u,
+                             (g_gps.state == GPS_ST_SEARCHING) ? "停止 GPS 对时" : "GPS 卫星对时",
+                             gps_detail,
+                             CORE_EV_GPS_TIME_SYNC);
+    }
+    if (rc == CANOPUS_UI_OK) {
         rc = core_add_action(ctx, tree, 29u,
                              "媒体超级岛演示", "上一首 / 暂停 / 下一首",
                              CORE_EV_TEST_MEDIA_ISLAND);
@@ -487,6 +508,8 @@ static int32_t core_ui_on_event(const struct canopus_context_v1 *ctx,
         mvg_open_demo(MVG_MODE_LIQUID_PILL);
     } else if (event->event_id == CORE_EV_CLEAR_NOTIFY) {
         nb_subsys_clear_all();
+    } else if (event->event_id == CORE_EV_GPS_TIME_SYNC) {
+        gps_sync_toggle(ctx);
     } else if (event->event_id == CORE_EV_REFRESH_HRV) {
         core_hrv_refresh(ctx);
     }
@@ -564,6 +587,7 @@ static int32_t core_activate(const struct canopus_context_v1 *ctx)
     nb_subsys_activate(ctx);
     mass_gc_subsys_activate(ctx);
     shot_subsys_activate(ctx);
+    gps_sync_subsys_activate(ctx);
 
     /* Single shared 500 ms foreground timer for all three subsystems */
     if (ctx && ctx->time && ctx->time->timer_create && ctx->time->timer_start) {
@@ -585,6 +609,7 @@ static int32_t core_deactivate(const struct canopus_context_v1 *ctx)
         if (ctx->time->timer_destroy) (void)ctx->time->timer_destroy(ctx, g_core.shared_timer_id);
         g_core.shared_timer_id = -1;
     }
+    gps_sync_subsys_deactivate(ctx);
     shot_subsys_deactivate(ctx);
     mass_gc_subsys_deactivate(ctx);
     nb_subsys_deactivate(ctx);
