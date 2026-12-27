@@ -20,7 +20,7 @@
 #include "canopus_veneer.h"
 
 #define PROBE_MODULE_ID      "audio_probe"
-#define PROBE_MODULE_VERSION "1.0.1"
+#define PROBE_MODULE_VERSION "1.0.2"
 
 #define NUTTX_O_RDONLY 0x0001
 #define NUTTX_O_WRONLY 0x0002
@@ -60,17 +60,29 @@ typedef int (*fn_nuttx_write_t)(int fd, const void *buf, uint32_t len);
 typedef int (*fn_nuttx_close_t)(int fd);
 
 enum {
-    EV_PLAY_SCAN  = 1u,
-    EV_GEN_WAV_16 = 2u,
-    EV_GEN_WAV_44 = 3u,
-    EV_PAUSE_RES  = 4u,
-    EV_STOP       = 5u,
-    EV_VOL_DOWN10 = 6u,
-    EV_VOL_UP10   = 7u,
-    EV_VOL_DOWN1  = 8u,
-    EV_VOL_UP1    = 9u,
-    EV_REFRESH    = 10u,
+    EV_PLAY_MP3_LONG  = 1u,
+    EV_PLAY_MP3_SHORT = 2u,
+    EV_PLAY_FAC_WAV   = 3u,
+    EV_PLAY_SCAN      = 4u,
+    EV_CYCLE_STREAM   = 5u,
+    EV_PAUSE_RES      = 6u,
+    EV_STOP           = 7u,
+    EV_VOL_UP10       = 8u,
+    EV_VOL_DOWN10     = 9u,
+    EV_VOL_UP1        = 10u,
+    EV_VOL_DOWN1      = 11u,
+    EV_REFRESH        = 12u,
+    EV_GEN_WAV_16     = 13u,
 };
+
+static const char *const k_streams[] = {
+    "Music",
+    "Alarm",
+    "Ring",
+    "Notification",
+    "TTS",
+};
+#define STREAM_COUNT 5u
 
 /* Exact IEEE-754 float32 bit patterns for 0.00..1.00 (101 steps, zero libgcc) */
 static const uint32_t k_vol_101_f32[101] = {
@@ -99,12 +111,14 @@ static const uint32_t k_vol_101_f32[101] = {
 
 static const char *const k_candidates[] = {
     "/data/test.mp3",
+    "/data/music.mp3",
     "/data/test.m4a",
     "/data/test.ogg",
-    "/data/test_44k.wav",
+    "/resource/misc/media/Latona-15s.mp3",
+    "/resource/misc/media/Sunrise.mp3",
+    "/xr_vendor/audio/1k_3s.wav",
     "/data/test_16k.wav",
     "/data/test.wav",
-    "/data/music.mp3",
 };
 
 /* 4 KB static WAV write buffer to minimize synchronous Flash write() calls */
@@ -115,6 +129,7 @@ static struct {
     void    *wl;
     uint8_t  wl_held;
     uint8_t  paused;
+    uint8_t  stream_idx; /* 0=Music, 1=Alarm, 2=Ring, 3=Notification, 4=TTS */
     uint8_t  vol_pct; /* 0..100 => 0%..100% (1% stepless granularity) */
     int      vol_set_rc;
     int      vol_get_rc;
@@ -127,7 +142,7 @@ static struct {
     uint32_t last_dur_ms;
     char     active_path[64];
 } s_probe = {
-    0, 0, 0u, 0u, 80u, 0, 0, -1, 0, 0, 0u, 0, 0u, 0u, ""
+    0, 0, 0u, 0u, 0u, 80u, 0, 0, -1, 0, 0, 0u, 0, 0u, 0u, ""
 };
 
 /*
@@ -377,7 +392,7 @@ static int start_file(const char *path)
 
     s_probe.last_event = 0;
     s_probe.last_ret = 0;
-    s_probe.mp = fn_open("Music");
+    s_probe.mp = fn_open(k_streams[s_probe.stream_idx % STREAM_COUNT]);
     if (s_probe.mp == 0) {
         release_wakelock();
         s_probe.last_rc = -10;
@@ -449,36 +464,51 @@ static int32_t add_action(const struct canopus_context_v1 *ctx, struct canopus_u
     return ctx->ui->action_row(tree, key, &props);
 }
 
+static void poll_mediad_progress(void)
+{
+    uint32_t pos_ms = 0u;
+    uint32_t dur_ms = 0u;
+    if (s_probe.mp == 0) return;
+    {
+        fn_mp_get_u32_t fn_pos = (fn_mp_get_u32_t)(uintptr_t)FW_MP_GET_POS;
+        fn_mp_get_u32_t fn_dur = (fn_mp_get_u32_t)(uintptr_t)FW_MP_GET_DUR;
+        if (fn_pos(s_probe.mp, &pos_ms) == 0) s_probe.last_pos_ms = pos_ms;
+        if (fn_dur(s_probe.mp, &dur_ms) == 0) s_probe.last_dur_ms = dur_ms;
+    }
+}
+
 static int32_t render(const struct canopus_context_v1 *ctx, struct canopus_ui_context_v1 *ui)
 {
     struct canopus_ui_tree_v1 *tree = 0;
-    char state_buf[48];
+    char sec_buf[40];
+    char state_buf[56];
     char pos_buf[40];
     char vol_buf[40];
+    char stream_detail[48];
+    const char *cur_stream = k_streams[s_probe.stream_idx % STREAM_COUNT];
     uint32_t pos_ms = s_probe.last_pos_ms;
     uint32_t dur_ms = s_probe.last_dur_ms;
-    int playing = 0;
     uint32_t p;
     int32_t rc;
 
-    /* Avoid blocking mediad RPCs once playback has completed or stopped */
-    if (s_probe.mp != 0 && s_probe.last_event != 4 && s_probe.last_event != 6) {
-        fn_mp_simple_t fn_playing = (fn_mp_simple_t)(uintptr_t)FW_MP_IS_PLAYING;
-        fn_mp_get_u32_t fn_pos = (fn_mp_get_u32_t)(uintptr_t)FW_MP_GET_POS;
-        fn_mp_get_u32_t fn_dur = (fn_mp_get_u32_t)(uintptr_t)FW_MP_GET_DUR;
-        playing = fn_playing(s_probe.mp);
-        (void)fn_pos(s_probe.mp, &pos_ms);
-        (void)fn_dur(s_probe.mp, &dur_ms);
-        s_probe.last_pos_ms = pos_ms;
-        s_probe.last_dur_ms = dur_ms;
-    }
+    p = 0u;
+    p = append_str(sec_buf, p, sizeof(sec_buf), "mediad [");
+    p = append_str(sec_buf, p, sizeof(sec_buf), cur_stream);
+    (void)append_str(sec_buf, p, sizeof(sec_buf), "] 状态");
+
+    p = 0u;
+    p = append_str(stream_detail, p, sizeof(stream_detail), "当前: ");
+    p = append_str(stream_detail, p, sizeof(stream_detail), cur_stream);
+    (void)append_str(stream_detail, p, sizeof(stream_detail), " (点此切换)");
 
     p = 0u;
     p = append_str(state_buf, p, sizeof(state_buf), event_name(s_probe.last_event));
     p = append_str(state_buf, p, sizeof(state_buf), " rc=");
     p = append_i32(state_buf, p, sizeof(state_buf), s_probe.last_rc);
-    p = append_str(state_buf, p, sizeof(state_buf), " play=");
-    (void)append_i32(state_buf, p, sizeof(state_buf), playing);
+    p = append_str(state_buf, p, sizeof(state_buf), " ev=");
+    p = append_i32(state_buf, p, sizeof(state_buf), (int32_t)s_probe.ev_count);
+    p = append_str(state_buf, p, sizeof(state_buf), " ret=");
+    (void)append_i32(state_buf, p, sizeof(state_buf), s_probe.last_ret);
 
     p = 0u;
     p = append_i32(pos_buf, p, sizeof(pos_buf), (int32_t)pos_ms);
@@ -511,7 +541,7 @@ static int32_t render(const struct canopus_context_v1 *ctx, struct canopus_ui_co
 
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_section_props_v1 sec = {
-            sizeof(sec), "mediad Music 状态", str_len("mediad Music 状态")
+            sizeof(sec), sec_buf, str_len(sec_buf)
         };
         rc = ctx->ui->section(tree, 2u, &sec);
     }
@@ -526,18 +556,24 @@ static int32_t render(const struct canopus_context_v1 *ctx, struct canopus_ui_co
 
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_section_props_v1 sec = {
-            sizeof(sec), "标准采样率测试", str_len("标准采样率测试")
+            sizeof(sec), "MP3 与音频流测试", str_len("MP3 与音频流测试")
         };
         rc = ctx->ui->section(tree, 7u, &sec);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 8u, "播放 16kHz WAV", "/data/test_16k.wav (2秒)", EV_GEN_WAV_16);
+        rc = add_action(ctx, tree, 8u, "播放内置 MP3 (15秒)", "Latona-15s.mp3 (免写入)", EV_PLAY_MP3_LONG);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 9u, "播放 44.1kHz WAV", "/data/test_44k.wav (2秒)", EV_GEN_WAV_44);
+        rc = add_action(ctx, tree, 9u, "播放内置 MP3 (铃声)", "Sunrise.mp3 (免写入)", EV_PLAY_MP3_SHORT);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 10u, "扫描播放 /data/test.*", "mp3/m4a/ogg/wav", EV_PLAY_SCAN);
+        rc = add_action(ctx, tree, 18u, "切换音频流", stream_detail, EV_CYCLE_STREAM);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = add_action(ctx, tree, 19u, "播放产测 1kHz WAV", "/xr_vendor/audio/1k_3s.wav", EV_PLAY_FAC_WAV);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = add_action(ctx, tree, 10u, "扫描播放 /data/test.*", "优先 mp3/m4a/ogg", EV_PLAY_SCAN);
     }
     if (rc == CANOPUS_UI_OK) {
         rc = add_action(ctx, tree, 11u, s_probe.paused ? "恢复播放" : "暂停播放",
@@ -559,7 +595,10 @@ static int32_t render(const struct canopus_context_v1 *ctx, struct canopus_ui_co
         rc = add_action(ctx, tree, 16u, "音量 -10%", "快速调节", EV_VOL_DOWN10);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = add_action(ctx, tree, 17u, "刷新状态", "读取 position/duration", EV_REFRESH);
+        rc = add_action(ctx, tree, 17u, "刷新进度", "手动查询 pos / dur", EV_REFRESH);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = add_action(ctx, tree, 20u, "生成 16kHz WAV", "/data/test_16k.wav", EV_GEN_WAV_16);
     }
     if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
     if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
@@ -585,16 +624,48 @@ static int32_t on_event(const struct canopus_context_v1 *ctx, struct canopus_ui_
     if (event == 0) return CANOPUS_UI_ERR_ARGUMENT;
 
     switch (event->event_id) {
+    case EV_PLAY_MP3_LONG: {
+        const char *p = "/resource/misc/media/Latona-15s.mp3";
+        if (!file_exists(p)) p = "/resource/misc/media/Sunrise.mp3";
+        if (!file_exists(p)) p = "/resource/misc/media/Bells-1s.mp3";
+        if (file_exists(p)) {
+            (void)start_file(p);
+        } else {
+            s_probe.last_rc = -2;
+            (void)append_str(s_probe.active_path, 0u, sizeof(s_probe.active_path), "无内置 MP3");
+        }
+        break;
+    }
+    case EV_PLAY_MP3_SHORT: {
+        const char *p = "/resource/misc/media/Sunrise.mp3";
+        if (!file_exists(p)) p = "/resource/misc/media/Bells-1s.mp3";
+        if (file_exists(p)) {
+            (void)start_file(p);
+        } else {
+            s_probe.last_rc = -2;
+            (void)append_str(s_probe.active_path, 0u, sizeof(s_probe.active_path), "无内置短铃声");
+        }
+        break;
+    }
+    case EV_PLAY_FAC_WAV: {
+        const char *p = "/xr_vendor/audio/1k_3s.wav";
+        if (file_exists(p)) {
+            (void)start_file(p);
+        } else {
+            s_probe.last_rc = -2;
+            (void)append_str(s_probe.active_path, 0u, sizeof(s_probe.active_path), "无产测 WAV");
+        }
+        break;
+    }
+    case EV_CYCLE_STREAM:
+        stop_and_close();
+        s_probe.stream_idx = (uint8_t)((s_probe.stream_idx + 1u) % STREAM_COUNT);
+        s_probe.last_rc = 0;
+        break;
     case EV_GEN_WAV_16:
         s_probe.last_rc = ensure_test_wav("/data/test_16k.wav", 16000u);
         if (s_probe.last_rc == 0) {
             (void)start_file("/data/test_16k.wav");
-        }
-        break;
-    case EV_GEN_WAV_44:
-        s_probe.last_rc = ensure_test_wav("/data/test_44k.wav", 44100u);
-        if (s_probe.last_rc == 0) {
-            (void)start_file("/data/test_44k.wav");
         }
         break;
     case EV_PLAY_SCAN: {
@@ -642,6 +713,7 @@ static int32_t on_event(const struct canopus_context_v1 *ctx, struct canopus_ui_
         apply_and_read_volume();
         break;
     case EV_REFRESH:
+        poll_mediad_progress();
         break;
     default:
         return CANOPUS_UI_ERR_ARGUMENT;
