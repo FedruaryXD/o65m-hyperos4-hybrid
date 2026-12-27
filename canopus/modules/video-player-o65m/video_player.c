@@ -22,7 +22,7 @@
 #include "canopus_ui.h"
 
 #define VP_MODULE_ID      "video_player"
-#define VP_MODULE_VERSION "2.1.8"
+#define VP_MODULE_VERSION "2.1.10"
 
 #ifndef CANOPUS_TARGET_ID
 #define CANOPUS_TARGET_ID "redmi-watch-5-esim-3.110.078"
@@ -390,6 +390,8 @@ static struct {
     int32_t  start_rc;
     uint32_t diag_ticks;
     uint32_t hud_idle_ticks;
+    uint32_t last_written_pts;
+    const char *last_written_state;
     uint32_t is_playing;
     uint32_t is_paused;
     uint32_t is_eof;
@@ -842,7 +844,7 @@ static void vp_apply_volume(uint32_t pct)
 static void vp_update_hud_now(void)
 {
     uint32_t dptr, pts;
-    if (!g_vp.video_obj) return;
+    if (!g_vp.video_obj || !g_vp.hud_enabled || !g_vp.hud_visible) return;
     dptr = vp_get_dptr();
     pts = vp_get_current_pts();
 
@@ -1091,7 +1093,10 @@ static void request_graceful_exit(void)
 static void set_hud_visible(uint32_t show)
 {
     g_vp.hud_visible = show;
-    if (show) g_vp.hud_idle_ticks = 0u;
+    if (show) {
+        g_vp.hud_idle_ticks = 0u;
+        vp_update_hud_now();
+    }
     if (g_vp.hud_top) {
         if (show) CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(g_vp.hud_top, VP_FLAG_HIDDEN);
         else      CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_ADD_FLAG)(g_vp.hud_top, VP_FLAG_HIDDEN);
@@ -1546,8 +1551,18 @@ static void vp_diag_tick_cb(void *timer)
     }
 
     vp_update_hud_now();
-    /* Push fresh playback position to caller's vp_status.json every 500ms */
-    vp_ipc_write_status();
+    /* Throttle periodic LittleFS status writes: flush immediately on state change,
+     * otherwise at most every 2000ms (4 ticks) and only when PTS actually changed. */
+    {
+        const char *cur_st = vp_state_str();
+        uint32_t cur_pts = vp_get_current_pts();
+        if (cur_st != g_vp.last_written_state ||
+            ((g_vp.diag_ticks & 3u) == 0u && cur_pts != g_vp.last_written_pts)) {
+            g_vp.last_written_state = cur_st;
+            g_vp.last_written_pts = cur_pts;
+            vp_ipc_write_status();
+        }
+    }
 }
 
 static int32_t open_video_overlay(const char *path, const char *options, const struct vp_play_cfg *cfg)
@@ -1649,6 +1664,8 @@ static int32_t open_video_overlay(const char *path, const char *options, const s
     g_vp.start_rc = 99;
     g_vp.diag_ticks = 0u;
     g_vp.hud_idle_ticks = 0u;
+    g_vp.last_written_pts = 0xffffffffu;
+    g_vp.last_written_state = 0;
     (void)CALL_FW(fn_lvx_video_set_cb_t, FW_LVX_VIDEO_SET_EVENT_CB)(vid, 1u, vid, on_media_ev_1);
     (void)CALL_FW(fn_lvx_video_set_cb_t, FW_LVX_VIDEO_SET_EVENT_CB)(vid, 2u, vid, on_media_ev_2);
     (void)CALL_FW(fn_lvx_video_set_cb_t, FW_LVX_VIDEO_SET_EVENT_CB)(vid, 3u, vid, on_media_ev_3);
@@ -1950,6 +1967,11 @@ static int32_t vp_build_av_options(const char *json, const char *url,
          * vpu5m + foreground QuickApp are active. */
         pos = vp_append_avopt_kv(out, pos, cap, "probesize", "262144", &overflow);
         pos = vp_append_avopt_kv(out, pos, cap, "analyzeduration", "1000000", &overflow);
+        /* Cap FFmpeg per-stream timestamp index (stock default is 1MB/stream = 2MB +
+         * 2x av_fast_realloc peak on movie_async@Video0, causing ~20-30 min OOM panic
+         * on continuous live streams; matches Xiaomi stock InMedia1/InSport 32KB cap). */
+        pos = vp_append_avopt_kv(out, pos, cap, "indexmem", "32768", &overflow);
+        pos = vp_append_avopt_kv(out, pos, cap, "rtbufsize", "131072", &overflow);
 
         if (vp_json_get_i32(json, "reconnect", &v)) {
             reconnect_en = (v != 0) ? 1 : 0;
