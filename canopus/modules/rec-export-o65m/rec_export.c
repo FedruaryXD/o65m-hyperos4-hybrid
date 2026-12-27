@@ -34,7 +34,7 @@
 #include <stdint.h>
 
 #define REC_MODULE_ID        "rec_export"
-#define REC_MODULE_VERSION   "1.4.0"
+#define REC_MODULE_VERSION   "1.4.1"
 #define REC_PROBE_TMP_PATH   "/data/canopus/rec_probe.tmp"
 #define REC_DIR_PATH         "/data/app/recorder"
 #define LOG_CRASH_DIR        "/data/log"
@@ -58,7 +58,7 @@
 #define REC_FLAG_EOF         0x0001u
 #define REC_MAX_BURST_CHUNKS 6u
 #define REC_MAX_PUMP_REM     24u
-#define REC_PUMP_INTERVAL_MS 10u
+#define REC_PUMP_INTERVAL_MS 25u
 #define REC_NAME_MAX         96u
 #define REC_PATH_MAX         160u
 #define REC_URL_MAX          160u
@@ -117,6 +117,7 @@
 #define EV_OPEN_IP_EDITOR    404u
 #define EV_PUSH_FAILED       405u
 #define EV_PUSH_LOGS         406u
+#define EV_CANCEL_PUSH       407u
 #define EV_IP_CYCLE_SUBNET   410u
 #define EV_IP_NEXT_OCT       411u
 #define EV_IP_ADD_100        412u
@@ -2611,9 +2612,11 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
                                  " (跳过 ");
             pos = rec_append_u32(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
                                  g_rec.push_skipped);
-            (void)rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
+            pos = rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
                                  ")");
         }
+        (void)rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                             " · 见接收端 logs/ 目录");
     } else if (g_rec.push_state == REC_PUSH_ERROR) {
         pos = rec_append_str(g_rec.ui_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_stat_buf),
                              "部分失败 · 成功 ");
@@ -2713,6 +2716,28 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
             g_rec.server_url, rec_strlen(g_rec.server_url)
         };
         rc = ctx->ui->status_row(tree, 13u, &st3);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        const char *save_hint =
+            (rec_starts_with(g_rec.server_url, "http://127.0.0.1") ||
+             rec_starts_with(g_rec.server_url, "http://localhost"))
+                ? "Termux: ~/watch_recordings/logs/"
+                : "接收端 rec_server 目录/logs/ (crash/power/canopus)";
+        struct canopus_ui_status_row_props_v1 st_path = {
+            sizeof(st_path), "保存路径", rec_strlen("保存路径"),
+            save_hint, rec_strlen(save_hint)
+        };
+        rc = ctx->ui->status_row(tree, 21u, &st_path);
+    }
+    if (rc == CANOPUS_UI_OK && (g_rec.push_state == REC_PUSH_RUNNING || g_rec.curl_pid > 0)) {
+        struct canopus_ui_action_row_props_v1 act_cancel = {
+            sizeof(act_cancel),
+            "停止当前导出", rec_strlen("停止当前导出"),
+            "中止剩余推送队列并恢复按钮操作",
+            rec_strlen("中止剩余推送队列并恢复按钮操作"),
+            EV_CANCEL_PUSH, 1u
+        };
+        rc = ctx->ui->action_row(tree, 22u, &act_cancel);
     }
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_action_row_props_v1 act1 = {
@@ -2815,13 +2840,17 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
 
     g_rec.ui_ctx = ui;
     if (event->event_id == EV_PUSH_ALL) {
-        rec_scan_summary();
         (void)rec_begin_push_all(0);
     } else if (event->event_id == EV_PUSH_LOGS) {
-        rec_scan_summary();
         (void)rec_begin_push_logs(0);
+    } else if (event->event_id == EV_CANCEL_PUSH) {
+        g_rec.push_index = g_rec.push_total;
+        g_rec.push_phase = REC_PHASE_NONE;
+        if (g_rec.curl_pid <= 0) {
+            g_rec.push_state = REC_PUSH_IDLE;
+            rec_stop_curl_timer();
+        }
     } else if (event->event_id == EV_PUSH_FAILED) {
-        rec_scan_summary();
         (void)rec_begin_push_failed(0);
     } else if (event->event_id == EV_REFRESH_LIST) {
         rec_scan_summary();

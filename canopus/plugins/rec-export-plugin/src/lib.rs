@@ -27,7 +27,7 @@ use crate::exports::astrobox::psys_plugin_v4::event as plugin_event;
 use crate::exports::astrobox::psys_plugin_v4::lifecycle as plugin_lifecycle;
 
 const MAX_RETRIES: u8 = 4;
-const UI_PROGRESS_STEP_BYTES: u32 = 16 * 1024;
+const UI_PROGRESS_STEP_BYTES: u32 = 4 * 1024;
 const WRITE_BATCH_BYTES: usize = (MAX_CHUNK_LEN as usize) * 6;
 
 #[derive(Debug, Clone)]
@@ -35,6 +35,7 @@ struct TransferState {
     session_id: u64,
     file_name: String,
     display_name: String,
+    save_name: String,
     total_size: u32,
     offset: u32,
     next_req_offset: u32,
@@ -67,6 +68,7 @@ struct PluginState {
     logs: Vec<RecordingEntry>,
     list_loading: bool,
     transfer: Option<TransferState>,
+    last_saved_info: Option<String>,
 }
 
 static STATE: OnceLock<Mutex<PluginState>> = OnceLock::new();
@@ -222,6 +224,20 @@ fn render_ui(element_id: &str) {
         .child(bar)
         .child(status_box);
 
+    if let Some(saved) = &guard.last_saved_info {
+        let saved_box = Element::new(ElementType::Div, None)
+            .padding(10)
+            .radius(8)
+            .bg("#162820")
+            .margin_bottom(12)
+            .child(
+                Element::new(ElementType::P, Some(saved))
+                    .size(12)
+                    .text_color("#7FE3B0"),
+            );
+        root = root.child(saved_box);
+    }
+
     let items = match guard.active_tab {
         ActiveTab::Recordings => &guard.recordings,
         ActiveTab::Logs => &guard.logs,
@@ -265,17 +281,40 @@ fn render_ui(element_id: &str) {
                         .text_color("#8892A0"),
                 );
 
-            let mut export_btn = Element::new(ElementType::Button, Some("导出"))
-                .padding(8)
-                .radius(6)
-                .bg("#1F8A4C")
-                .text_color("#FFFFFF")
-                .margin_right(6)
-                .on(UiEvent::Click, &format!("export:{i}"));
+            let active_pct = guard.transfer.as_ref().and_then(|tx| {
+                if tx.file_name == rec.name {
+                    let pct = if tx.total_size > 0 {
+                        ((tx.offset as u64) * 100 / (tx.total_size as u64)).min(100)
+                    } else {
+                        0
+                    };
+                    Some(pct)
+                } else {
+                    None
+                }
+            });
 
-            if busy {
-                export_btn = export_btn.disabled();
-            }
+            let export_btn = if let Some(pct) = active_pct {
+                Element::new(ElementType::Button, Some(&format!("导出中 {pct}% · 取消")))
+                    .padding(8)
+                    .radius(6)
+                    .bg("#C93B3B")
+                    .text_color("#FFFFFF")
+                    .margin_right(6)
+                    .on(UiEvent::Click, "cancel-export")
+            } else {
+                let mut btn = Element::new(ElementType::Button, Some("导出"))
+                    .padding(8)
+                    .radius(6)
+                    .bg("#1F8A4C")
+                    .text_color("#FFFFFF")
+                    .margin_right(6)
+                    .on(UiEvent::Click, &format!("export:{i}"));
+                if busy {
+                    btn = btn.disabled();
+                }
+                btn
+            };
 
             let mut btn_row = Element::new(ElementType::Div, None)
                 .flex()
@@ -452,11 +491,16 @@ async fn start_export(idx: usize) {
     let save_name = default_save_filename(&entry.name);
     let extensions = save_file_extensions(&entry.name);
 
+    {
+        state().lock().unwrap().status = format!("请选择 {} 的保存位置...", display_name);
+    }
+    rerender_current();
+
     let session = match dialog::save_file_start(FilterConfig {
         multiple: false,
         extensions,
         default_directory: String::new(),
-        default_file_name: save_name,
+        default_file_name: save_name.clone(),
     })
     .await
     {
@@ -469,11 +513,17 @@ async fn start_export(idx: usize) {
     };
 
     {
+        let final_save_name = if session.name.trim().is_empty() {
+            save_name
+        } else {
+            session.name
+        };
         let mut g = state().lock().unwrap();
         g.transfer = Some(TransferState {
             session_id: session.session_id,
             file_name: entry.name.clone(),
             display_name: display_name.clone(),
+            save_name: final_save_name,
             total_size: entry.size,
             offset: 0,
             next_req_offset: 0,
@@ -697,7 +747,7 @@ async fn drain_write_queue(device_addr: &str) {
     loop {
         enum DrainOp {
             Write { sid: u64, buf: Vec<u8> },
-            Finish { sid: u64, display_name: String, total_bytes: u32 },
+            Finish { sid: u64, display_name: String, save_name: String, total_bytes: u32 },
             Done,
         }
 
@@ -718,6 +768,7 @@ async fn drain_write_queue(device_addr: &str) {
                 DrainOp::Finish {
                     sid: finished.session_id,
                     display_name: finished.display_name,
+                    save_name: finished.save_name,
                     total_bytes: finished.offset,
                 }
             } else {
@@ -743,18 +794,29 @@ async fn drain_write_queue(device_addr: &str) {
             DrainOp::Finish {
                 sid,
                 display_name,
+                save_name,
                 total_bytes,
             } => {
                 let finish_res = dialog::save_file_finish(sid).await;
                 let _ = send_cmd(device_addr, cmd_close()).await;
                 {
                     let mut g = state().lock().unwrap();
-                    g.status = match finish_res {
+                    match finish_res {
                         Ok(()) => {
-                            format!("导出完成: {} ({})", display_name, format_size(total_bytes))
+                            g.status = format!(
+                                "导出完成: {} ({})",
+                                display_name,
+                                format_size(total_bytes)
+                            );
+                            g.last_saved_info = Some(format!(
+                                "最近保存: {}（位于刚才选择的保存目录；手机端默认在系统「下载 / Download」或所选文件夹）",
+                                save_name
+                            ));
                         }
-                        Err(e) => format!("保存收尾失败: {e:?}"),
-                    };
+                        Err(e) => {
+                            g.status = format!("保存收尾失败: {e:?}");
+                        }
+                    }
                 }
                 rerender_current();
                 return;
@@ -883,7 +945,8 @@ async fn handle_binary_message(device_addr: &str, bytes: &[u8]) {
             };
 
             let redraw = !is_eof
-                && tx.offset.saturating_sub(tx.last_rendered_offset) >= UI_PROGRESS_STEP_BYTES;
+                && (tx.last_rendered_offset == 0
+                    || tx.offset.saturating_sub(tx.last_rendered_offset) >= UI_PROGRESS_STEP_BYTES);
             if redraw {
                 tx.last_rendered_offset = tx.offset;
             }
