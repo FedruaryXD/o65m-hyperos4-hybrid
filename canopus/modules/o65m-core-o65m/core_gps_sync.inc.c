@@ -1,28 +1,45 @@
 /*
- * core_gps_sync.inc.c — On-Demand GPS/GNSS Time Sync Subsystem (o65m_core v1.5.5)
+ * core_gps_sync.inc.c — On-Demand GPS/GNSS + Aliyun NTP Fallback Time Sync
+ *                       Subsystem (o65m_core v1.5.6)
  *
  * Included by o65m_core.c after core_motion_vg.inc.c and core_notify_bridge.inc.c.
  *
  * Design & Power Hygiene:
- *   - ZERO background GPS power draw: /dev/uorb/sensor_gps0 is opened ONLY when
- *     explicitly triggered by the user (Manager UI action row) or IPC
- *     (/tmp/motion_req.txt: `gps_sync=1`), and closed immediately upon sync,
- *     cancel, 90 s hard timeout, or module deactivation.
+ *   - ZERO background GPS or network activity: /dev/uorb/sensor_gps0 is opened
+ *     ONLY when explicitly triggered by the user (Manager UI action row) and
+ *     closed immediately upon sync, cancel, 30 s hard timeout, or deactivation.
+ *   - Automatic Aliyun NTP fallback (`ntp.aliyun.com`, UDP/123):
+ *       * Automatically triggered whenever GPS 30 s search times out (e.g.
+ *         indoors / poor sky view) OR /dev/uorb/sensor_gps0 fails to open.
+ *       * Also directly triggerable from the Manager UI ("阿里云 NTP 网络对时")
+ *         for instant indoor sync without waiting 30 s.
+ *       * Runs entirely inside a low-priority NuttX background task
+ *         (`task_create`, prio = 60, stack = 8192) so LVGL / UI thread NEVER
+ *         blocks on socket I/O. UI thread reaps the task via `waitpid(WNOHANG)`
+ *         and applies `clock_settime` + Super Island feedback on the 500 ms tick.
+ *       * Pure-C UDP DNS A-record resolver (Aliyun Public DNS 223.5.5.5 /
+ *         223.6.6.6) resolves `ntp.aliyun.com` using already-verified BSD socket
+ *         veneers (`canopus_fw_socket`/`setsockopt`/`connect`/`send`/`recv`/
+ *         `close`), with built-in Aliyun NTP Anycast IP (`203.107.6.88` and
+ *         `120.25.115.20`) fallback if DNS is unavailable.
  *   - Verified o65m 3.110.078 symbols:
  *       * /dev/uorb/sensor_gps0 (struct sensor_gps, orb_metadata @ 0x61212AEC,
  *         o_size = 64 bytes: u64 timestamp, u64 time_utc, 10x float, u32 sats, u32 pad)
  *       * NuttX clock_settime @ 0x605C03D1 (Thumb), clock_gettime @ 0x605C0475 (Thumb)
+ *       * NuttX task_create   @ 0x605C8811 (Thumb), waitpid       @ 0x605C569D (Thumb)
+ *       * NuttX BSD sockets via canopus_veneer.h (socket/connect/send/recv/setsockopt/close)
  *       * nb_timespec_t: { int64_t tv_sec; int32_t tv_nsec; } (12 bytes)
- *   - Auto-detects `time_utc` unit (seconds / ms / us) using pure 32-bit-safe
- *     nb_u64_div10() (zero __aeabi_uldivmod).
- *   - Requires 2 consecutive valid frames in [2026-01-01, 2040-01-01] UTC advancing
- *     within [0, 5] seconds (with sats > 0 or strictly advancing second) before
- *     writing CLOCK_REALTIME, preventing cold-start garbage from corrupting RTC.
+ *   - Zero __aeabi_uldivmod (pure nb_u64_div10 & 64-bit mul+shift for NTP frac).
  */
 
 #define GPS_SYNC_DEV_PATH          "/dev/uorb/sensor_gps0"
 #define GPS_SYNC_FW_CLOCK_SETTIME  0x605c03d1u
-#define GPS_SYNC_TIMEOUT_TICKS     180u /* 180 * 500 ms = 90 s hard cap */
+#define GPS_SYNC_FW_TASK_CREATE    0x605c8811u
+#define GPS_SYNC_FW_WAITPID        0x605c569du
+#define GPS_SYNC_NUTTX_WNOHANG     1
+
+#define GPS_SYNC_TIMEOUT_TICKS     60u  /* 60 * 500 ms = 30 s GPS hard cap */
+#define GPS_NTP_TIMEOUT_TICKS      36u  /* 36 * 500 ms = 18 s NTP UI hard cap */
 #define GPS_SYNC_MAX_DRAIN         8u
 
 #define GPS_SYNC_MIN_EPOCH_SEC     1767225600ULL /* 2026-01-01 00:00:00 UTC */
@@ -32,7 +49,27 @@
 #define GPS_SYNC_MIN_EPOCH_US      1767225600000000ULL
 #define GPS_SYNC_MAX_EPOCH_US      2208988800000000ULL
 
+/* NTP epoch offset: 1900-01-01 -> 1970-01-01 = 2208988800 s */
+#define GPS_NTP_EPOCH_OFFSET       2208988800ULL
+
+/* Verified NuttX o65m BSD socket constants (vela_ap.bin psock_setsockopt @ 0x60B559FA) */
+#define GPS_NUTTX_AF_INET          2
+#define GPS_NUTTX_SOCK_DGRAM       2
+#define GPS_NUTTX_SOL_SOCKET       1
+#define GPS_NUTTX_SO_RCVTIMEO      10
+#define GPS_NUTTX_SO_SNDTIMEO      14
+
+#define GPS_NTP_PORT               123u
+#define GPS_DNS_PORT               53u
+#define GPS_NTP_SOCK_TIMEOUT_SEC   2
+#define GPS_NTP_TASK_PRIO          60
+#define GPS_NTP_TASK_STACK         8192
+
 typedef int (*fn_gps_clock_settime_t)(uint32_t clk_id, const void *ts);
+typedef int (*fn_gps_task_entry_t)(int argc, char *argv[]);
+typedef int (*fn_gps_task_create_t)(const char *name, int priority, int stack_size,
+                                    fn_gps_task_entry_t entry, char *const argv[]);
+typedef int (*fn_gps_waitpid_t)(int pid, int *stat_loc, int options);
 
 /* NuttX 12.x struct sensor_gps (exact 64 bytes = 0x40, matching orb_metadata) */
 typedef struct {
@@ -52,20 +89,53 @@ typedef struct {
     uint32_t _pad;
 } gps_uorb_sample_t;
 
+typedef struct {
+    uint16_t sin_family;
+    uint16_t sin_port;
+    uint32_t sin_addr;
+    uint8_t  sin_zero[8];
+} gps_sockaddr_in_t;
+
+typedef struct {
+    int64_t tv_sec;
+    int64_t tv_usec;
+} gps_nuttx_timeval_t;
+
 enum {
-    GPS_ST_IDLE      = 0u,
-    GPS_ST_SEARCHING = 1u,
-    GPS_ST_OK        = 2u,
-    GPS_ST_TIMEOUT   = 3u,
-    GPS_ST_CANCELLED = 4u,
-    GPS_ST_ERR_OPEN  = 5u,
-    GPS_ST_ERR_SET   = 6u,
+    GPS_ST_IDLE        = 0u,
+    GPS_ST_SEARCHING   = 1u,
+    GPS_ST_OK          = 2u,
+    GPS_ST_TIMEOUT     = 3u,
+    GPS_ST_CANCELLED   = 4u,
+    GPS_ST_ERR_OPEN    = 5u,
+    GPS_ST_ERR_SET     = 6u,
+    GPS_ST_NTP_SYNCING = 7u,
+    GPS_ST_ERR_NTP     = 8u,
+};
+
+enum {
+    GPS_SRC_NONE = 0u,
+    GPS_SRC_GPS  = 1u,
+    GPS_SRC_NTP  = 2u,
 };
 
 typedef struct {
+    volatile uint8_t  done;
+    volatile uint8_t  ok;
+    volatile uint8_t  cancel_req;
+    volatile uint8_t  err_stage; /* 1=socket, 2=all servers failed */
+    uint64_t          utc_sec;
+    uint32_t          utc_nsec;
+    uint32_t          used_ip_be;
+} gps_ntp_worker_res_t;
+
+typedef struct {
     int32_t  fd;
+    int32_t  ntp_pid;
     uint8_t  state;
     uint8_t  valid_streak;
+    uint8_t  last_source;
+    uint8_t  ntp_from_fallback;
     uint16_t elapsed_ticks;
     uint64_t prev_utc_sec;
     uint64_t last_sync_utc;
@@ -77,7 +147,274 @@ typedef struct {
 } core_gps_sync_state_t;
 
 static core_gps_sync_state_t g_gps;
+static gps_ntp_worker_res_t  g_ntp_res;
 
+static void gps_memzero(void *dst, uint32_t n)
+{
+    uint8_t *p = (uint8_t *)dst;
+    uint32_t i;
+    for (i = 0u; i < n; i++) p[i] = 0u;
+}
+
+static uint16_t gps_htons(uint16_t v)
+{
+    return (uint16_t)(((v & 0x00FFu) << 8) | ((v & 0xFF00u) >> 8));
+}
+
+static uint32_t gps_ipv4_be(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
+{
+    /* Little-endian ARM Cortex-M33: network byte order places a at byte 0 */
+    return ((uint32_t)a) | ((uint32_t)b << 8) | ((uint32_t)c << 16) | ((uint32_t)d << 24);
+}
+
+static uint32_t gps_read_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) |
+           ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  |
+           ((uint32_t)p[3]);
+}
+
+static uint16_t gps_read_be16(const uint8_t *p)
+{
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+/* --------------------------------------------------------------------------
+ * Pure-C UDP DNS A-record query for `ntp.aliyun.com` + SNTPv4 client
+ * Runs exclusively in the background NuttX worker task (never on UI thread).
+ * -------------------------------------------------------------------------- */
+static int gps_udp_open_connected(uint32_t ip_be, uint16_t port, int timeout_sec)
+{
+    int sock;
+    gps_nuttx_timeval_t tv;
+    gps_sockaddr_in_t sa;
+
+    sock = canopus_fw_socket(GPS_NUTTX_AF_INET, GPS_NUTTX_SOCK_DGRAM, 0);
+    if (sock < 0) return -1;
+
+    tv.tv_sec = (int64_t)timeout_sec;
+    tv.tv_usec = 0;
+    (void)canopus_fw_setsockopt(sock, GPS_NUTTX_SOL_SOCKET, GPS_NUTTX_SO_RCVTIMEO,
+                                &tv, (uint32_t)sizeof(tv));
+    (void)canopus_fw_setsockopt(sock, GPS_NUTTX_SOL_SOCKET, GPS_NUTTX_SO_SNDTIMEO,
+                                &tv, (uint32_t)sizeof(tv));
+
+    gps_memzero(&sa, (uint32_t)sizeof(sa));
+    sa.sin_family = (uint16_t)GPS_NUTTX_AF_INET;
+    sa.sin_port   = gps_htons(port);
+    sa.sin_addr   = ip_be;
+
+    if (canopus_fw_connect(sock, &sa, (uint32_t)sizeof(sa)) < 0) {
+        (void)canopus_fw_close(sock);
+        return -1;
+    }
+    return sock;
+}
+
+static uint32_t gps_dns_skip_name(const uint8_t *buf, uint32_t len, uint32_t off)
+{
+    uint32_t guard = 0u;
+    while (off < len && guard < 64u) {
+        uint8_t lab = buf[off];
+        if (lab == 0u) {
+            return off + 1u;
+        }
+        if ((lab & 0xC0u) == 0xC0u) {
+            return (off + 2u <= len) ? (off + 2u) : len;
+        }
+        off += 1u + (uint32_t)lab;
+        guard++;
+    }
+    return len;
+}
+
+static uint32_t gps_dns_parse_a_reply(const uint8_t *rsp, uint32_t len, uint16_t tx_id)
+{
+    uint16_t id, flags, qdcount, ancount, i;
+    uint32_t off;
+
+    if (!rsp || len < 12u) return 0u;
+    id      = gps_read_be16(rsp + 0);
+    flags   = gps_read_be16(rsp + 2);
+    qdcount = gps_read_be16(rsp + 4);
+    ancount = gps_read_be16(rsp + 6);
+
+    if (id != tx_id) return 0u;
+    if ((flags & 0x8000u) == 0u) return 0u; /* QR must be response */
+    if ((flags & 0x000Fu) != 0u) return 0u; /* RCODE must be NOERROR */
+    if (ancount == 0u) return 0u;
+
+    off = 12u;
+    for (i = 0u; i < qdcount; i++) {
+        off = gps_dns_skip_name(rsp, len, off);
+        if (off + 4u > len) return 0u;
+        off += 4u; /* QTYPE + QCLASS */
+    }
+
+    for (i = 0u; i < ancount; i++) {
+        uint16_t rtype, rclass, rdlen;
+        off = gps_dns_skip_name(rsp, len, off);
+        if (off + 10u > len) return 0u;
+        rtype  = gps_read_be16(rsp + off + 0);
+        rclass = gps_read_be16(rsp + off + 2);
+        rdlen  = gps_read_be16(rsp + off + 8);
+        off += 10u;
+        if (off + (uint32_t)rdlen > len) return 0u;
+        if (rtype == 1u && rclass == 1u && rdlen == 4u) {
+            return gps_ipv4_be(rsp[off + 0], rsp[off + 1], rsp[off + 2], rsp[off + 3]);
+        }
+        off += (uint32_t)rdlen;
+    }
+    return 0u;
+}
+
+static uint32_t gps_dns_resolve_aliyun_ntp(uint32_t dns_ip_be)
+{
+    /* Standard DNS A-record query for "ntp.aliyun.com" (32 bytes) */
+    static const uint8_t k_dns_req[32] = {
+        0x4Fu, 0x36u, /* ID = 0x4F36 */
+        0x01u, 0x00u, /* Flags: standard query, RD=1 */
+        0x00u, 0x01u, /* QDCOUNT = 1 */
+        0x00u, 0x00u, /* ANCOUNT = 0 */
+        0x00u, 0x00u, /* NSCOUNT = 0 */
+        0x00u, 0x00u, /* ARCOUNT = 0 */
+        3u, 'n', 't', 'p',
+        6u, 'a', 'l', 'i', 'y', 'u', 'n',
+        3u, 'c', 'o', 'm',
+        0u,
+        0x00u, 0x01u, /* QTYPE = A */
+        0x00u, 0x01u  /* QCLASS = IN */
+    };
+    uint8_t rsp[256];
+    int sock, nr;
+
+    if (g_ntp_res.cancel_req) return 0u;
+    sock = gps_udp_open_connected(dns_ip_be, GPS_DNS_PORT, GPS_NTP_SOCK_TIMEOUT_SEC);
+    if (sock < 0) return 0u;
+
+    if (canopus_fw_send(sock, k_dns_req, (uint32_t)sizeof(k_dns_req), 0) != (int)sizeof(k_dns_req)) {
+        (void)canopus_fw_close(sock);
+        return 0u;
+    }
+    nr = canopus_fw_recv(sock, rsp, (uint32_t)sizeof(rsp), 0);
+    (void)canopus_fw_close(sock);
+    if (nr < 12) return 0u;
+
+    return gps_dns_parse_a_reply(rsp, (uint32_t)nr, 0x4F36u);
+}
+
+static int gps_sntp_parse_reply(const uint8_t *rsp, uint32_t len,
+                                uint64_t *out_sec, uint32_t *out_nsec)
+{
+    uint8_t mode, stratum;
+    uint32_t ntp_sec, ntp_frac;
+    uint64_t ntp_sec64, utc_sec;
+
+    if (!rsp || len < 48u) return -1;
+    mode    = rsp[0] & 0x07u;
+    stratum = rsp[1];
+    if (mode != 4u) return -1;               /* Must be NTP Server reply */
+    if (stratum == 0u || stratum > 15u) return -1; /* Reject KoD / unsynced */
+
+    ntp_sec  = gps_read_be32(rsp + 40);
+    ntp_frac = gps_read_be32(rsp + 44);
+    if (ntp_sec == 0u) return -1;
+
+    /* Handle NTP Era 0 (up to 2036) and Era 1 (2036..2104) */
+    ntp_sec64 = (ntp_sec < 0x80000000u)
+                    ? ((uint64_t)ntp_sec + 4294967296ULL)
+                    : (uint64_t)ntp_sec;
+    if (ntp_sec64 < GPS_NTP_EPOCH_OFFSET) return -1;
+    utc_sec = ntp_sec64 - GPS_NTP_EPOCH_OFFSET;
+
+    if (utc_sec < GPS_SYNC_MIN_EPOCH_SEC || utc_sec > GPS_SYNC_MAX_EPOCH_SEC) {
+        return -1;
+    }
+    if (out_sec)  *out_sec  = utc_sec;
+    /* Pure 64-bit mul + right-shift: zero __aeabi_uldivmod */
+    if (out_nsec) *out_nsec = (uint32_t)(((uint64_t)ntp_frac * 1000000000ULL) >> 32);
+    return 0;
+}
+
+static int gps_sntp_query_ip(uint32_t ip_be, uint64_t *out_sec, uint32_t *out_nsec)
+{
+    uint8_t req[48];
+    uint8_t rsp[64];
+    int sock, nr;
+
+    if (ip_be == 0u || g_ntp_res.cancel_req) return -1;
+    gps_memzero(req, (uint32_t)sizeof(req));
+    req[0] = 0x23u; /* LI=0, VN=4, Mode=3 (Client) */
+
+    sock = gps_udp_open_connected(ip_be, GPS_NTP_PORT, GPS_NTP_SOCK_TIMEOUT_SEC);
+    if (sock < 0) return -1;
+
+    if (canopus_fw_send(sock, req, (uint32_t)sizeof(req), 0) != (int)sizeof(req)) {
+        (void)canopus_fw_close(sock);
+        return -1;
+    }
+    nr = canopus_fw_recv(sock, rsp, (uint32_t)sizeof(rsp), 0);
+    (void)canopus_fw_close(sock);
+    if (nr < 48) return -1;
+
+    return gps_sntp_parse_reply(rsp, (uint32_t)nr, out_sec, out_nsec);
+}
+
+static int gps_ntp_worker_main(int argc, char *argv[])
+{
+    uint32_t candidates[3];
+    uint32_t ncand = 0u;
+    uint32_t resolved_ip = 0u;
+    uint32_t anycast_ip  = gps_ipv4_be(203u, 107u, 6u, 88u);  /* Aliyun NTP Anycast */
+    uint32_t backup_ip   = gps_ipv4_be(120u, 25u, 115u, 20u); /* Aliyun NTP Backup */
+    uint32_t i;
+
+    (void)argc;
+    (void)argv;
+
+    /* Step 1: Resolve ntp.aliyun.com via Aliyun Public DNS (223.5.5.5 -> 223.6.6.6) */
+    resolved_ip = gps_dns_resolve_aliyun_ntp(gps_ipv4_be(223u, 5u, 5u, 5u));
+    if (resolved_ip == 0u && !g_ntp_res.cancel_req) {
+        resolved_ip = gps_dns_resolve_aliyun_ntp(gps_ipv4_be(223u, 6u, 6u, 6u));
+    }
+
+    if (resolved_ip != 0u) {
+        candidates[ncand++] = resolved_ip;
+    }
+    if (anycast_ip != resolved_ip) {
+        candidates[ncand++] = anycast_ip;
+    }
+    if (backup_ip != resolved_ip && backup_ip != anycast_ip) {
+        candidates[ncand++] = backup_ip;
+    }
+
+    for (i = 0u; i < ncand; i++) {
+        uint64_t sec = 0ULL;
+        uint32_t nsec = 0u;
+        if (g_ntp_res.cancel_req) break;
+        if (gps_sntp_query_ip(candidates[i], &sec, &nsec) == 0) {
+            g_ntp_res.utc_sec    = sec;
+            g_ntp_res.utc_nsec   = nsec;
+            g_ntp_res.used_ip_be = candidates[i];
+            g_ntp_res.ok         = 1u;
+            g_ntp_res.err_stage  = 0u;
+            __asm__ volatile("" ::: "memory");
+            g_ntp_res.done       = 1u;
+            return 0;
+        }
+    }
+
+    g_ntp_res.ok        = 0u;
+    g_ntp_res.err_stage = 2u;
+    __asm__ volatile("" ::: "memory");
+    g_ntp_res.done      = 1u;
+    return 1;
+}
+
+/* --------------------------------------------------------------------------
+ * GPS + NTP Core State Machine (UI thread only)
+ * -------------------------------------------------------------------------- */
 static uint64_t gps_normalize_utc(uint64_t raw, uint32_t *out_nsec)
 {
     uint32_t rem = 0u;
@@ -116,9 +453,23 @@ static void gps_close_fd(void)
     }
 }
 
+static void gps_ntp_try_reap(int blocking)
+{
+    if (g_gps.ntp_pid > 0) {
+        int st = 0;
+        int rc = CALL_FW(fn_gps_waitpid_t, GPS_SYNC_FW_WAITPID)(
+            g_gps.ntp_pid, &st, blocking ? 0 : GPS_SYNC_NUTTX_WNOHANG);
+        if (blocking || rc == g_gps.ntp_pid || rc < 0) {
+            g_gps.ntp_pid = -1;
+        }
+    }
+}
+
 static void gps_sync_stop(uint8_t new_state)
 {
     gps_close_fd();
+    g_ntp_res.cancel_req = 1u;
+    gps_ntp_try_reap(0);
     g_gps.state = new_state;
     g_gps.elapsed_ticks = 0u;
     g_gps.valid_streak = 0u;
@@ -150,33 +501,97 @@ static void gps_sync_format_detail(char *buf, uint32_t cap)
         uint32_t sec = (uint32_t)g_gps.elapsed_ticks / 2u;
         pos = fg_append_str(buf, pos, cap, "搜星中 ");
         pos = fg_append_u32(buf, pos, cap, sec);
-        pos = fg_append_str(buf, pos, cap, "/90s (");
+        pos = fg_append_str(buf, pos, cap, "/30s (");
         pos = fg_append_u32(buf, pos, cap, g_gps.cur_sats);
         (void)fg_append_str(buf, pos, cap, "星)");
+    } else if (g_gps.state == GPS_ST_NTP_SYNCING) {
+        uint32_t sec = (uint32_t)g_gps.elapsed_ticks / 2u;
+        pos = fg_append_str(buf, pos, cap, "阿里云 NTP 对时中 ");
+        pos = fg_append_u32(buf, pos, cap, sec);
+        (void)fg_append_str(buf, pos, cap, "s");
     } else if (g_gps.state == GPS_ST_OK) {
-        pos = fg_append_str(buf, pos, cap, "已校准 偏差");
-        pos = gps_append_signed_delta(buf, pos, cap, g_gps.last_delta_sec);
-        if (g_gps.last_sats > 0u) {
-            pos = fg_append_str(buf, pos, cap, " (");
-            pos = fg_append_u32(buf, pos, cap, g_gps.last_sats);
-            (void)fg_append_str(buf, pos, cap, "星)");
+        if (g_gps.last_source == GPS_SRC_NTP) {
+            pos = fg_append_str(buf, pos, cap, "已校准(NTP) 偏差");
+            (void)gps_append_signed_delta(buf, pos, cap, g_gps.last_delta_sec);
+        } else {
+            pos = fg_append_str(buf, pos, cap, "已校准(GPS) 偏差");
+            pos = gps_append_signed_delta(buf, pos, cap, g_gps.last_delta_sec);
+            if (g_gps.last_sats > 0u) {
+                pos = fg_append_str(buf, pos, cap, " (");
+                pos = fg_append_u32(buf, pos, cap, g_gps.last_sats);
+                (void)fg_append_str(buf, pos, cap, "星)");
+            }
         }
     } else if (g_gps.state == GPS_ST_TIMEOUT) {
-        (void)fg_append_str(buf, pos, cap, "上次超时 请到室外重试");
+        (void)fg_append_str(buf, pos, cap, "GPS 超时且 NTP 失败 请检查网络");
+    } else if (g_gps.state == GPS_ST_ERR_NTP) {
+        (void)fg_append_str(buf, pos, cap, "阿里云 NTP 对时失败 请检查网络");
     } else if (g_gps.state == GPS_ST_CANCELLED) {
         (void)fg_append_str(buf, pos, cap, "已手动停止 点击重新对时");
     } else if (g_gps.state == GPS_ST_ERR_OPEN) {
-        (void)fg_append_str(buf, pos, cap, "打开 sensor_gps0 失败");
+        (void)fg_append_str(buf, pos, cap, "GPS 不可用且 NTP 失败");
     } else if (g_gps.state == GPS_ST_ERR_SET) {
         (void)fg_append_str(buf, pos, cap, "写入系统时钟失败");
     } else {
-        (void)fg_append_str(buf, pos, cap, "点击搜星校时 (90s超时自动关星)");
+        (void)fg_append_str(buf, pos, cap, "优先搜星，30s超时自动回落阿里云NTP");
     }
+}
+
+static int32_t gps_ntp_start(const struct canopus_context_v1 *ctx, uint8_t from_fallback)
+{
+    int pid;
+    (void)ctx;
+
+    gps_close_fd();
+    gps_ntp_try_reap(0);
+    if (g_gps.ntp_pid > 0) {
+        /* Previous NTP worker still winding down */
+        if (g_gps.state == GPS_ST_NTP_SYNCING) return 0;
+        (void)mvg_show_island("NTP 任务运行中", "请稍候重试",
+                              1800u, 0xFBBF24u, -1, 0u,
+                              (o65m_mvg_pill_cb_t)0, (void *)0);
+        return -1;
+    }
+
+    g_ntp_res.done       = 0u;
+    g_ntp_res.ok         = 0u;
+    g_ntp_res.cancel_req = 0u;
+    g_ntp_res.err_stage  = 0u;
+    g_ntp_res.utc_sec    = 0ULL;
+    g_ntp_res.utc_nsec   = 0u;
+    g_ntp_res.used_ip_be = 0u;
+    __asm__ volatile("" ::: "memory");
+
+    pid = CALL_FW(fn_gps_task_create_t, GPS_SYNC_FW_TASK_CREATE)(
+        "o65m_ntp", GPS_NTP_TASK_PRIO, GPS_NTP_TASK_STACK,
+        gps_ntp_worker_main, (char *const *)0);
+    if (pid <= 0) {
+        g_gps.state = from_fallback ? GPS_ST_TIMEOUT : GPS_ST_ERR_NTP;
+        (void)mvg_show_island("阿里云 NTP 启动失败", "无法创建后台对时任务",
+                              2600u, 0xF87171u, -1, 0u,
+                              (o65m_mvg_pill_cb_t)0, (void *)0);
+        return -1;
+    }
+
+    g_gps.ntp_pid           = pid;
+    g_gps.state             = GPS_ST_NTP_SYNCING;
+    g_gps.elapsed_ticks     = 0u;
+    g_gps.ntp_from_fallback = from_fallback;
+
+    if (from_fallback) {
+        (void)mvg_show_island("切换阿里云 NTP 兜底", "正在请求 ntp.aliyun.com",
+                              2500u, 0x38BDF8u, -1, 0u,
+                              (o65m_mvg_pill_cb_t)0, (void *)0);
+    } else {
+        (void)mvg_show_island("阿里云 NTP 对时中", "正在请求 ntp.aliyun.com",
+                              2500u, 0x38BDF8u, -1, 0u,
+                              (o65m_mvg_pill_cb_t)0, (void *)0);
+    }
+    return 0;
 }
 
 static int32_t gps_sync_start(const struct canopus_context_v1 *ctx)
 {
-    (void)ctx;
 #ifdef CANOPUS_SUP_NUTTX_OPEN
     mvg_nuttx_open_fn open_fn = (mvg_nuttx_open_fn)(uintptr_t)CANOPUS_SUP_NUTTX_OPEN;
     if (g_gps.state == GPS_ST_SEARCHING && g_gps.fd >= 0) {
@@ -185,34 +600,31 @@ static int32_t gps_sync_start(const struct canopus_context_v1 *ctx)
     gps_close_fd();
     g_gps.fd = open_fn(GPS_SYNC_DEV_PATH, MVG_NUTTX_O_RDONLY_NONBLOCK, 0);
     if (g_gps.fd < 0) {
-        g_gps.state = GPS_ST_ERR_OPEN;
         g_gps.last_rc = g_gps.fd;
-        (void)mvg_show_island("GPS 对时失败", "无法打开 sensor_gps0",
-                              2600u, 0xF87171u, -1, 0u,
-                              (o65m_mvg_pill_cb_t)0, (void *)0);
-        return -1;
+        /* sensor_gps0 unavailable: automatically fall back to Aliyun NTP */
+        return gps_ntp_start(ctx, 1u);
     }
-    g_gps.state         = GPS_ST_SEARCHING;
-    g_gps.elapsed_ticks = 0u;
-    g_gps.valid_streak  = 0u;
-    g_gps.prev_utc_sec  = 0ULL;
-    g_gps.cur_sats      = 0u;
-    g_gps.rx_frames     = 0u;
-    (void)mvg_show_island("GPS 搜星对时中", "请在室外等待定位 (90s超时)",
+    g_gps.state             = GPS_ST_SEARCHING;
+    g_gps.elapsed_ticks     = 0u;
+    g_gps.valid_streak      = 0u;
+    g_gps.prev_utc_sec      = 0ULL;
+    g_gps.cur_sats          = 0u;
+    g_gps.rx_frames         = 0u;
+    g_gps.ntp_from_fallback = 0u;
+    (void)mvg_show_island("GPS 搜星对时中", "30s超时自动回落阿里云NTP",
                           2500u, 0x38BDF8u, -1, 0u,
                           (o65m_mvg_pill_cb_t)0, (void *)0);
     return 0;
 #else
-    g_gps.state = GPS_ST_ERR_OPEN;
-    return -1;
+    return gps_ntp_start(ctx, 1u);
 #endif
 }
 
 static void gps_sync_toggle(const struct canopus_context_v1 *ctx)
 {
-    if (g_gps.state == GPS_ST_SEARCHING) {
+    if (g_gps.state == GPS_ST_SEARCHING || g_gps.state == GPS_ST_NTP_SYNCING) {
         gps_sync_stop(GPS_ST_CANCELLED);
-        (void)mvg_show_island("GPS 对时已停止", "已关闭卫星定位",
+        (void)mvg_show_island("对时已停止", "已取消 GPS / NTP 校时",
                               1800u, 0x94A3B8u, -1, 0u,
                               (o65m_mvg_pill_cb_t)0, (void *)0);
     } else {
@@ -220,7 +632,20 @@ static void gps_sync_toggle(const struct canopus_context_v1 *ctx)
     }
 }
 
-static void gps_sync_apply_time(uint64_t utc_sec, uint32_t utc_nsec, uint32_t sats)
+static void gps_ntp_toggle(const struct canopus_context_v1 *ctx)
+{
+    if (g_gps.state == GPS_ST_NTP_SYNCING) {
+        gps_sync_stop(GPS_ST_CANCELLED);
+        (void)mvg_show_island("NTP 对时已停止", "已取消网络校时",
+                              1800u, 0x94A3B8u, -1, 0u,
+                              (o65m_mvg_pill_cb_t)0, (void *)0);
+    } else {
+        (void)gps_ntp_start(ctx, 0u);
+    }
+}
+
+static void gps_sync_apply_time(uint64_t utc_sec, uint32_t utc_nsec,
+                                uint32_t sats, uint8_t source)
 {
     nb_timespec_t before_ts;
     nb_timespec_t new_ts;
@@ -246,23 +671,27 @@ static void gps_sync_apply_time(uint64_t utc_sec, uint32_t utc_nsec, uint32_t sa
     g_gps.last_rc = rc;
     g_gps.last_sats = sats;
     if (rc == 0) {
-        g_gps.last_sync_utc = utc_sec;
+        g_gps.last_sync_utc  = utc_sec;
         g_gps.last_delta_sec = delta32;
+        g_gps.last_source    = source;
         gps_sync_stop(GPS_ST_OK);
 
         pos = fg_append_str(msg, pos, sizeof(msg), "时钟偏差 ");
         pos = gps_append_signed_delta(msg, pos, sizeof(msg), delta32);
-        if (sats > 0u) {
+        if (source == GPS_SRC_GPS && sats > 0u) {
             pos = fg_append_str(msg, pos, sizeof(msg), " · ");
             pos = fg_append_u32(msg, pos, sizeof(msg), sats);
             (void)fg_append_str(msg, pos, sizeof(msg), "颗卫星");
+        } else if (source == GPS_SRC_NTP) {
+            (void)fg_append_str(msg, pos, sizeof(msg), " · 阿里云NTP");
         }
-        (void)mvg_show_island("GPS 对时成功", msg,
+        (void)mvg_show_island((source == GPS_SRC_NTP) ? "阿里云 NTP 对时成功" : "GPS 对时成功",
+                              msg,
                               3500u, 0x34D399u, 100, 0u,
                               (o65m_mvg_pill_cb_t)0, (void *)0);
     } else {
         gps_sync_stop(GPS_ST_ERR_SET);
-        (void)mvg_show_island("GPS 对时失败", "clock_settime 返回错误",
+        (void)mvg_show_island("对时失败", "clock_settime 返回错误",
                               2600u, 0xF87171u, -1, 0u,
                               (o65m_mvg_pill_cb_t)0, (void *)0);
     }
@@ -271,13 +700,19 @@ static void gps_sync_apply_time(uint64_t utc_sec, uint32_t utc_nsec, uint32_t sa
 static void gps_sync_subsys_activate(const struct canopus_context_v1 *ctx)
 {
     (void)ctx;
-    g_gps.fd            = -1;
-    g_gps.state         = GPS_ST_IDLE;
-    g_gps.valid_streak  = 0u;
-    g_gps.elapsed_ticks = 0u;
-    g_gps.prev_utc_sec  = 0ULL;
-    g_gps.cur_sats      = 0u;
-    g_gps.rx_frames     = 0u;
+    g_gps.fd                = -1;
+    g_gps.ntp_pid           = -1;
+    g_gps.state             = GPS_ST_IDLE;
+    g_gps.valid_streak      = 0u;
+    g_gps.last_source       = GPS_SRC_NONE;
+    g_gps.ntp_from_fallback = 0u;
+    g_gps.elapsed_ticks     = 0u;
+    g_gps.prev_utc_sec      = 0ULL;
+    g_gps.cur_sats          = 0u;
+    g_gps.rx_frames         = 0u;
+    g_ntp_res.done          = 0u;
+    g_ntp_res.ok            = 0u;
+    g_ntp_res.cancel_req    = 0u;
 }
 
 static void gps_sync_subsys_tick(const struct canopus_context_v1 *ctx)
@@ -285,7 +720,39 @@ static void gps_sync_subsys_tick(const struct canopus_context_v1 *ctx)
     gps_uorb_sample_t sample;
     uint32_t drained = 0u;
 
-    (void)ctx;
+    /* Lazily reap any previously cancelled NTP worker once it exits */
+    if (g_gps.state != GPS_ST_NTP_SYNCING && g_gps.ntp_pid > 0) {
+        gps_ntp_try_reap(0);
+    }
+
+    if (g_gps.state == GPS_ST_NTP_SYNCING) {
+        g_gps.elapsed_ticks++;
+        if (g_ntp_res.done) {
+            uint8_t ok = g_ntp_res.ok;
+            uint64_t sec = g_ntp_res.utc_sec;
+            uint32_t nsec = g_ntp_res.utc_nsec;
+            gps_ntp_try_reap(0);
+            if (ok) {
+                gps_sync_apply_time(sec, nsec, 0u, GPS_SRC_NTP);
+            } else {
+                uint8_t fail_st = g_gps.ntp_from_fallback ? GPS_ST_TIMEOUT : GPS_ST_ERR_NTP;
+                gps_sync_stop(fail_st);
+                (void)mvg_show_island("阿里云 NTP 对时失败", "请检查手表 Wi-Fi / 蜂窝网络",
+                                      3000u, 0xF87171u, -1, 0u,
+                                      (o65m_mvg_pill_cb_t)0, (void *)0);
+            }
+            return;
+        }
+        if (g_gps.elapsed_ticks >= GPS_NTP_TIMEOUT_TICKS) {
+            uint8_t fail_st = g_gps.ntp_from_fallback ? GPS_ST_TIMEOUT : GPS_ST_ERR_NTP;
+            gps_sync_stop(fail_st);
+            (void)mvg_show_island("阿里云 NTP 对时超时", "请检查网络连接后重试",
+                                  3000u, 0xFBBF24u, -1, 0u,
+                                  (o65m_mvg_pill_cb_t)0, (void *)0);
+        }
+        return;
+    }
+
     if (g_gps.state != GPS_ST_SEARCHING || g_gps.fd < 0) return;
 
     g_gps.elapsed_ticks++;
@@ -308,7 +775,7 @@ static void gps_sync_subsys_tick(const struct canopus_context_v1 *ctx)
         } else if (utc_sec >= g_gps.prev_utc_sec &&
                    utc_sec <= g_gps.prev_utc_sec + 5ULL &&
                    (sample.satellites_used > 0u || utc_sec > g_gps.prev_utc_sec)) {
-            gps_sync_apply_time(utc_sec, utc_nsec, sample.satellites_used);
+            gps_sync_apply_time(utc_sec, utc_nsec, sample.satellites_used, GPS_SRC_GPS);
             return;
         } else {
             g_gps.prev_utc_sec = utc_sec;
@@ -317,15 +784,23 @@ static void gps_sync_subsys_tick(const struct canopus_context_v1 *ctx)
     }
 
     if (g_gps.elapsed_ticks >= GPS_SYNC_TIMEOUT_TICKS) {
-        gps_sync_stop(GPS_ST_TIMEOUT);
-        (void)mvg_show_island("GPS 对时超时", "90s 未获取到有效星历，已关星",
-                              3000u, 0xFBBF24u, -1, 0u,
-                              (o65m_mvg_pill_cb_t)0, (void *)0);
+        /* Close GPS immediately to stop GNSS power draw, then fall back to Aliyun NTP */
+        gps_close_fd();
+        g_gps.valid_streak = 0u;
+        g_gps.prev_utc_sec = 0ULL;
+        (void)gps_ntp_start(ctx, 1u);
     }
 }
 
 static void gps_sync_subsys_deactivate(const struct canopus_context_v1 *ctx)
 {
     (void)ctx;
-    gps_sync_stop(GPS_ST_IDLE);
+    gps_close_fd();
+    g_ntp_res.cancel_req = 1u;
+    /* Wait for background NTP worker to exit before module .text unloads */
+    gps_ntp_try_reap(1);
+    g_gps.state = GPS_ST_IDLE;
+    g_gps.elapsed_ticks = 0u;
+    g_gps.valid_streak = 0u;
+    g_gps.prev_utc_sec = 0ULL;
 }

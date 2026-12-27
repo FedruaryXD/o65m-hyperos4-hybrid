@@ -45,7 +45,7 @@
 #include "motion_backdrop.h"
 
 #define O65M_CORE_MODULE_ID       "o65m_core"
-#define O65M_CORE_MODULE_VERSION  "1.5.5"
+#define O65M_CORE_MODULE_VERSION  "1.5.6"
 #define O65M_CORE_TICK_MS         500u
 
 #ifndef CANOPUS_TARGET_ID
@@ -106,7 +106,8 @@ static void core_on_shared_tick(const struct canopus_context_v1 *ctx,
     gps_sync_subsys_tick(ctx);
     if (g_core.ui_open && g_core.ui_ctx != (struct canopus_ui_context_v1 *)0) {
         if (prev_gps_st != g_gps.state ||
-            (g_gps.state == GPS_ST_SEARCHING && (g_gps.elapsed_ticks & 1u) == 0u)) {
+            ((g_gps.state == GPS_ST_SEARCHING || g_gps.state == GPS_ST_NTP_SYNCING) &&
+             (g_gps.elapsed_ticks & 1u) == 0u)) {
             (void)core_render_ui(ctx, g_core.ui_ctx);
         }
     }
@@ -133,6 +134,7 @@ enum {
     CORE_EV_SYS_VOL_UP5    = 115u,
     CORE_EV_SYS_VOL_DOWN5  = 116u,
     CORE_EV_GPS_TIME_SYNC  = 117u,
+    CORE_EV_NTP_TIME_SYNC  = 118u,
 };
 
 static int32_t core_add_switch(const struct canopus_context_v1 *ctx,
@@ -358,9 +360,16 @@ static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
         char gps_detail[64];
         gps_sync_format_detail(gps_detail, sizeof(gps_detail));
         rc = core_add_action(ctx, tree, 35u,
-                             (g_gps.state == GPS_ST_SEARCHING) ? "停止 GPS 对时" : "GPS 卫星对时",
+                             (g_gps.state == GPS_ST_SEARCHING || g_gps.state == GPS_ST_NTP_SYNCING)
+                                 ? "停止对时" : "GPS 卫星对时",
                              gps_detail,
                              CORE_EV_GPS_TIME_SYNC);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = core_add_action(ctx, tree, 36u,
+                             (g_gps.state == GPS_ST_NTP_SYNCING) ? "停止 NTP 对时" : "阿里云 NTP 网络对时",
+                             "直连 ntp.aliyun.com (室内免搜星兜底)",
+                             CORE_EV_NTP_TIME_SYNC);
     }
     if (rc == CANOPUS_UI_OK) {
         rc = core_add_action(ctx, tree, 29u,
@@ -510,6 +519,8 @@ static int32_t core_ui_on_event(const struct canopus_context_v1 *ctx,
         nb_subsys_clear_all();
     } else if (event->event_id == CORE_EV_GPS_TIME_SYNC) {
         gps_sync_toggle(ctx);
+    } else if (event->event_id == CORE_EV_NTP_TIME_SYNC) {
+        gps_ntp_toggle(ctx);
     } else if (event->event_id == CORE_EV_REFRESH_HRV) {
         core_hrv_refresh(ctx);
     }

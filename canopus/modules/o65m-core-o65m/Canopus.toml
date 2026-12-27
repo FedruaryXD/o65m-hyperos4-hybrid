@@ -2,17 +2,17 @@ schema = 1
 
 [module]
 id = "o65m_core"
-version = "1.5.5"
-version_code = 31
+version = "1.5.6"
+version_code = 32
 kind = "target"
 language = "c"
 lifecycle = "removable"
 canopus_abi = "2"
-description = "HyperOS 4 Unified Core Engine v1.5.3 for REDMI Watch 5 eSIM (o65m 3.110.078): merges Q12 Liquid Glass (frosted_glass Q12) with Control Center Liquid Glass battery pill, rounded edit glass pill, and transparent charging icon fixes, VelaMotion 60 FPS VG-Lite Dynamic Pill (motion_vg) with local media Super Island ABI, Delegated QuickApp NotifyBridge (notify_bridge), zero-polling firmware version tracker, and zero-polling built-in HRV status reader into one conflict-free module with a single shared 500 ms foreground timer"
+description = "HyperOS 4 Unified Core Engine v1.5.6 for REDMI Watch 5 eSIM (o65m 3.110.078): merges Q12 Liquid Glass (frosted_glass Q12), VelaMotion 60 FPS VG-Lite Dynamic Pill (motion_vg) with local media Super Island ABI, Delegated QuickApp NotifyBridge (notify_bridge), zero-polling firmware version tracker, zero-polling built-in HRV status reader, and on-demand GPS time sync with automatic Aliyun NTP network fallback into one conflict-free module with a single shared 500 ms foreground timer"
 
 [build]
 sources = ["o65m_core.c"]
-# Union of verified o65m 3.110.078 firmware addresses across Liquid Glass, VelaMotion, and NotifyBridge:
+# Union of verified o65m 3.110.078 firmware addresses across Liquid Glass, VelaMotion, NotifyBridge, and GPS/NTP Time Sync:
 allowed_constants = [
   "0x61ba5650",
   "0x61ba5600",
@@ -80,6 +80,8 @@ allowed_constants = [
   "0x609af3f5",
   "0x60d8f39d",
   "0x605c03d1",
+  "0x605c8811",
+  "0x605c569d",
 ]
 
 [targets]
