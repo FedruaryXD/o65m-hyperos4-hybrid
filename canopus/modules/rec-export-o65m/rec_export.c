@@ -37,8 +37,21 @@
 #include "../o65m-core-o65m/o65m_motion_vg.h"
 
 #define REC_MODULE_ID        "rec_export"
-#define REC_MODULE_VERSION   "1.7.0"
+#define REC_MODULE_VERSION   "1.7.1"
 #define REC_FEEDBACK_URL     "https://canopus-store-o65m.pages.dev/api/feedback/upload"
+#define REC_FW_VERSION_PATH   "/quickapp/.fw_version"
+#define REC_FW_ROM_REV_PATH   "/quickapp/.rom_rev"
+#define REC_FW_RCS_PATH       "/etc/init.d/rcS"
+#define REC_FW_U_SH_PATH      "/quickapp/u.sh"
+#define REC_CORE_VER_TMP_PATH "/tmp/o65m_core_ver.txt"
+#define REC_CANOPUS_REG_PATH  "/data/canopus/registry.bin"
+#define REC_REG_MAGIC_CRD1    0x31524443u
+#define REC_REG_HEADER_SIZE   16u
+#define REC_REG_SLOT_SIZE     48u
+#define REC_REG_SLOT_COUNT    16u
+#define REC_REG_SIZE          (REC_REG_HEADER_SIZE + REC_REG_SLOT_COUNT * REC_REG_SLOT_SIZE)
+#define REC_RCS_CHUNK         512u
+#define REC_RCS_OVERLAP       32u
 #define REC_CA_BUNDLE_PATH   "/resource/misc/ssl/curl/ca-certificates.crt"
 #define REC_FB_MAX_FILE_BYTES (25u * 1024u * 1024u)
 #define REC_FB_MASK_CRASH    0x01u
@@ -283,7 +296,7 @@ struct rec_state {
     uint32_t         cur_file_size;
     uint32_t         cur_resume_off;
     char             curl_src_path[REC_PATH_MAX];
-    char             curl_dst_url[REC_URL_MAX + REC_NAME_MAX + 128u];
+    char             curl_dst_url[REC_URL_MAX + REC_NAME_MAX + 224u];
     char             curl_offset_str[16];
     char             curl_maxtime_str[16];
     char             probe_buf[64];
@@ -308,6 +321,8 @@ struct rec_state {
     uint8_t          push_is_feedback;
     uint8_t          push_is_music;
     char             fb_batch_id[24];
+    char             fb_fw_ver[48];
+    char             fb_core_ver[24];
     char             ui_fb_sum_buf[96];
     char             ui_fb_crash_sub[64];
     char             ui_fb_power_sub[64];
@@ -681,6 +696,8 @@ static void rec_ensure_init(const struct canopus_context_v1 *ctx)
         g_rec.push_is_feedback = 0u;
     g_rec.push_is_music = 0u;
         g_rec.fb_batch_id[0] = '\0';
+        g_rec.fb_fw_ver[0] = '\0';
+        g_rec.fb_core_ver[0] = '\0';
         g_rec.scan_log_count = 0u;
         g_rec.scan_log_bytes = 0u;
         g_rec.ui_open = 0u;
@@ -1722,8 +1739,14 @@ static int rec_launch_upload_task(void)
                              "&category=");
         pos = rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
                              cat);
+        pos = rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             "&source=watch&firmware=");
+        pos = rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             g_rec.fb_fw_ver[0] ? g_rec.fb_fw_ver : "3.110.078");
+        pos = rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
+                             "&core_version=");
         (void)rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
-                             "&source=watch&firmware=3.110.078");
+                             g_rec.fb_core_ver[0] ? g_rec.fb_core_ver : "none");
         task_stack = CURL_HTTPS_TASK_STACK;
     } else {
         pos = rec_append_str(g_rec.curl_dst_url, 0u, (uint32_t)sizeof(g_rec.curl_dst_url),
@@ -2279,6 +2302,298 @@ static void rec_make_feedback_batch_id(void)
     (void)rec_append_u32(g_rec.fb_batch_id, pos, (uint32_t)sizeof(g_rec.fb_batch_id), stamp);
 }
 
+static int rec_is_alnum_ascii(char c)
+{
+    return (c >= '0' && c <= '9') ||
+           (c >= 'a' && c <= 'z') ||
+           (c >= 'A' && c <= 'Z');
+}
+
+static int rec_buf_contains(const char *hay, uint32_t hay_len, const char *needle)
+{
+    uint32_t nlen = rec_strlen(needle);
+    uint32_t i, j;
+    if (nlen == 0u || hay_len < nlen) {
+        return 0;
+    }
+    for (i = 0u; i + nlen <= hay_len; i++) {
+        for (j = 0u; j < nlen; j++) {
+            if (hay[i + j] != needle[j]) {
+                break;
+            }
+        }
+        if (j == nlen) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void rec_sanitize_url_token(char *dst, uint32_t cap, const char *src)
+{
+    uint32_t i = 0u;
+    uint32_t out = 0u;
+    if (dst == 0 || cap == 0u) {
+        return;
+    }
+    if (src != 0) {
+        while (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') {
+            i++;
+        }
+        while (src[i] != '\0' && out + 1u < cap) {
+            char c = src[i++];
+            if (c == '\r' || c == '\n') {
+                break;
+            }
+            if (c == ' ') {
+                if (out > 0u && dst[out - 1u] != '-') {
+                    dst[out++] = '-';
+                }
+            } else if (rec_is_alnum_ascii(c) || c == '.' || c == '_' || c == '-') {
+                dst[out++] = c;
+            }
+        }
+    }
+    while (out > 0u && dst[out - 1u] == '-') {
+        out--;
+    }
+    dst[out] = '\0';
+}
+
+static void rec_store_trimmed_slice(char *dst, uint32_t cap, const char *src, uint32_t len)
+{
+    uint32_t s = 0u;
+    uint32_t e = len;
+    uint32_t out = 0u;
+    uint32_t i;
+    if (dst == 0 || cap < 2u) {
+        return;
+    }
+    while (s < e && (src[s] == ' ' || src[s] == '\t' || src[s] == '\r' || src[s] == '\n')) {
+        s++;
+    }
+    while (e > s && (src[e - 1u] == ' ' || src[e - 1u] == '\t' || src[e - 1u] == '\r' || src[e - 1u] == '\n')) {
+        e--;
+    }
+    for (i = s; i < e && out + 1u < cap; i++) {
+        if ((unsigned char)src[i] < 0x20u || (unsigned char)src[i] > 0x7eu) {
+            break;
+        }
+        dst[out++] = src[i];
+    }
+    dst[out] = '\0';
+}
+
+static void rec_detect_fw_release(char *out, uint32_t cap)
+{
+    static char s_fw_buf[256];
+    static char s_rev_buf[36];
+    static char s_rcs_buf[REC_RCS_CHUNK + REC_RCS_OVERLAP + 1u];
+    static char s_tag[32];
+    static char s_var[24];
+    static char s_rev[12];
+    static char s_raw[64];
+    int fd;
+    int32_t n;
+    uint32_t pos = 0u;
+
+    s_tag[0] = '\0';
+    s_var[0] = '\0';
+    s_rev[0] = '\0';
+    s_raw[0] = '\0';
+
+    /* 1) Primary source: /quickapp/.fw_version (same contract as o65m_core core_fw_version.inc.c) */
+    fd = vfs_open_ro(REC_FW_VERSION_PATH);
+    if (fd >= 0) {
+        uint32_t total = 0u;
+        while (total + 1u < (uint32_t)sizeof(s_fw_buf)) {
+            n = vfs_read(fd, s_fw_buf + total, (uint32_t)sizeof(s_fw_buf) - 1u - total);
+            if (n <= 0) {
+                break;
+            }
+            total += (uint32_t)n;
+        }
+        s_fw_buf[total] = '\0';
+        (void)vfs_close(fd);
+
+        while (pos < total) {
+            uint32_t ls = pos;
+            uint32_t le;
+            while (pos < total && s_fw_buf[pos] != '\n' && s_fw_buf[pos] != '\r') {
+                pos++;
+            }
+            le = pos;
+            while (pos < total && (s_fw_buf[pos] == '\n' || s_fw_buf[pos] == '\r')) {
+                pos++;
+            }
+            while (ls < le && (s_fw_buf[ls] == ' ' || s_fw_buf[ls] == '\t')) {
+                ls++;
+            }
+            if (le - ls > 4u && rec_starts_with(s_fw_buf + ls, "tag=")) {
+                rec_store_trimmed_slice(s_tag, (uint32_t)sizeof(s_tag),
+                                        s_fw_buf + ls + 4u, le - ls - 4u);
+            } else if (le - ls > 8u && rec_starts_with(s_fw_buf + ls, "variant=")) {
+                rec_store_trimmed_slice(s_var, (uint32_t)sizeof(s_var),
+                                        s_fw_buf + ls + 8u, le - ls - 8u);
+            }
+        }
+    }
+
+    /* 2) Secondary metadata: /quickapp/.rom_rev */
+    fd = vfs_open_ro(REC_FW_ROM_REV_PATH);
+    if (fd >= 0) {
+        n = vfs_read(fd, s_rev_buf, (uint32_t)sizeof(s_rev_buf) - 1u);
+        (void)vfs_close(fd);
+        if (n > 0) {
+            uint32_t i = 0u, ro = 0u;
+            while (i < (uint32_t)n && (s_rev_buf[i] == ' ' || s_rev_buf[i] == '\t' ||
+                                       s_rev_buf[i] == '\r' || s_rev_buf[i] == '\n')) {
+                i++;
+            }
+            while (i < (uint32_t)n && ro < 8u && rec_is_alnum_ascii(s_rev_buf[i])) {
+                s_rev[ro++] = s_rev_buf[i++];
+            }
+            s_rev[ro] = '\0';
+        }
+    }
+
+    /* 3) Fallback variant detection from /etc/init.d/rcS and /quickapp/u.sh */
+    if (s_var[0] == '\0') {
+        uint8_t found_priv = 0u;
+        uint8_t found_u_sh = 0u;
+        fd = vfs_open_ro(REC_FW_RCS_PATH);
+        if (fd >= 0) {
+            uint32_t carry = 0u;
+            while ((n = vfs_read(fd, s_rcs_buf + carry, REC_RCS_CHUNK)) > 0) {
+                uint32_t avail = carry + (uint32_t)n;
+                s_rcs_buf[avail] = '\0';
+                if (rec_buf_contains(s_rcs_buf, avail, "com.dbg.o65m/boot.sh")) {
+                    found_priv = 1u;
+                    break;
+                }
+                if (rec_buf_contains(s_rcs_buf, avail, REC_FW_U_SH_PATH)) {
+                    found_u_sh = 1u;
+                }
+                if (avail > REC_RCS_OVERLAP) {
+                    uint32_t src_off = avail - REC_RCS_OVERLAP;
+                    uint32_t k;
+                    for (k = 0u; k < REC_RCS_OVERLAP; k++) {
+                        s_rcs_buf[k] = s_rcs_buf[src_off + k];
+                    }
+                    carry = REC_RCS_OVERLAP;
+                } else {
+                    carry = avail;
+                }
+            }
+            (void)vfs_close(fd);
+        }
+        if (found_priv) {
+            rec_copy_str(s_var, (uint32_t)sizeof(s_var), "os4_private");
+        } else {
+            int ufd = found_u_sh ? -1 : vfs_open_ro(REC_FW_U_SH_PATH);
+            if (found_u_sh || ufd >= 0) {
+                if (ufd >= 0) {
+                    (void)vfs_close(ufd);
+                }
+                rec_copy_str(s_var, (uint32_t)sizeof(s_var), "os4");
+            }
+        }
+    }
+
+    pos = 0u;
+    if (s_tag[0] != '\0' && s_var[0] != '\0') {
+        pos = rec_append_str(s_raw, pos, (uint32_t)sizeof(s_raw), s_tag);
+        pos = rec_append_str(s_raw, pos, (uint32_t)sizeof(s_raw), "-");
+        (void)rec_append_str(s_raw, pos, (uint32_t)sizeof(s_raw), s_var);
+    } else if (s_tag[0] != '\0') {
+        rec_copy_str(s_raw, (uint32_t)sizeof(s_raw), s_tag);
+    } else if (s_var[0] != '\0' && s_rev[0] != '\0') {
+        pos = rec_append_str(s_raw, pos, (uint32_t)sizeof(s_raw), s_var);
+        pos = rec_append_str(s_raw, pos, (uint32_t)sizeof(s_raw), "-");
+        (void)rec_append_str(s_raw, pos, (uint32_t)sizeof(s_raw), s_rev);
+    } else if (s_var[0] != '\0') {
+        pos = rec_append_str(s_raw, pos, (uint32_t)sizeof(s_raw), "untagged-");
+        (void)rec_append_str(s_raw, pos, (uint32_t)sizeof(s_raw), s_var);
+    } else if (s_rev[0] != '\0') {
+        pos = rec_append_str(s_raw, pos, (uint32_t)sizeof(s_raw), "rev-");
+        (void)rec_append_str(s_raw, pos, (uint32_t)sizeof(s_raw), s_rev);
+    } else {
+        rec_copy_str(s_raw, (uint32_t)sizeof(s_raw), "3.110.078");
+    }
+
+    rec_sanitize_url_token(out, cap, s_raw);
+    if (out[0] == '\0') {
+        rec_copy_str(out, cap, "3.110.078");
+    }
+}
+
+static void rec_detect_core_version(char *out, uint32_t cap)
+{
+    static char s_ver_buf[32];
+    static uint8_t s_reg_buf[REC_REG_SIZE];
+    int fd;
+    int32_t n;
+
+    out[0] = '\0';
+
+    /* 1) Primary: runtime marker written by o65m_core v1.5.10+ */
+    fd = vfs_open_ro(REC_CORE_VER_TMP_PATH);
+    if (fd >= 0) {
+        n = vfs_read(fd, s_ver_buf, (uint32_t)sizeof(s_ver_buf) - 1u);
+        (void)vfs_close(fd);
+        if (n > 0) {
+            s_ver_buf[n] = '\0';
+            rec_sanitize_url_token(out, cap, s_ver_buf);
+            if (out[0] != '\0') {
+                return;
+            }
+        }
+    }
+
+    /* 2) Fallback: Canopus CRD1 registry version_code for older o65m_core <= 1.5.9 */
+    fd = vfs_open_ro(REC_CANOPUS_REG_PATH);
+    if (fd >= 0) {
+        uint32_t total = 0u;
+        while (total < REC_REG_SIZE) {
+            n = vfs_read(fd, s_reg_buf + total, REC_REG_SIZE - total);
+            if (n <= 0) {
+                break;
+            }
+            total += (uint32_t)n;
+        }
+        (void)vfs_close(fd);
+        if (total >= REC_REG_SIZE && rec_get_u32_le(s_reg_buf) == REC_REG_MAGIC_CRD1) {
+            uint32_t i;
+            for (i = 0u; i < REC_REG_SLOT_COUNT; i++) {
+                const uint8_t *slot = s_reg_buf + REC_REG_HEADER_SIZE + i * REC_REG_SLOT_SIZE;
+                char id_buf[33];
+                uint32_t k;
+                for (k = 0u; k < 32u; k++) {
+                    id_buf[k] = (char)slot[k];
+                    if (slot[k] == 0u) {
+                        break;
+                    }
+                }
+                id_buf[32] = '\0';
+                if (rec_streq(id_buf, "o65m_core")) {
+                    uint32_t vc = rec_get_u32_le(slot + 36u);
+                    uint32_t pos = rec_append_str(out, 0u, cap, "vc");
+                    (void)rec_append_u32(out, pos, cap, vc);
+                    return;
+                }
+            }
+        }
+    }
+
+    rec_copy_str(out, cap, "none");
+}
+
+static void rec_refresh_fb_versions(void)
+{
+    rec_detect_fw_release(g_rec.fb_fw_ver, (uint32_t)sizeof(g_rec.fb_fw_ver));
+    rec_detect_core_version(g_rec.fb_core_ver, (uint32_t)sizeof(g_rec.fb_core_ver));
+}
+
 static int rec_begin_push_feedback(uint8_t mask)
 {
     struct rec_log_queue_acc acc;
@@ -2295,6 +2610,7 @@ static int rec_begin_push_feedback(uint8_t mask)
         return 0; /* EMPTY */
     }
 
+    rec_refresh_fb_versions();
     rec_make_feedback_batch_id();
     g_rec.push_is_feedback = 1u;
     g_rec.push_is_music = 0u;
@@ -3540,8 +3856,12 @@ static int32_t render_feedback_ui(const struct canopus_context_v1 *ctx,
         pos = rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf), " / 失败 ");
         (void)rec_append_u32(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf), g_rec.push_fail);
     } else {
-        (void)rec_append_str(g_rec.ui_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_stat_buf),
-                             "直传 canopus-store-o65m.pages.dev (≤25MB)");
+        pos = rec_append_str(g_rec.ui_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_stat_buf), "系统 ");
+        pos = rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                             g_rec.fb_fw_ver[0] ? g_rec.fb_fw_ver : "3.110.078");
+        pos = rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf), " · core ");
+        (void)rec_append_str(g_rec.ui_stat_buf, pos, (uint32_t)sizeof(g_rec.ui_stat_buf),
+                             g_rec.fb_core_ver[0] ? g_rec.fb_core_ver : "none");
     }
 
     {
@@ -4096,6 +4416,7 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
         }
     } else if (event->event_id == EV_OPEN_FEEDBACK) {
         rec_scan_summary();
+        rec_refresh_fb_versions();
         g_rec.ui_view = REC_VIEW_FEEDBACK;
     } else if (event->event_id == EV_FB_TOGGLE_CRASH) {
         g_rec.fb_sel_mask ^= REC_FB_MASK_CRASH;

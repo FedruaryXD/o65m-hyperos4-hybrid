@@ -45,7 +45,8 @@
 #include "motion_backdrop.h"
 
 #define O65M_CORE_MODULE_ID       "o65m_core"
-#define O65M_CORE_MODULE_VERSION  "1.5.9"
+#define O65M_CORE_MODULE_VERSION  "1.5.10"
+#define O65M_CORE_VER_TMP_PATH    "/tmp/o65m_core_ver.txt"
 #define O65M_CORE_TICK_MS         500u
 
 #ifndef CANOPUS_TARGET_ID
@@ -580,6 +581,25 @@ static int32_t core_prepare(const struct canopus_context_v1 *ctx)
     return 0;
 }
 
+static void core_publish_version_file(const struct canopus_context_v1 *ctx)
+{
+    int32_t fd;
+    const char *ver = O65M_CORE_MODULE_VERSION;
+    uint32_t len = 0u;
+    if (!ctx || !ctx->fs || !ctx->fs->open || !ctx->fs->write || !ctx->fs->close) {
+        return;
+    }
+    while (ver[len] != '\0') {
+        len++;
+    }
+    fd = ctx->fs->open(ctx, O65M_CORE_VER_TMP_PATH,
+                       CANOPUS_FS_WRITE | CANOPUS_FS_CREATE | CANOPUS_FS_TRUNC);
+    if (fd >= 0) {
+        (void)ctx->fs->write(ctx, fd, ver, len);
+        (void)ctx->fs->close(ctx, fd);
+    }
+}
+
 static int32_t core_activate(const struct canopus_context_v1 *ctx)
 {
     core_ensure_init(ctx);
@@ -591,6 +611,7 @@ static int32_t core_activate(const struct canopus_context_v1 *ctx)
     g_core.conflict_mvg = core_path_exists(ctx, O65M_MVG_ABI_PATH);
 
     core_fw_ver_refresh(ctx);
+    core_publish_version_file(ctx);
 
     /* Activate subsystems in dependency order: Glass -> Motion -> NotifyBridge */
     if (!g_core.conflict_fg) fg_subsys_activate(ctx);
@@ -628,6 +649,9 @@ static int32_t core_deactivate(const struct canopus_context_v1 *ctx)
     if (!g_core.conflict_fg) fg_subsys_deactivate(ctx);
     g_core.conflict_fg = 0u;
     g_core.conflict_mvg = 0u;
+    if (ctx && ctx->fs && ctx->fs->remove) {
+        (void)ctx->fs->remove(ctx, O65M_CORE_VER_TMP_PATH);
+    }
     if (ctx && ctx->ui && ctx->ui->set_entry) {
         (void)ctx->ui->set_entry(ctx, (const struct canopus_ui_entry_v1 *)0);
     }

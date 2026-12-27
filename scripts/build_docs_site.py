@@ -571,6 +571,7 @@ export default {
         let batchId = sanitizeBatchId(url.searchParams.get("batch") || url.searchParams.get("batch_id") || "");
         let source = (url.searchParams.get("source") || (request.method === "PUT" ? "watch" : "web")).trim().slice(0, 16);
         let firmware = String(url.searchParams.get("firmware") || "").trim().slice(0, 64);
+        let coreVersion = String(url.searchParams.get("core_version") || "").trim().slice(0, 32);
         let nickname = String(url.searchParams.get("nickname") || "").trim().slice(0, 32);
         let feedbackId = Number(url.searchParams.get("feedback_id") || "0") || 0;
         let fileBuf = null;
@@ -594,6 +595,7 @@ export default {
           batchId = batchId || sanitizeBatchId(form.get("batch") || form.get("batch_id") || "");
           source = String(form.get("source") || source || "web").trim().slice(0, 16);
           firmware = firmware || String(form.get("firmware") || "").trim().slice(0, 64);
+          coreVersion = coreVersion || String(form.get("core_version") || "").trim().slice(0, 32);
           nickname = nickname || String(form.get("nickname") || "").trim().slice(0, 32);
           feedbackId = feedbackId || (Number(form.get("feedback_id") || "0") || 0);
           rawFileCT = file.type || "";
@@ -624,7 +626,7 @@ export default {
 
         await bucket.put(r2Key, fileBuf, {
           httpMetadata: { contentType },
-          customMetadata: { filename, category, source, batchId },
+          customMetadata: { filename, category, source, batchId, firmware, coreVersion },
         });
 
         // Auto-group watch BleNet batch uploads into a single feedback card
@@ -636,10 +638,12 @@ export default {
           if (existing && Number(existing.feedback_id) > 0) {
             feedbackId = Number(existing.feedback_id);
           } else {
-            const fwText = firmware || "o65m 3.110.078";
+            const baseFw = firmware || "o65m 3.110.078";
+            const fwText = coreVersion ? `${baseFw} / core ${coreVersion}`.slice(0, 64) : baseFw.slice(0, 64);
+            const verLine = `系统版本：${baseFw}` + (coreVersion ? `｜o65m_core：${coreVersion}` : "");
             const nickText = nickname || "手表一键上传";
             const autoTitle = `[手表日志] 批次 ${batchId}`;
-            const autoBody = `通过手表 BleNet 一键上传的诊断日志（批次号：${batchId}）。点击下方附件可直接下载排查；如需补充问题描述，可在上方表单填入批次号关联。`;
+            const autoBody = `通过手表 BleNet 一键上传的诊断日志（批次号：${batchId}｜${verLine}）。点击下方附件可直接下载排查；如需补充问题描述，可在上方表单填入批次号关联。`;
             const ins = await db
               .prepare(
                 "INSERT INTO feedback_items (kind, title, body, firmware, nickname, client_hash) VALUES ('bug', ?, ?, ?, ?, ?)"
@@ -667,6 +671,8 @@ export default {
             category,
             content_type: contentType,
             size_bytes: fileBuf.byteLength,
+            firmware: firmware || "",
+            core_version: coreVersion || "",
             url: `/api/feedback/files/${attId}`,
           },
           201
