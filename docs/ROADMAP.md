@@ -10,6 +10,7 @@
 | 通信与稳定性 | WAMR 多实例 eSIM 修复 | 已发布 | 修复二次启动 `iwasm` 破坏 `/etc/ofonod.aot` 导致的 eSIM/通话/飞行模式异常 |
 | 定位与导航 | GNSS 全套修复（GPS 零值过滤 + 海拔 + EPO） | 已发布 | 实机窗边 14 秒定位成功，修复快应用 `system.geolocation` 静止/无 GST 时丢帧与海拔锁死 |
 | 防变砖与崩溃隔离 | 两级安全模式 + 单模块崩溃面包屑隔离 (`-28`) | 已发布 | +30s 错峰启动、`/data/canopus/load.<id>.dirty` 单模块崩溃隔离（`CANOPUS_SUP_ERR_LOAD_CRASH = -28`），453 项宿主 Supervisor 单测通过，Store 支持可视化隔离提示与恢复；MPU 深睡重载审计完成（`analysis/O65M-MPU-DEEPSLEEP-AUDIT.md`） |
+| 实时模糊刷新、应用列表修复与卡片玻璃化（反馈 #17 / #18） | `o65m_core v1.5.19`（无固件改动） | 已实现 | 共享双缓冲 `96×112` Q12 模糊底图支持亮屏 `2s`（慢帧自动降频 `6s`）动态刷新与唤醒重采（`/data/no_live_blur`）；修复应用列表祖先容器遮挡与重绘；新增小组件页与通知列表卡片半透明玻璃化（`/data/no_widget_card_blur`、`/data/no_notify_card_blur`）及可选 `/data/fg_diag` 取证导出；不做蜂窝列表 |
 | GNSS 预设默认开启与 NTP 诊断日志 | `o65m_core v1.5.18` + `o65m-pack`（含固件变更） | 已准备补丁 | `ApPatchOptions::preset_all()` 默认开启 `fix_gnss_altitude` 与 `fix_gnss_epo`；`core_gps_sync.inc.c` 新增线程安全 `NTP_DNS`/`NTP_TRY`/`NTP_DONE` 分步诊断日志（含 `errno`、耗时与本地时间差值） |
 | 小组件圆角与 GPS 节点探测（反馈 #22 / #21） | `o65m_core v1.5.17`（无固件改动） | 已准备补丁 | `FG_VAR_WIDGET` 改用各向异性椭圆圆角掩膜（`rx=11 / ry=26`）；GPS 对时增加 `/dev/uorb/gnss_info0` 只读探测与日志记录并立即关闭句柄 |
 | 星历更新稳健性（反馈 #16） | `o65m_core v1.5.15`（无固件改动） | 已准备补丁 | 直连源优先 + 中转代理兜底、缩短冷超时至 8s/20s，补齐 ELPO 头/尾记录 XOR 与段完整性校验 |
