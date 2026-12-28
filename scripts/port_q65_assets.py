@@ -197,6 +197,9 @@ DIFF_DIM_GLYPH_MATCH = {
     ("media.res", "media_select_next.bin"),
     ("media.res", "minus.bin"),
     ("media.res", "plus.bin"),
+    ("control_center.res", "air_mode_conn.bin"),
+    ("control_center.res", "phone_conn.bin"),
+    ("control_center.res", "phone_disconn.bin"),
 }
 
 for _i in range(1, 11):
@@ -816,8 +819,8 @@ def transcode_q65_match_o65m_glyph_box(
     if o_img is None or q_img is None:
         return None
 
-    o_box = o_img.getbbox()
-    q_box = q_img.getbbox()
+    o_box = o_img.convert("RGBA").getchannel("A").getbbox()
+    q_box = q_img.convert("RGBA").getchannel("A").getbbox()
     if o_box is None or q_box is None:
         return transcode_q65_to_o65m_entry(q_pay, o_pay)
 
@@ -1389,7 +1392,7 @@ def port_control_center_os4_tiles(
     if grasslte_air and "control_center/bar/air.bin" in grasslte_air:
         conn_hash = bkdr1313("air_mode_conn.bin")
         if conn_hash in entries:
-            conn_pay = transcode_q65_to_o65m_entry(
+            conn_pay = transcode_q65_match_o65m_glyph_box(
                 grasslte_air["control_center/bar/air.bin"],
                 entries[conn_hash],
             )
@@ -1520,7 +1523,10 @@ def patch_egmi(
             target_hash = bkdr1313(entry_name)
             if q_raw is None or target_hash not in entries:
                 continue
-            new_pay = transcode_q65_to_o65m_entry(q_raw, entries[target_hash])
+            if (res_name, entry_name) in DIFF_DIM_GLYPH_MATCH:
+                new_pay = transcode_q65_match_o65m_glyph_box(q_raw, entries[target_hash])
+            else:
+                new_pay = transcode_q65_to_o65m_entry(q_raw, entries[target_hash])
             if new_pay is None:
                 continue
             payload_delta += len(new_pay) - len(entries[target_hash])

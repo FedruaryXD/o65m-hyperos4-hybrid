@@ -17,6 +17,9 @@ class TestPortQ65MediaIcons(unittest.TestCase):
             ("media.res", "media_select_next.bin"),
             ("media.res", "minus.bin"),
             ("media.res", "plus.bin"),
+            ("control_center.res", "air_mode_conn.bin"),
+            ("control_center.res", "phone_conn.bin"),
+            ("control_center.res", "phone_disconn.bin"),
         }
         self.assertTrue(expected.issubset(pq.DIFF_DIM_GLYPH_MATCH))
 
@@ -58,6 +61,57 @@ class TestPortQ65MediaIcons(unittest.TestCase):
         cy = (mb[1] + mb[3]) / 2.0
         self.assertAlmostEqual(cx, 48.0, delta=1.5)
         self.assertAlmostEqual(cy, 48.0, delta=1.5)
+
+    def test_control_center_bar_air_mode_glyph_match(self):
+        # Stock o65m air_mode_conn.bin: 48x48 canvas with non-zero-RGB transparent bg (71, 112, 76, 0)
+        # and visible 32x30 glyph at (8, 9, 40, 39).
+        o_img = Image.new("RGBA", (48, 48), (71, 112, 76, 0))
+        for x in range(8, 40):
+            for y in range(9, 39):
+                o_img.putpixel((x, y), (255, 255, 255, 255))
+
+        # Tightly-cropped q65 blue airplane (36x36 canvas, 34x34 visible glyph)
+        q_img = Image.new("RGBA", (36, 36), (0, 0, 0, 0))
+        for x in range(1, 35):
+            for y in range(1, 35):
+                q_img.putpixel((x, y), (71, 136, 255, 255))
+
+        o_pay = pq.encode_lvgl_v9_i8(o_img, compress=True)
+        q_pay = pq.encode_lvgl_v9_i8(q_img, compress=True)
+
+        generic_out = pq.decode_lvgl_v9_i8_to_pil(pq.transcode_q65_to_o65m_entry(q_pay, o_pay)).convert("RGBA")
+        gb = generic_out.getchannel("A").getbbox()
+        self.assertIsNotNone(gb)
+        self.assertGreater(gb[3] - gb[1], 42)
+
+        matched_pay = pq.transcode_q65_match_o65m_glyph_box(q_pay, o_pay)
+        self.assertIsNotNone(matched_pay)
+        matched_img = pq.decode_lvgl_v9_i8_to_pil(matched_pay).convert("RGBA")
+        self.assertEqual(matched_img.size, (48, 48))
+        mb = matched_img.getchannel("A").getbbox()
+        self.assertIsNotNone(mb)
+        self.assertLessEqual(mb[2] - mb[0], 32)
+        self.assertLessEqual(mb[3] - mb[1], 30)
+        self.assertAlmostEqual((mb[0] + mb[2]) / 2.0, 24.0, delta=1.5)
+        self.assertAlmostEqual((mb[1] + mb[3]) / 2.0, 24.0, delta=1.5)
+
+        app_path = Path("/Users/vvvv/redmiwatch5esim/3.110.078/vela_app.bin")
+        if app_path.exists():
+            from egmi_res_tool import bkdr1313, parse_egmi_res, parse_romfs
+
+            _, root, _ = parse_romfs(app_path.read_bytes(), verify_checksums=False)
+            cc_rf = root.get_file("control_center.res")
+            self.assertIsNotNone(cc_rf)
+            _, entries = parse_egmi_res(cc_rf.data)
+            real_o_pay = entries[bkdr1313("air_mode_conn.bin")]
+            real_matched = pq.decode_lvgl_v9_i8_to_pil(
+                pq.transcode_q65_match_o65m_glyph_box(q_pay, real_o_pay)
+            ).convert("RGBA")
+            self.assertEqual(real_matched.size, (48, 48))
+            rb = real_matched.getchannel("A").getbbox()
+            self.assertIsNotNone(rb)
+            self.assertLessEqual(rb[3] - rb[1], 30)
+            self.assertGreaterEqual(rb[3] - rb[1], 28)
 
 
 if __name__ == "__main__":
