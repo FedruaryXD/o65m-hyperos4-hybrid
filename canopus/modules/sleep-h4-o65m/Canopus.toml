@@ -2,8 +2,8 @@ schema = 1
 
 [module]
 id = "sleep_h4"
-version = "2.2.0"
-version_code = 9
+version = "2.2.1"
+version_code = 10
 kind = "target"
 language = "c"
 lifecycle = "removable"

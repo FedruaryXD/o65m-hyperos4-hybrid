@@ -26,7 +26,7 @@
 #include "../../motion-vg-o65m/o65m_motion_vg.h"
 
 #define SLEEP_H4_MODULE_ID      "sleep_h4"
-#define SLEEP_H4_MODULE_VERSION "2.2.0"
+#define SLEEP_H4_MODULE_VERSION "2.2.1"
 
 /* Verified NuttX VFS open() flag on o65m (NOT Linux). */
 #define NUTTX_O_RDONLY 0x0001
@@ -42,6 +42,9 @@
 /* Verified LVGL v9 symbols on o65m FW 3.110.078 (Thumb bit set) for OS4 anim overlay */
 #ifndef FW_LV_LAYER_TOP
 #define FW_LV_LAYER_TOP                0x609b91d9u
+#endif
+#ifndef FW_LV_SCREEN_ACTIVE
+#define FW_LV_SCREEN_ACTIVE            0x609b9159u
 #endif
 #ifndef FW_LV_OBJ_CREATE
 #define FW_LV_OBJ_CREATE               0x609ae2b9u
@@ -144,8 +147,9 @@
 typedef int (*nuttx_open_fn)(const char *, int, ...);
 typedef void *(*fn_lv_timer_create_t)(void (*)(void *), uint32_t, void *);
 typedef void  (*fn_lv_timer_del_t)(void *);
-typedef void *(*fn_lv_layer_top_t)(void);
-typedef void *(*fn_lv_obj_create_t)(void *);
+typedef void *(*fn_lv_layer_top_t)(void *);
+typedef void *(*fn_lv_screen_active_t)(void *);
+typedef void *(*fn_lv_obj_create_t)(void *, const void *);
 typedef void  (*fn_lv_obj_delete_t)(void *);
 typedef void  (*fn_lv_obj_remove_style_all_t)(void *);
 typedef void  (*fn_lv_obj_set_size_t)(void *, int32_t, int32_t);
@@ -155,7 +159,7 @@ typedef void *(*fn_lv_obj_add_event_cb_t)(void *, void *, uint32_t, void *);
 typedef void  (*fn_lv_obj_set_local_style_prop_t)(void *, uint32_t, uint32_t, uint32_t);
 typedef void *(*fn_lv_label_create_t)(void *);
 typedef void  (*fn_lv_label_set_text_t)(void *, const char *);
-typedef void  (*fn_lvx_style_apply_t)(void *, const void *);
+typedef void  (*fn_lvx_style_apply_t)(void *, const void *, uint32_t, uint32_t);
 
 #define OS4_CALL_FW(type, addr) ((type)(uintptr_t)(addr))
 
@@ -172,6 +176,7 @@ static struct sleep_h4_night_hrv s_night;
 
 static const struct canopus_context_v1 *s_ctx = 0;
 static struct canopus_ui_context_v1    *s_ui_ctx = 0;
+static void                            *s_ui_scr = 0;
 static void                            *s_poll_timer = 0;
 static uint8_t  s_ui_open = 0u;
 static uint8_t  s_view = VIEW_MAIN;
@@ -575,8 +580,13 @@ static void stop_poll_timer(void)
 
 static void poll_timer_cb(void *timer)
 {
+    void *act_scr;
     (void)timer;
-    if (!s_ui_open || s_ctx == 0 || s_ui_ctx == 0) {
+    act_scr = OS4_CALL_FW(fn_lv_screen_active_t, FW_LV_SCREEN_ACTIVE)((void *)0);
+    if (!s_ui_open || s_ctx == 0 || s_ui_ctx == 0 || s_ui_scr == 0 || act_scr != s_ui_scr) {
+        s_ui_open = 0u;
+        s_ui_ctx = 0;
+        s_ui_scr = 0;
         stop_poll_timer();
         return;
     }
@@ -623,19 +633,6 @@ static void start_poll_timer(uint8_t min_ticks)
     if (s_poll_timer == 0) {
         s_poll_timer = ((fn_lv_timer_create_t)(uintptr_t)FW_LV_TIMER_CREATE)(
             poll_timer_cb, 1000u, 0);
-    }
-}
-
-static const char *animal_label(uint8_t animal)
-{
-    switch (animal) {
-    case SLEEP_ANIMAL_KOALA:   return "考拉 · 规律深睡";
-    case SLEEP_ANIMAL_SHEEP:   return "绵羊 · 节律良好";
-    case SLEEP_ANIMAL_PENGUIN: return "企鹅 · 均衡作息";
-    case SLEEP_ANIMAL_SHARK:   return "鲨鱼 · 时长偏短";
-    case SLEEP_ANIMAL_BEAR:    return "棕熊 · 充沛恢复";
-    case SLEEP_ANIMAL_OWL:     return "猫头鹰 · 晚睡型";
-    default:                   return "待生成睡眠节律";
     }
 }
 
@@ -704,7 +701,7 @@ static void *os4_make_label(void *parent, const char *txt, uint32_t color_rgb,
     void *lbl = OS4_CALL_FW(fn_lv_label_create_t, FW_LV_LABEL_CREATE)(parent);
     if (lbl == 0) return 0;
     OS4_CALL_FW(fn_lvx_style_apply_t, FW_LVX_STYLE_APPLY)(
-        lbl, (const void *)(uintptr_t)OS4_STYLE_CJK_24);
+        lbl, (const void *)(uintptr_t)OS4_STYLE_CJK_24, 255u, 0u);
     OS4_CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
         lbl, OS4_STYLE_TEXT_COLOR, color_rgb, 0u);
     OS4_CALL_FW(fn_lv_label_set_text_t, FW_LV_LABEL_SET_TEXT)(lbl, txt);
@@ -875,10 +872,10 @@ static void open_os4_anim_overlay(void)
 
     close_os4_anim_overlay();
 
-    top = OS4_CALL_FW(fn_lv_layer_top_t, FW_LV_LAYER_TOP)();
+    top = OS4_CALL_FW(fn_lv_layer_top_t, FW_LV_LAYER_TOP)((void *)0);
     if (top == 0) return;
 
-    s_os4_root = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(top);
+    s_os4_root = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(top, (const void *)0);
     if (s_os4_root == 0) return;
     os4_style_box(s_os4_root, 0x070914u, 0u, 0u);
     OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(s_os4_root, OS4_SCR_W, OS4_SCR_H);
@@ -887,7 +884,7 @@ static void open_os4_anim_overlay(void)
     OS4_CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
         s_os4_root, (void *)os4_on_overlay_click, OS4_EVENT_CLICKED, 0);
 
-    card = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(s_os4_root);
+    card = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(s_os4_root, (const void *)0);
     if (card == 0) {
         close_os4_anim_overlay();
         return;
@@ -919,7 +916,7 @@ static void open_os4_anim_overlay(void)
     (void)os4_make_label(card, buf, 0xB8C0E0u, OS4_ALIGN_TOP_LEFT, 20, 16);
 
     {
-        void *badge = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(card);
+        void *badge = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(card, (const void *)0);
         if (badge != 0) {
             os4_style_box(badge, 0x2B2560u, 230u, 14u);
             OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(badge, 108, 32);
@@ -958,7 +955,7 @@ static void open_os4_anim_overlay(void)
     }
 
     /* 3. HyperOS 4 4-Tier Hypnogram Timeline Well */
-    well = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(card);
+    well = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(card, (const void *)0);
     if (well != 0) {
         os4_style_box(well, 0x0B0E1Fu, 255u, 18u);
         OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(well, 356, 128);
@@ -966,7 +963,7 @@ static void open_os4_anim_overlay(void)
 
         /* Subtle 4 horizontal guide lines */
         for (i = 0u; i < 4u; i++) {
-            void *ln = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(well);
+            void *ln = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(well, (const void *)0);
             if (ln != 0) {
                 os4_style_box(ln, 0x242A48u, 110u, 0u);
                 OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(ln, OS4_HYP_W, 1);
@@ -989,7 +986,7 @@ static void open_os4_anim_overlay(void)
                 if (w < 6) w = 6;
                 if (x + w > 8 + OS4_HYP_W) w = (8 + OS4_HYP_W) - x;
                 if (w < 3) continue;
-                bar = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(well);
+                bar = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(well, (const void *)0);
                 if (bar == 0) break;
                 os4_style_box(bar, os4_stage_color(sg->stage), 0u, 8u);
                 OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(bar, 2, 16);
@@ -1008,7 +1005,7 @@ static void open_os4_anim_overlay(void)
                 int32_t x = 8 + (int32_t)(((uint32_t)demo_sp[i] * (uint32_t)OS4_HYP_W) / 1000u);
                 int32_t x2 = 8 + (int32_t)(((uint32_t)demo_ep[i] * (uint32_t)OS4_HYP_W) / 1000u);
                 int32_t w = x2 - x;
-                void *bar = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(well);
+                void *bar = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(well, (const void *)0);
                 if (bar == 0) break;
                 os4_style_box(bar, os4_stage_color(demo_st[i]), 0u, 8u);
                 OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(bar, 2, 16);
@@ -1035,7 +1032,7 @@ static void open_os4_anim_overlay(void)
     cols[2] = H4_RGB_REM;
     cols[3] = H4_RGB_WARN;
 
-    stack_bg = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(card);
+    stack_bg = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(card, (const void *)0);
     if (stack_bg != 0) {
         int32_t cur_x = 0;
         os4_style_box(stack_bg, 0x1D223Cu, 255u, 7u);
@@ -1054,7 +1051,7 @@ static void open_os4_anim_overlay(void)
                 s_os4_stack_objs[i] = 0;
                 continue;
             }
-            b = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(stack_bg);
+            b = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(stack_bg, (const void *)0);
             if (b != 0) {
                 os4_style_box(b, cols[i], 255u, 6u);
                 OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(b, 2, 14);
@@ -1075,7 +1072,7 @@ static void open_os4_anim_overlay(void)
 
     /* 5. Physiology Pill Row (HR / SpO2 / HRV or Efficiency) */
     for (i = 0u; i < 3u; i++) {
-        void *pill = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(card);
+        void *pill = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(card, (const void *)0);
         if (pill == 0) continue;
         os4_style_box(pill, 0x1B203Eu, 240u, 16u);
         OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(pill, 112, 62);
@@ -1338,25 +1335,32 @@ static int32_t render_main(const struct canopus_context_v1 *ctx,
             }
         }
         if (rc == CANOPUS_UI_OK && s_sleep.sleep_score > 0u) {
-            char sc_str[32];
+            char sc_str[40];
             uint32_t sp = append_u32(sc_str, 0u, sizeof(sc_str), s_sleep.sleep_score);
             sp = append_str(sc_str, sp, sizeof(sc_str), "分 · ");
-            (void)append_str(sc_str, sp, sizeof(sc_str), score_grade_label(s_sleep.sleep_score));
-            rc = add_status(ctx, tree, 28u, "OS4 睡眠评分", sc_str);
+            sp = append_str(sc_str, sp, sizeof(sc_str), score_grade_label(s_sleep.sleep_score));
+            if (s_sleep.efficiency_pct > 0u) {
+                sp = append_str(sc_str, sp, sizeof(sc_str), " · 效");
+                sp = append_u32(sc_str, sp, sizeof(sc_str), s_sleep.efficiency_pct);
+                (void)append_str(sc_str, sp, sizeof(sc_str), "%");
+            }
+            rc = add_status(ctx, tree, 28u, "OS4 评分", sc_str);
             if (rc == CANOPUS_UI_OK) {
                 rc = add_progress(ctx, tree, 29u, (int32_t)s_sleep.sleep_score, 100, H4_RGB_ACCENT);
             }
-        }
-        if (rc == CANOPUS_UI_OK && s_sleep.total_min > 0u) {
-            rc = add_status(ctx, tree, 5u, "入睡至醒来", window_str);
-        }
-        if (rc == CANOPUS_UI_OK && s_sleep.animal != SLEEP_ANIMAL_NONE) {
-            rc = add_status(ctx, tree, 6u, "睡眠画像", animal_label(s_sleep.animal));
-        }
-        if (rc == CANOPUS_UI_OK && s_sleep.efficiency_pct > 0u) {
+        } else if (rc == CANOPUS_UI_OK && s_sleep.efficiency_pct > 0u) {
             pos = append_u32(eff_str, 0u, sizeof(eff_str), s_sleep.efficiency_pct);
             (void)append_str(eff_str, pos, sizeof(eff_str), "%");
-            rc = add_status(ctx, tree, 26u, "睡眠效率", eff_str);
+            rc = add_status(ctx, tree, 28u, "睡眠效率", eff_str);
+        }
+        if (rc == CANOPUS_UI_OK && s_sleep.total_min > 0u) {
+            char wp_str[48];
+            uint32_t wp = append_str(wp_str, 0u, sizeof(wp_str), window_str);
+            if (s_sleep.animal != SLEEP_ANIMAL_NONE) {
+                wp = append_str(wp_str, wp, sizeof(wp_str), " · ");
+                (void)append_str(wp_str, wp, sizeof(wp_str), animal_short(s_sleep.animal));
+            }
+            rc = add_status(ctx, tree, 5u, "时段与画像", wp_str);
         }
         if (rc == CANOPUS_UI_OK && (s_sleep.avg_hr > 0u || s_sleep.avg_spo2 > 0u)) {
             char phy_str[36];
@@ -1373,48 +1377,34 @@ static int32_t render_main(const struct canopus_context_v1 *ctx,
             }
             rc = add_status(ctx, tree, 30u, "睡眠生理", phy_str);
         }
-        if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
-
-        /* Daytime Naps Card (零星小睡, from stock view_sleep_v1 <= 10799s) */
+        /* Daytime naps (compact single row to stay within CANOPUS_UI_MAX_NODES=32) */
         if (rc == CANOPUS_UI_OK && s_sleep.nap_count > 0u) {
-            uint32_t ni;
-            struct canopus_ui_section_props_v1 nsec = {
-                sizeof(nsec), "零星小睡", str_len("零星小睡")
-            };
-            rc = ctx->ui->section(tree, 31u, &nsec);
-            if (rc == CANOPUS_UI_OK) h4_card(ctx, tree, 31u, 0x1A1830u);
-            if (rc == CANOPUS_UI_OK) {
-                char ntot[24];
-                format_hm(ntot, sizeof(ntot), s_sleep.nap_total_min);
-                rc = add_status(ctx, tree, 32u, "今日小睡总计", ntot);
-            }
-            for (ni = 0u; ni < s_sleep.nap_count && ni < 3u && rc == CANOPUS_UI_OK; ni++) {
-                const struct sleep_h4_nap_item *np = &s_sleep.naps[ni];
-                char nlbl[24];
-                char nval[32];
+            char nap_str[40];
+            uint32_t np_pos;
+            format_hm(nap_str, sizeof(nap_str), s_sleep.nap_total_min);
+            np_pos = str_len(nap_str);
+            if (s_sleep.nap_count == 1u) {
+                const struct sleep_h4_nap_item *np = &s_sleep.naps[0];
                 uint32_t nsh = (np->start_ts_local % 86400u) / 3600u;
                 uint32_t nsm = (np->start_ts_local % 3600u) / 60u;
                 uint32_t neh = (np->end_ts_local % 86400u) / 3600u;
                 uint32_t nem = (np->end_ts_local % 3600u) / 60u;
-                uint32_t p1 = 0u;
-                p1 = append_u2(nlbl, p1, sizeof(nlbl), nsh);
-                p1 = append_str(nlbl, p1, sizeof(nlbl), ":");
-                p1 = append_u2(nlbl, p1, sizeof(nlbl), nsm);
-                p1 = append_str(nlbl, p1, sizeof(nlbl), "-");
-                p1 = append_u2(nlbl, p1, sizeof(nlbl), neh);
-                p1 = append_str(nlbl, p1, sizeof(nlbl), ":");
-                (void)append_u2(nlbl, p1, sizeof(nlbl), nem);
-                format_hm(nval, sizeof(nval), np->dur_min);
-                if (np->avg_hr > 0u) {
-                    uint32_t p2 = str_len(nval);
-                    p2 = append_str(nval, p2, sizeof(nval), " · ");
-                    p2 = append_u32(nval, p2, sizeof(nval), np->avg_hr);
-                    (void)append_str(nval, p2, sizeof(nval), "bpm");
-                }
-                rc = add_status(ctx, tree, 33u + ni, nlbl, nval);
+                np_pos = append_str(nap_str, np_pos, sizeof(nap_str), " · ");
+                np_pos = append_u2(nap_str, np_pos, sizeof(nap_str), nsh);
+                np_pos = append_str(nap_str, np_pos, sizeof(nap_str), ":");
+                np_pos = append_u2(nap_str, np_pos, sizeof(nap_str), nsm);
+                np_pos = append_str(nap_str, np_pos, sizeof(nap_str), "-");
+                np_pos = append_u2(nap_str, np_pos, sizeof(nap_str), neh);
+                np_pos = append_str(nap_str, np_pos, sizeof(nap_str), ":");
+                (void)append_u2(nap_str, np_pos, sizeof(nap_str), nem);
+            } else {
+                np_pos = append_str(nap_str, np_pos, sizeof(nap_str), " (");
+                np_pos = append_u32(nap_str, np_pos, sizeof(nap_str), s_sleep.nap_count);
+                (void)append_str(nap_str, np_pos, sizeof(nap_str), "次)");
             }
-            if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
+            rc = add_status(ctx, tree, 32u, "零星小睡", nap_str);
         }
+        if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
 
         if (s_sleep.has_stages) {
             format_stage_val(deep_str, sizeof(deep_str), s_sleep.deep_min, s_sleep.deep_pct);
@@ -1458,17 +1448,14 @@ static int32_t render_main(const struct canopus_context_v1 *ctx,
     if (s_night.has_night) {
         uint32_t pos = 0u;
         pos = append_u32(hrv_str, pos, sizeof(hrv_str), s_night.avg_rmssd);
-        pos = append_str(hrv_str, pos, sizeof(hrv_str), " ms (");
+        pos = append_str(hrv_str, pos, sizeof(hrv_str), "ms (");
+        pos = append_u32(hrv_str, pos, sizeof(hrv_str), s_night.min_rmssd);
+        pos = append_str(hrv_str, pos, sizeof(hrv_str), "-");
+        pos = append_u32(hrv_str, pos, sizeof(hrv_str), s_night.max_rmssd);
+        pos = append_str(hrv_str, pos, sizeof(hrv_str), " · ");
         pos = append_u32(hrv_str, pos, sizeof(hrv_str), s_night.sample_count);
         (void)append_str(hrv_str, pos, sizeof(hrv_str), "次)");
-        if (rc == CANOPUS_UI_OK) rc = add_status(ctx, tree, 16u, "夜间均值 RMSSD", hrv_str);
-
-        pos = 0u;
-        pos = append_u32(hrv_str, pos, sizeof(hrv_str), s_night.min_rmssd);
-        pos = append_str(hrv_str, pos, sizeof(hrv_str), " - ");
-        pos = append_u32(hrv_str, pos, sizeof(hrv_str), s_night.max_rmssd);
-        (void)append_str(hrv_str, pos, sizeof(hrv_str), " ms");
-        if (rc == CANOPUS_UI_OK) rc = add_status(ctx, tree, 21u, "夜间波动区间", hrv_str);
+        if (rc == CANOPUS_UI_OK) rc = add_status(ctx, tree, 16u, "夜间 RMSSD", hrv_str);
 
         if (rc == CANOPUS_UI_OK && s_night.recovery_score > 0u) {
             uint32_t sc = s_night.recovery_score > 100u ? 100u : s_night.recovery_score;
@@ -1527,13 +1514,13 @@ static int32_t render_main(const struct canopus_context_v1 *ctx,
         if (s_hrv.running) {
             pos = append_str(sub_str, pos, sizeof(sub_str), "采集中 ");
             pos = append_u32(sub_str, pos, sizeof(sub_str), s_hrv.sec);
-            (void)append_str(sub_str, pos, sizeof(sub_str), "/60s · 点击查看");
+            (void)append_str(sub_str, pos, sizeof(sub_str), "/60s");
         } else if (s_night.total_records > 0u) {
             pos = append_str(sub_str, pos, sizeof(sub_str), "累计 ");
             pos = append_u32(sub_str, pos, sizeof(sub_str), s_night.total_records);
-            (void)append_str(sub_str, pos, sizeof(sub_str), " 条 · 手动测60s与历史");
+            (void)append_str(sub_str, pos, sizeof(sub_str), " 条");
         } else {
-            (void)append_str(sub_str, 0u, sizeof(sub_str), "唤醒 hrv_daemon 实时测量");
+            (void)append_str(sub_str, 0u, sizeof(sub_str), "唤醒 hrv_daemon 测量");
         }
         {
             struct canopus_ui_action_row_props_v1 act = {
@@ -1554,11 +1541,11 @@ static int32_t render_main(const struct canopus_context_v1 *ctx,
                 (void)append_u32(sub_str, pos, sizeof(sub_str), s_night.unsynced_records);
             }
         } else {
-            (void)append_str(sub_str, 0u, sizeof(sub_str), "配置局域网 IP 并推送到 Docker 看板");
+            (void)append_str(sub_str, 0u, sizeof(sub_str), "配置 IP 推送看板");
         }
         {
             struct canopus_ui_action_row_props_v1 act = {
-                sizeof(act), "导出至本地 Docker", str_len("导出至本地 Docker"),
+                sizeof(act), "导出至 Docker", str_len("导出至 Docker"),
                 sub_str, str_len(sub_str),
                 EV_OPEN_EXPORT, 1u
             };
@@ -1568,12 +1555,12 @@ static int32_t render_main(const struct canopus_context_v1 *ctx,
     if (rc == CANOPUS_UI_OK) {
         uint32_t pos = 0u;
         if (s_history.count > 0u) {
-            pos = append_str(sub_str, pos, sizeof(sub_str), "已记录 ");
+            pos = append_str(sub_str, pos, sizeof(sub_str), "共");
             pos = append_u32(sub_str, pos, sizeof(sub_str), s_history.count);
-            pos = append_str(sub_str, pos, sizeof(sub_str), " 天 · 均值 ");
+            pos = append_str(sub_str, pos, sizeof(sub_str), "天 · 均");
             format_hm(sub_str + pos, sizeof(sub_str) - pos, s_history.avg_min);
         } else {
-            (void)append_str(sub_str, 0u, sizeof(sub_str), "查看最近 7 晚时长与画像");
+            (void)append_str(sub_str, 0u, sizeof(sub_str), "7 晚时长与画像");
         }
         {
             struct canopus_ui_action_row_props_v1 act = {
@@ -1586,8 +1573,8 @@ static int32_t render_main(const struct canopus_context_v1 *ctx,
     }
     if (rc == CANOPUS_UI_OK) {
         const char *sub = s_sleep.has_stages
-            ? "真实分期曲线扫频 + 评分动效"
-            : "OS4 分期曲线与评分全景动效";
+            ? "分期扫频 + 评分动效"
+            : "OS4 分期全景动效";
         struct canopus_ui_action_row_props_v1 pan = {
             sizeof(pan), "OS4 睡眠全景动效", str_len("OS4 睡眠全景动效"),
             sub, str_len(sub),
@@ -1597,9 +1584,9 @@ static int32_t render_main(const struct canopus_context_v1 *ctx,
     }
     if (rc == CANOPUS_UI_OK) {
         int has_viz = o65m_mvg_has_h4_viz(o65m_mvg_discover_api(ctx));
-        const char *sub = has_viz ? "VG-Lite 硬件弹簧仪表盘" : "需在商店安装 o65m_core";
+        const char *sub = has_viz ? "VG-Lite 弹簧仪表盘" : "需安装 o65m_core";
         struct canopus_ui_action_row_props_v1 viz = {
-            sizeof(viz), "液态仪表动效卡 (60fps)", str_len("液态仪表动效卡 (60fps)"),
+            sizeof(viz), "液态仪表动效卡", str_len("液态仪表动效卡"),
             sub, str_len(sub),
             EV_LIQUID_CARD, 1u
         };
@@ -1607,8 +1594,8 @@ static int32_t render_main(const struct canopus_context_v1 *ctx,
     }
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_action_row_props_v1 act = {
-            sizeof(act), "刷新睡眠与 HRV", str_len("刷新睡眠与 HRV"),
-            "重新读取原生睡眠与夜间切片", str_len("重新读取原生睡眠与夜间切片"),
+            sizeof(act), "刷新数据", str_len("刷新数据"),
+            "重读睡眠与 HRV", str_len("重读睡眠与 HRV"),
             EV_REFRESH, 1u
         };
         rc = ctx->ui->action_row(tree, 20u, &act);
@@ -2004,6 +1991,7 @@ static int32_t on_open(const struct canopus_context_v1 *ctx,
     (void)user_data;
     s_ctx = ctx;
     s_ui_ctx = ui;
+    s_ui_scr = OS4_CALL_FW(fn_lv_screen_active_t, FW_LV_SCREEN_ACTIVE)((void *)0);
     s_ui_open = 1u;
     s_view = VIEW_MAIN;
     refresh_sleep_data(ctx);
@@ -2023,6 +2011,7 @@ static int32_t on_event(const struct canopus_context_v1 *ctx,
     (void)user_data;
     s_ctx = ctx;
     s_ui_ctx = ui;
+    s_ui_scr = OS4_CALL_FW(fn_lv_screen_active_t, FW_LV_SCREEN_ACTIVE)((void *)0);
 
     if (event->type != CANOPUS_UI_EVENT_ACTIVATE) {
         return CANOPUS_UI_OK;
@@ -2261,6 +2250,7 @@ static void on_close(const struct canopus_context_v1 *ctx, void *user_data)
     s_ui_open = 0u;
     s_view = VIEW_MAIN;
     s_ui_ctx = 0;
+    s_ui_scr = 0;
     close_os4_anim_overlay();
     stop_poll_timer();
 }
@@ -2310,6 +2300,7 @@ static int32_t mod_deactivate(const struct canopus_context_v1 *ctx)
 {
     s_ui_open = 0u;
     s_ui_ctx = 0;
+    s_ui_scr = 0;
     close_os4_anim_overlay();
     stop_poll_timer();
     if (ctx != 0 && ctx->ui != 0) {
