@@ -10,6 +10,7 @@
 | 通信与稳定性 | WAMR 多实例 eSIM 修复 | 已发布 | 修复二次启动 `iwasm` 破坏 `/etc/ofonod.aot` 导致的 eSIM/通话/飞行模式异常 |
 | 定位与导航 | GNSS 全套修复（GPS 零值过滤 + 海拔 + EPO） | 已发布 | 实机窗边 14 秒定位成功，修复快应用 `system.geolocation` 静止/无 GST 时丢帧与海拔锁死 |
 | 防变砖与崩溃隔离 | 两级安全模式 + 单模块崩溃面包屑隔离 (`-28`) | 已发布 | +30s 错峰启动、`/data/canopus/load.<id>.dirty` 单模块崩溃隔离（`CANOPUS_SUP_ERR_LOAD_CRASH = -28`），453 项宿主 Supervisor 单测通过，Store 支持可视化隔离提示与恢复；MPU 深睡重载审计完成（`analysis/O65M-MPU-DEEPSLEEP-AUDIT.md`） |
+| 通知超级岛排版（反馈 #15） | `o65m_core v1.5.14`（无固件改动） | 已准备补丁 | 收窄展开态通知正文左右显示范围至 `iw - 48`（`24px` 边距），动态同步 `pill_sub_label` 宽度消除横向溢出与左右滑动 |
 | 控制中心与动效管线 | `o65m_core v1.5.0` + HyperOS 4 Liquid Glass v2.1 | 已完成 | 重绘 26 枚控制中心水晶液态玻璃瓦片（含 `battery_around.bin` 边框修复），`o65m_core v1.5.0` 复刻 HyperOS 4 60 FPS 控制中心动画管线与表盘预渲染毛玻璃；禁用有缺陷的 `112×128` 卡片 `S:` 拦截、消除超级岛黑色残留重影，默认稳定保留原厂 OS 3 负一屏小组件 |
 | Canopus 生态与商店 | Supervisor + Native Manager + `canopus_store v1.2.6` | 已发布 | 目标配置升级 `cortex-m55` / `armv8.1-m.main`，193 项符号 100% 通过 Draft7 Schema 校验；Store 新增国内反代优先源（`store-cf.luomu-theend.xyz`）、**表端 eSIM 增量固件 OTA**（30% 电量门禁 + 桥接端分片 SHA-256 + 原子重命名）、禁用/卸载/`uninstall_app.db` 保护与 USTAR `mass_install` |
 | 影音、音频与蓝牙通信 | `video_player v2.1.9` + `rec_export v1.3.0` + `vib_player v1.2.0` + `audio_probe v1.0.0` + `astrolink v0.1.3` | 已完成 | Hantro x170 硬解 + VG-Lite 渲染 + File IPC；`rec_export` 100 KB/s 断点续传与 `/proxy` TLS 卸载；新增 `vib_player`（Rust 本地扬声器音乐播放器）、`audio_probe`（`mediad` 纯音频探针）与 `astrolink v0.1.3`（Rust BLE LE CoC 直连，修复激活期 `-1104`/`-1101` 拦截） |

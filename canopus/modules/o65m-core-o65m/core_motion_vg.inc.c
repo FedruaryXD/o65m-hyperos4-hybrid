@@ -1055,10 +1055,14 @@ static void mvg_island_apply_layout(int32_t w, int32_t h, int32_t y)
         }
         mvg_obj_set_visible(g_mvg.pill_body_scroll, g_mvg.pill_sub_buf[0] != '\0');
         if (g_mvg.pill_body_scroll) {
-            int32_t sw = (iw > 36) ? (iw - 36) : 200;
+            int32_t sw = (iw > 48) ? (iw - 48) : 200;
             if (!local_media_prog && show_prog && scroll_h > 40) scroll_h = 38;
             CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(g_mvg.pill_body_scroll, sw, scroll_h);
-            CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(g_mvg.pill_body_scroll, MVG_ALIGN_TOP_LEFT, 18, scroll_y);
+            CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(g_mvg.pill_body_scroll, MVG_ALIGN_TOP_LEFT, 24, scroll_y);
+            if (g_mvg.pill_sub_label) {
+                CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                    g_mvg.pill_sub_label, MVG_STYLE_WIDTH, (uint32_t)sw, 0u);
+            }
         }
         mvg_obj_set_visible(g_mvg.pill_prog_bg, show_prog);
         if (show_prog && g_mvg.pill_prog_bg && g_mvg.pill_prog_fill) {
@@ -1854,7 +1858,7 @@ static int32_t mvg_show_island_ex(const char *banner_text, const char *expanded_
             g_mvg.pill_sub_label = sub;
             CALL_FW(fn_lvx_style_apply_t, FW_LVX_STYLE_APPLY)(sub, (const void *)(uintptr_t)CORE_STYLE_CJK_24, 255u, 0u);
             CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(sub, MVG_STYLE_TEXT_COLOR, 0xDCE6F2u, 0u);
-            CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(sub, MVG_STYLE_WIDTH, 336u, 0u);
+            CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(sub, MVG_STYLE_WIDTH, 286u, 0u);
             CALL_FW(fn_lv_label_set_long_mode_t, FW_LV_LABEL_SET_LONG_MODE)(sub, MVG_LABEL_LONG_WRAP);
             CALL_FW(fn_lv_label_set_text_t, FW_LV_LABEL_SET_TEXT)(sub, g_mvg.pill_sub_buf);
             CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(sub, MVG_ALIGN_TOP_LEFT, 0, 0);
@@ -2869,7 +2873,7 @@ static int32_t mvg_api_update_media_island(const o65m_mvg_media_opts_t *opts)
         mvg_str_copy(g_mvg.pill_sub_buf, sizeof(g_mvg.pill_sub_buf), lm_sub);
         if (g_mvg.pill_sub_label) {
             CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
-                g_mvg.pill_sub_label, MVG_STYLE_WIDTH, 296u, 0u);
+                g_mvg.pill_sub_label, MVG_STYLE_WIDTH, 286u, 0u);
             CALL_FW(fn_lv_label_set_text_t, FW_LV_LABEL_SET_TEXT)(
                 g_mvg.pill_sub_label, g_mvg.pill_sub_buf);
         }
