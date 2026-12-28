@@ -45,7 +45,7 @@
 #include "motion_backdrop.h"
 
 #define O65M_CORE_MODULE_ID       "o65m_core"
-#define O65M_CORE_MODULE_VERSION  "1.5.19"
+#define O65M_CORE_MODULE_VERSION  "1.5.20"
 #define O65M_CORE_VER_TMP_PATH    "/tmp/o65m_core_ver.txt"
 #define O65M_CORE_TICK_MS         500u
 
@@ -92,6 +92,7 @@ static o65m_core_state_t g_core;
 #include "core_gps_sync.inc.c"
 #include "core_eph_sync.inc.c"
 #include "core_stock_rec.inc.c"
+#include "core_honeycomb.inc.c"
 
 static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
                               struct canopus_ui_context_v1 *ui);
@@ -114,6 +115,7 @@ static void core_on_shared_tick(const struct canopus_context_v1 *ctx,
     gps_sync_subsys_tick(ctx);
     eph_sync_subsys_tick(ctx);
     stock_rec_subsys_tick(ctx);
+    hc_subsys_tick(ctx);
     if (g_core.ui_open && g_core.ui_ctx != (struct canopus_ui_context_v1 *)0) {
         if (prev_gps_st != g_gps.state ||
             prev_eph_st != g_eph.state ||
@@ -153,6 +155,8 @@ enum {
     CORE_EV_TOGGLE_EPH_AUTO = 120u,
     CORE_EV_TOGGLE_STOCK_REC_WL = 121u,
     CORE_EV_GPS_DIAG_SNAP       = 122u,
+    CORE_EV_TOGGLE_HONEYCOMB    = 123u,
+    CORE_EV_HONEYCOMB_DIAG      = 124u,
 };
 
 static int32_t core_add_switch(const struct canopus_context_v1 *ctx,
@@ -353,6 +357,14 @@ static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
                              CORE_EV_TOGGLE_STOCK_REC_WL, g_stock_rec.enabled);
     }
     if (rc == CANOPUS_UI_OK) {
+        const char *hc_detail = g_hc.enabled
+            ? (g_hc.attached ? "已挂载应用列表 · 拖拽平移" : "已开启 · 打开应用列表生效")
+            : "默认关闭 · /data/enable_honeycomb";
+        rc = core_add_switch(ctx, tree, 41u,
+                             "蜂窝应用视图 (实验)", hc_detail,
+                             CORE_EV_TOGGLE_HONEYCOMB, g_hc.enabled);
+    }
+    if (rc == CANOPUS_UI_OK) {
         rc = core_add_action(ctx, tree, 24u,
                              "模糊强度", radius_detail,
                              CORE_EV_CYCLE_RADIUS);
@@ -427,6 +439,12 @@ static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
                              "采集 GPS 诊断日志",
                              diag_detail,
                              CORE_EV_GPS_DIAG_SNAP);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = core_add_action(ctx, tree, 42u,
+                             "采集蜂窝结构诊断",
+                             "写入 /data/honeycomb_diag",
+                             CORE_EV_HONEYCOMB_DIAG);
     }
     if (rc == CANOPUS_UI_OK) {
         rc = core_add_action(ctx, tree, 29u,
@@ -587,6 +605,13 @@ static int32_t core_ui_on_event(const struct canopus_context_v1 *ctx,
         eph_sync_toggle_auto();
     } else if (event->event_id == CORE_EV_TOGGLE_STOCK_REC_WL) {
         stock_rec_toggle_enabled();
+    } else if (event->event_id == CORE_EV_TOGGLE_HONEYCOMB) {
+        hc_toggle_enabled(ctx);
+    } else if (event->event_id == CORE_EV_HONEYCOMB_DIAG) {
+        hc_dump_diag(ctx, "manual_ui");
+        (void)mvg_show_island("蜂窝诊断已写入", "/data/honeycomb_diag",
+                              2500u, 0x38BDF8u, -1, 0u,
+                              (o65m_mvg_pill_cb_t)0, (void *)0);
     } else if (event->event_id == CORE_EV_GPS_DIAG_SNAP) {
         eph_scan_local_status();
         eph_diag_dump_snapshot("manual_ui");
@@ -693,6 +718,7 @@ static int32_t core_activate(const struct canopus_context_v1 *ctx)
     gps_sync_subsys_activate(ctx);
     eph_sync_subsys_activate(ctx);
     stock_rec_subsys_activate(ctx);
+    hc_subsys_activate(ctx);
 
     /* Single shared 500 ms foreground timer for all three subsystems */
     if (ctx && ctx->time && ctx->time->timer_create && ctx->time->timer_start) {
@@ -714,6 +740,7 @@ static int32_t core_deactivate(const struct canopus_context_v1 *ctx)
         if (ctx->time->timer_destroy) (void)ctx->time->timer_destroy(ctx, g_core.shared_timer_id);
         g_core.shared_timer_id = -1;
     }
+    hc_subsys_deactivate(ctx);
     stock_rec_subsys_deactivate(ctx);
     eph_sync_subsys_deactivate(ctx);
     gps_sync_subsys_deactivate(ctx);
