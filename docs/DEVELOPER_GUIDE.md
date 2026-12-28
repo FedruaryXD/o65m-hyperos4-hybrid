@@ -11,6 +11,16 @@
   - **无 WLAN / 仅 USB `adbd`**：联网走 `bt-net`（`tun0`）或 eSIM。
   - **NuttX FLAT 构建**：全系统共享地址空间，WAMR（`iwasm`）与 `/etc/ofonod.aot` 共享全局 BSS，必须使用多实例补丁（`--fix-wamr-multi-instance`）。
 
+### 模块回归检查
+
+在仓库根目录执行 `CANOPUS_ROOT=/path/to/Canopus bash scripts/test_module_regressions.sh`。使用 Canopus 的 `feat/o65m` 分支。CI 在模块构建前执行同一组检查。
+
+- `o65m_core 1.5.23` 使用两棵独立的设置树，主页面 27 个节点，诊断页 9 个节点。测试直接链接 SDK 的 UI 构建器。蜂窝视图按子对象恢复位置，忽略上一轮挂载的事件。
+- 星历更新取消后等待下载任务退出。先尝试原子替换，只有文件系统返回 EEXIST 时才将当前文件移到同目录的 `.bak`。发布失败时尝试回滚，未完成的恢复会在激活和下次发布前重试。
+- `music_player 1.3.4` 区分用户停止和切歌期间的解码器重置。手动停止清除定时，切歌保留定时。
+- `sleep_h4 2.2.2` 按有效睡眠分钟数加权计算每日心率和血氧。每项指标优先采用主睡眠，仅在缺少该项时使用小睡数据。周均值仍按有效天数计算。
+- `astrolink 0.1.5` 与 Canopus 机型分支同步使用 JS_NewCFunction3。实机验证应覆盖商店内激活、冷启动及新快应用上下文中的接口调用。
+
 ## 二、核心子系统与固件补丁架构
 
 ### 1. Rust 并行打包引擎与 Python 参考实现
@@ -101,9 +111,9 @@ python3 -m scripts.check_ota_base manifest.json 3.110.078_o65m_os4_code_slim.zip
   3. **快应用托管通知桥子系统**（`core_notify_bridge.inc.c` + `notify_client.js`）：详见 [NOTIFY_BRIDGE_O65M_PROTOCOL.md](NOTIFY_BRIDGE_O65M_PROTOCOL.md)。File IPC 托管定时通知与实时倒计时胶囊，直接 C 内联调用 `mvg_api_show_pill_ex`，点击胶囊调用 `quickapp_launch_app`（`0x60A49E85`，`fp=NULL`）唤醒快应用路由直达。
   4. **内置 HRV 只读状态摘要**（`core_hrv_reader.inc.c`）：后台零轮询，仅在打开 `o65m_core` 面板时按需读取固件内置 `hrv_daemon.wasm` 落盘的 `/data/quickapp/files/com.hrv.o65m/hrv_history.jsonl` 最近一条完整 RMSSD 记录。读取器按守护进程的 384 字节行缓冲区处理跨块记录，忽略未写完的末行，并兼容 `bpm` 和旧版 `hr` 字段。
 - **HyperOS 4 风格原生前端与 Rust/音频扩展模块**（位于 `canopus/modules/`）：
-  - `sleep-h4-o65m`（`sleep_h4 v2.1.0`）、`pressure-h4-o65m`（`pressure_h4 v1.1.0`）、`breath-h4-o65m`（`breath_h4 v1.1.0`）：共享 `h4_health_ui.h`，其中 `sleep_h4 v2.1.0` 解析原厂 `view_sleep_v1` + `<YYYYMMDD>_stage_for_ui`（含 7 天睡眠趋势与 V6 JSONL 快照导出）、流式切片 `hrv_history.jsonl` 聚合昨夜睡眠 HRV，并内置 60s 手动测量与本地 Docker (`POST /hrv-export/daemon-sync`) 局域网导出，空闲零轮询。
-  - `astrolink-o65m`（`astrolink v0.1.3`，Rust，`version_code = 49`）：为快应用提供 BLE 设备发现与双向 L2CAP LE CoC 通信；`v0.1.3` 修复 `qjs/legacy.rs` 在商店打开时因检测到活跃快应用返回 `-1104` 以及开机早启 `*D_FRAMEWORK == 0` 返回 `-1101` 的激活失败问题。
-  - `music-player-o65m`（`music_player v1.3.3`，C）：原生扬声器音乐播放器（无固件变更，无需重新刷机）。`v1.3.3` 修复反馈 #25 待机异常耗电：移除 `mod_activate()` 中无条件启动的 `500 ms` 后台/前台常驻定时器，改为按需调用 `mp_sync_timers()`（`poll_timer_id` 仅在 `playing`、`need_auto_next`、`sleep_end_ms != 0` 或 `sync_active` 时运行；`fg_timer_id` 仅在 UI/全屏页面/同步待重扫或活跃灵动岛状态下运行，空闲零唤醒）；同时在 `s_pl.mvg_api` 中缓存 `o65m_mvg_api_v1_t*`（`mod_deactivate()` 置空），消除每次回调对 `/tmp/motion_vg.abi` 的重复 VFS `open/read/close`。
+  - `sleep-h4-o65m`（`sleep_h4 v2.2.2`）、`pressure-h4-o65m`（`pressure_h4 v1.1.0`）、`breath-h4-o65m`（`breath_h4 v1.1.0`）：共享 `h4_health_ui.h`，其中 `sleep_h4 v2.2.2` 解析原厂 `view_sleep_v1` + `<YYYYMMDD>_stage_for_ui`（含 7 天睡眠趋势与 V6 JSONL 快照导出）、流式切片 `hrv_history.jsonl` 聚合昨夜睡眠 HRV，并内置 60s 手动测量与本地 Docker (`POST /hrv-export/daemon-sync`) 局域网导出，空闲零轮询。
+  - `astrolink-o65m`（`astrolink v0.1.5`，Rust，`version_code = 51`）：为快应用提供 BLE 设备发现与双向 L2CAP LE CoC 通信；`v0.1.3` 修复 `qjs/legacy.rs` 在商店打开时因检测到活跃快应用返回 `-1104` 以及开机早启 `*D_FRAMEWORK == 0` 返回 `-1101` 的激活失败问题。
+  - `music-player-o65m`（`music_player v1.3.4`，C）：原生扬声器音乐播放器（无固件变更，无需重新刷机）。`v1.3.3` 修复反馈 #25 待机异常耗电：移除 `mod_activate()` 中无条件启动的 `500 ms` 后台/前台常驻定时器，改为按需调用 `mp_sync_timers()`（`poll_timer_id` 仅在 `playing`、`need_auto_next`、`sleep_end_ms != 0` 或 `sync_active` 时运行；`fg_timer_id` 仅在 UI/全屏页面/同步待重扫或活跃灵动岛状态下运行，空闲零唤醒）；同时在 `s_pl.mvg_api` 中缓存 `o65m_mvg_api_v1_t*`（`mod_deactivate()` 置空），消除每次回调对 `/tmp/motion_vg.abi` 的重复 VFS `open/read/close`。
   - `audio-probe-o65m`（`audio_probe v1.0.0`，C）与 `vib-player-o65m`（`vib_player v1.2.0`，Rust）：前者直调 `mediad`（`Music` / `InMedia1`）验证扬声器发声、硬浮点音量与淡出退出；后者移植自 vibplayer，提供本地曲库、歌单、封面、LRC 歌词与扬声器外放（VHAP 自动转 WAV + MP3/M4A/AAC/OGG/OPUS/WAV/FLAC（支持自动扫描 `/data` 音频文件））。
 - **`bt-net` 明文 HTTP 高速传输与 TLS 卸载（`rec_export v1.3.0` + `rec_server.py`）**：
   - `rec_export v1.3.0`（`canopus/modules/rec-export-o65m/`）通过 `task_create`（`0x605c8811`）+ `waitpid`（`0x605c569d`）+ `curl_main`（`0x60769255`）以 `prio = 60` 后台拉起明文 HTTP `curl -T` 上传：采用 `--limit-rate 100k` 稳态限速 + `-H "Expect:"` 跳过 `Expect: 100-continue` RTT 停顿 + `500 ms` 文件间冷却间隔 + `20 KB` 栈（防止 `bt-net` / NuttX IOB 耗尽重启；所有 `argv_curl` 字符串字面量严格保留在 `SHF_STRINGS` `.rodata.str1.1` 以通过 Canopus `elf-verifier`），并在表端提供「修改电脑接收 IP」编辑子页与基于 `failed_list.txt` 持久化的「仅导出失败的录音」重试能力（同步支持 `PUSH_FAILED` / `LIST_FAILED` 蓝牙命令），并在 `v1.3.0` 中配合 `rec_server.py` `/upload_status/<name>?size=<N>` 与 `.part` + `Content-Range`（`curl -C <offset> -T`）实现大文件断点续传、已传秒过与动态 `--max-time`（300–7200 s）。

@@ -605,6 +605,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld llvm
 
+      - name: Test module settings, ephemeris, launcher, music and sleep
+        run: CC=clang bash scripts/test_module_regressions.sh
+
       - name: Build canopus-cli, Canopus Supervisor & Canopus modules
         run: |
           cargo build --release --manifest-path _canopus/Cargo.toml -p canopus-cli
