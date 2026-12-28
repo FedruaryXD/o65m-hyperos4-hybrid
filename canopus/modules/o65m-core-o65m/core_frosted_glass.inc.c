@@ -12,7 +12,9 @@
 #define FG_NO_LAUNCHER_BLUR_PATH    "/data/no_launcher_blur"
 #define FG_NO_NOTIFY_BLUR_PATH      "/data/no_notify_blur"
 #define FG_MAX_WG_PAGES             8u
-#define FG_WIDGET_CORNER_R  14u /* scaled ~40px OS4 radius on 112x128 canvas */
+#define FG_WIDGET_CORNER_R  14u /* legacy isotropic fallback radius */
+#define FG_WIDGET_CORNER_RX 11u /* ~40.9px on 416px card width from 112px canvas */
+#define FG_WIDGET_CORNER_RY 26u /* ~40.6px on 200px card height from 128px canvas */
 
 #ifndef CANOPUS_TARGET_ID
 #define CANOPUS_TARGET_ID "redmi-watch-5-esim-3.110.078"
@@ -862,47 +864,53 @@ static int core_fg_is_widget_card_path(const char *path)
     return 0;
 }
 
-/* Apply OS4 rounded-corner alpha mask and subtle 1px translucent rim highlight in-place (BGRA8888). */
-static void fg_apply_rounded_corner_mask(uint8_t *bgra, uint16_t w, uint16_t h, uint16_t cr)
+/* Apply OS4 rounded-corner alpha mask (supports anisotropic rx/ry for stretched
+ * 112x128 widget buffers rendered at 416x200) and subtle 1px translucent rim highlight. */
+static void fg_apply_rounded_corner_mask_ex(uint8_t *bgra, uint16_t w, uint16_t h,
+                                            uint16_t rx, uint16_t ry)
 {
     uint32_t y, x;
-    uint32_t r2, r_outer2, r_inner2;
+    uint32_t rx2, ry2, thr, thr_outer, thr_inner;
 
-    if (!bgra || w < 8u || h < 8u || cr == 0u) return;
-    if ((uint32_t)cr * 2u > w) cr = (uint16_t)(w / 2u);
-    if ((uint32_t)cr * 2u > h) cr = (uint16_t)(h / 2u);
+    if (!bgra || w < 8u || h < 8u || rx == 0u || ry == 0u) return;
+    if ((uint32_t)rx * 2u > w) rx = (uint16_t)(w / 2u);
+    if ((uint32_t)ry * 2u > h) ry = (uint16_t)(h / 2u);
 
-    r2       = (uint32_t)cr * (uint32_t)cr;
-    r_outer2 = (uint32_t)(cr + 1u) * (uint32_t)(cr + 1u);
-    r_inner2 = (cr > 1u) ? ((uint32_t)(cr - 1u) * (uint32_t)(cr - 1u)) : 0u;
+    rx2       = (uint32_t)rx * (uint32_t)rx;
+    ry2       = (uint32_t)ry * (uint32_t)ry;
+    thr       = rx2 * ry2;
+    thr_outer = (uint32_t)(rx + 1u) * (uint32_t)(rx + 1u) * ry2;
+    thr_inner = (rx > 1u && ry > 1u)
+        ? ((uint32_t)(rx - 1u) * (uint32_t)(rx - 1u) * ry2)
+        : 0u;
 
     for (y = 0u; y < h; y++) {
-        uint32_t in_top = (y < cr);
-        uint32_t in_bot = (y >= (uint32_t)(h - cr));
+        uint32_t in_top = (y < ry);
+        uint32_t in_bot = (y >= (uint32_t)(h - ry));
         for (x = 0u; x < w; x++) {
             uint8_t *px = bgra + (y * (uint32_t)w + x) * 4u;
-            uint32_t in_left  = (x < cr);
-            uint32_t in_right = (x >= (uint32_t)(w - cr));
+            uint32_t in_left  = (x < rx);
+            uint32_t in_right = (x >= (uint32_t)(w - rx));
             uint32_t boost = 0u;
 
             if ((in_top || in_bot) && (in_left || in_right)) {
-                uint32_t cx = in_left ? (uint32_t)(cr - 1u) : (uint32_t)(w - cr);
-                uint32_t cy = in_top  ? (uint32_t)(cr - 1u) : (uint32_t)(h - cr);
+                uint32_t cx = in_left ? (uint32_t)(rx - 1u) : (uint32_t)(w - rx);
+                uint32_t cy = in_top  ? (uint32_t)(ry - 1u) : (uint32_t)(h - ry);
                 uint32_t dx = (x > cx) ? (x - cx) : (cx - x);
                 uint32_t dy = (y > cy) ? (y - cy) : (cy - y);
-                uint32_t d2 = dx * dx + dy * dy;
+                uint32_t lhs = (dx * dx) * ry2 + (dy * dy) * rx2;
 
-                if (d2 > r_outer2) {
+                if (lhs > thr_outer) {
                     px[0] = 0u;
                     px[1] = 0u;
                     px[2] = 0u;
                     px[3] = 0u;
                     continue;
                 }
-                if (d2 > r2) {
+                if (lhs > thr) {
                     px[3] = 128u;
                     boost = 36u;
-                } else if (d2 >= r_inner2) {
+                } else if (lhs >= thr_inner) {
                     boost = in_top ? 48u : 30u;
                 }
             } else if (y == 0u || x == 0u) {
@@ -921,6 +929,11 @@ static void fg_apply_rounded_corner_mask(uint8_t *bgra, uint16_t w, uint16_t h, 
             }
         }
     }
+}
+
+static void fg_apply_rounded_corner_mask(uint8_t *bgra, uint16_t w, uint16_t h, uint16_t cr)
+{
+    fg_apply_rounded_corner_mask_ex(bgra, w, h, cr, cr);
 }
 
 static uint8_t fg_match_virtual_path(const char *path)
@@ -996,7 +1009,7 @@ static int fg_refresh_vfile_buf(uint8_t variant)
 
     if (fg_api_capture_and_blur(bgra, FG_CANVAS_W, FG_CANVAS_H, &params) == 0) {
         if (variant == FG_VAR_WIDGET) {
-            fg_apply_rounded_corner_mask(bgra, FG_CANVAS_W, FG_CANVAS_H, FG_WIDGET_CORNER_R);
+            fg_apply_rounded_corner_mask_ex(bgra, FG_CANVAS_W, FG_CANVAS_H, FG_WIDGET_CORNER_RX, FG_WIDGET_CORNER_RY);
         }
         fg_fill_lvbin_header((o65m_fg_lv_bin_hdr_t *)g_fg.lvbin_aligned.buf, FG_CANVAS_W, FG_CANVAS_H);
         g_fg.last_capture_ms = now;

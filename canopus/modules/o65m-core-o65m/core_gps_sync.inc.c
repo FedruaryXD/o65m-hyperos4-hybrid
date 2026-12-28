@@ -33,6 +33,7 @@
  */
 
 #define GPS_SYNC_DEV_PATH          "/dev/uorb/sensor_gps0"
+#define GPS_SYNC_ALT_DEV_PATH      "/dev/uorb/gnss_info0"
 #define GPS_SYNC_FW_CLOCK_SETTIME  0x605c03d1u
 #define GPS_SYNC_FW_TASK_CREATE    0x605c8811u
 #define GPS_SYNC_FW_WAITPID        0x605c569du
@@ -136,6 +137,7 @@ typedef struct {
     uint8_t  valid_streak;
     uint8_t  last_source;
     uint8_t  ntp_from_fallback;
+    uint8_t  alt_gnss_present;
     uint16_t elapsed_ticks;
     uint64_t prev_utc_sec;
     uint64_t last_sync_utc;
@@ -621,8 +623,29 @@ static int32_t gps_sync_start(const struct canopus_context_v1 *ctx)
         gps_diag_log_line("GPS_OPEN", d);
     }
     if (g_gps.fd < 0) {
+        int32_t alt_fd = open_fn(GPS_SYNC_ALT_DEV_PATH, MVG_NUTTX_O_RDONLY_NONBLOCK, 0);
+        int alt_err = 0;
+        int *aep = canopus_fw_errno_location();
+        char ad[128];
+        uint32_t adp;
+        if (aep) alt_err = *aep;
+        g_gps.alt_gnss_present = (alt_fd >= 0) ? 1u : 0u;
+        adp = fg_append_str(ad, 0u, (uint32_t)sizeof(ad), "path=" GPS_SYNC_ALT_DEV_PATH " fd=");
+        adp = gps_diag_append_i32(ad, adp, (uint32_t)sizeof(ad), alt_fd);
+        adp = fg_append_str(ad, adp, (uint32_t)sizeof(ad), " errno=");
+        (void)gps_diag_append_i32(ad, adp, (uint32_t)sizeof(ad), (int32_t)alt_err);
+        gps_diag_log_line("GPS_ALT_OPEN", ad);
+#ifdef CANOPUS_SUP_NUTTX_CLOSE
+        if (alt_fd >= 0) {
+            mvg_nuttx_close_fn close_fn = (mvg_nuttx_close_fn)(uintptr_t)CANOPUS_SUP_NUTTX_CLOSE;
+            (void)close_fn(alt_fd);
+        }
+#else
+        (void)alt_fd;
+#endif
         g_gps.last_rc = g_gps.fd;
-        /* sensor_gps0 unavailable: automatically fall back to Aliyun NTP */
+        /* sensor_gps0 unavailable (and gnss_info0 struct layout is not yet verified):
+         * record node presence and automatically fall back to Aliyun NTP. */
         return gps_ntp_start(ctx, 1u);
     }
     g_gps.state             = GPS_ST_SEARCHING;
