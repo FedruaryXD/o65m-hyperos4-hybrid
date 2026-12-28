@@ -45,7 +45,7 @@
 #include "motion_backdrop.h"
 
 #define O65M_CORE_MODULE_ID       "o65m_core"
-#define O65M_CORE_MODULE_VERSION  "1.5.12"
+#define O65M_CORE_MODULE_VERSION  "1.5.13"
 #define O65M_CORE_VER_TMP_PATH    "/tmp/o65m_core_ver.txt"
 #define O65M_CORE_TICK_MS         500u
 
@@ -90,6 +90,7 @@ static o65m_core_state_t g_core;
 #include "core_screenshot.inc.c"
 #include "core_gps_sync.inc.c"
 #include "core_eph_sync.inc.c"
+#include "core_stock_rec.inc.c"
 
 static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
                               struct canopus_ui_context_v1 *ui);
@@ -101,6 +102,7 @@ static void core_on_shared_tick(const struct canopus_context_v1 *ctx,
     uint8_t prev_eph_st = g_eph.state;
     uint8_t prev_eph_idx = g_eph.cur_idx;
     uint8_t prev_eph_fb = g_eph.using_fallback;
+    uint8_t prev_srec_wl = g_stock_rec.wl_held;
     (void)timer_id;
     (void)user_data;
     if (!g_core.conflict_fg) fg_subsys_tick(ctx);
@@ -110,11 +112,13 @@ static void core_on_shared_tick(const struct canopus_context_v1 *ctx,
     shot_subsys_tick(ctx);
     gps_sync_subsys_tick(ctx);
     eph_sync_subsys_tick(ctx);
+    stock_rec_subsys_tick(ctx);
     if (g_core.ui_open && g_core.ui_ctx != (struct canopus_ui_context_v1 *)0) {
         if (prev_gps_st != g_gps.state ||
             prev_eph_st != g_eph.state ||
             prev_eph_idx != g_eph.cur_idx ||
             prev_eph_fb != g_eph.using_fallback ||
+            prev_srec_wl != g_stock_rec.wl_held ||
             ((g_gps.state == GPS_ST_SEARCHING || g_gps.state == GPS_ST_NTP_SYNCING) &&
              (g_gps.elapsed_ticks & 1u) == 0u)) {
             (void)core_render_ui(ctx, g_core.ui_ctx);
@@ -146,6 +150,7 @@ enum {
     CORE_EV_NTP_TIME_SYNC  = 118u,
     CORE_EV_EPH_SYNC       = 119u,
     CORE_EV_TOGGLE_EPH_AUTO = 120u,
+    CORE_EV_TOGGLE_STOCK_REC_WL = 121u,
 };
 
 static int32_t core_add_switch(const struct canopus_context_v1 *ctx,
@@ -254,7 +259,7 @@ static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
     /* Section 1: Core Status */
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_section_props_v1 sec = {
-            sizeof(sec), "运行状态 v1.5.2", fg_strlen("运行状态 v1.5.2")
+            sizeof(sec), "运行状态 v" O65M_CORE_MODULE_VERSION, fg_strlen("运行状态 v" O65M_CORE_MODULE_VERSION)
         };
         rc = ctx->ui->section(tree, 10u, &sec);
     }
@@ -336,6 +341,14 @@ static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
         rc = core_add_switch(ctx, tree, 25u,
                              "充电 / 心率胶囊", "开启增加后台唤醒",
                              CORE_EV_TOGGLE_SYS_EV, g_mvg.sys_events_enabled);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        const char *srec_detail = !g_stock_rec.enabled
+            ? "已关闭"
+            : (g_stock_rec.wl_held ? "保活锁定中 · 息屏不断录" : "监听原厂录音 · 自动唤醒锁");
+        rc = core_add_switch(ctx, tree, 39u,
+                             "原厂录音息屏保活", srec_detail,
+                             CORE_EV_TOGGLE_STOCK_REC_WL, g_stock_rec.enabled);
     }
     if (rc == CANOPUS_UI_OK) {
         rc = core_add_action(ctx, tree, 24u,
@@ -554,6 +567,8 @@ static int32_t core_ui_on_event(const struct canopus_context_v1 *ctx,
         eph_sync_toggle(ctx);
     } else if (event->event_id == CORE_EV_TOGGLE_EPH_AUTO) {
         eph_sync_toggle_auto();
+    } else if (event->event_id == CORE_EV_TOGGLE_STOCK_REC_WL) {
+        stock_rec_toggle_enabled();
     } else if (event->event_id == CORE_EV_REFRESH_HRV) {
         core_hrv_refresh(ctx);
     }
@@ -653,6 +668,7 @@ static int32_t core_activate(const struct canopus_context_v1 *ctx)
     shot_subsys_activate(ctx);
     gps_sync_subsys_activate(ctx);
     eph_sync_subsys_activate(ctx);
+    stock_rec_subsys_activate(ctx);
 
     /* Single shared 500 ms foreground timer for all three subsystems */
     if (ctx && ctx->time && ctx->time->timer_create && ctx->time->timer_start) {
@@ -674,6 +690,7 @@ static int32_t core_deactivate(const struct canopus_context_v1 *ctx)
         if (ctx->time->timer_destroy) (void)ctx->time->timer_destroy(ctx, g_core.shared_timer_id);
         g_core.shared_timer_id = -1;
     }
+    stock_rec_subsys_deactivate(ctx);
     eph_sync_subsys_deactivate(ctx);
     gps_sync_subsys_deactivate(ctx);
     shot_subsys_deactivate(ctx);

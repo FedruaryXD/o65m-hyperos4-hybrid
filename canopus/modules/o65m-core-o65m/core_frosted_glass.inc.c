@@ -399,6 +399,7 @@ typedef struct {
     uint32_t                         wg_blur_enabled;
     uint8_t                          wg_bg_in_delete;
     uint8_t                          _pad_wg[3];
+    uint32_t                         wg_bg_styled_cnt;
     void                            *wg_bg_img[FG_MAX_WG_PAGES];
     void                            *wg_bg_parent[FG_MAX_WG_PAGES];
 
@@ -406,14 +407,18 @@ typedef struct {
     uint32_t                         launcher_seen_ms;
     uint8_t                          launcher_bg_in_delete;
     uint8_t                          _pad_ln[3];
+    uint32_t                         launcher_bg_styled_cnt;
     void                            *launcher_bg_img;
     void                            *launcher_scr;
 
     uint32_t                         notify_blur_enabled;
     uint8_t                          notify_bg_in_delete;
     uint8_t                          _pad_nt[3];
+    uint32_t                         notify_bg_styled_cnt;
     void                            *notify_bg_img;
     void                            *notify_bg_parent;
+    void                            *notify_list_styled;
+    void                            *cc_status_bar_styled;
 
     /* Control Center Liquid Glass battery pill & transparent charging icon */
     void                            *cc_bat_obj;
@@ -1003,13 +1008,22 @@ static int fg_refresh_vfile_buf(uint8_t variant)
 
 static void *fg_fs_open_cb(fg_lv_fs_drv_t *drv, const char *path, uint32_t mode)
 {
-    uint8_t variant = fg_match_virtual_path(path);
-    uint32_t i;
+    uint8_t variant = FG_VAR_NONE;
+    uint32_t i, plen;
 
-    if (path && fg_contains(path, "/app/launcher/")) {
+    if (!path) {
+        return g_fg.orig_open_cb ? g_fg.orig_open_cb(drv, path, mode) : (void *)0;
+    }
+    /* Fast O(1) short-circuit for dynamic watchface & non-.bin assets */
+    plen = fg_strlen(path);
+    if (plen < 12u || path[plen - 1u] != 'n' || path[plen - 2u] != 'i' ||
+        path[plen - 3u] != 'b' || path[plen - 4u] != '.') {
+        return g_fg.orig_open_cb ? g_fg.orig_open_cb(drv, path, mode) : (void *)0;
+    }
+    if (g_fg.launcher_blur_enabled && fg_contains(path, "/app/launcher/")) {
         g_fg.launcher_seen_ms = fg_now_ms();
     }
-
+    variant = fg_match_virtual_path(path);
     if (variant == FG_VAR_NONE) {
         return g_fg.orig_open_cb ? g_fg.orig_open_cb(drv, path, mode) : (void *)0;
     }
@@ -1538,6 +1552,7 @@ static void fg_on_cc_bg_delete(void *event)
         g_fg.cc_bg_parent     = (void *)0;
         g_fg.cc_bg_cont       = (void *)0;
         g_fg.cc_bg_styled_cnt = 0u;
+    g_fg.cc_status_bar_styled = (void *)0;
     }
 }
 
@@ -1636,8 +1651,11 @@ static void fg_cc_bg_sync_status_bar(void)
     status_bar = *(void * volatile *)(uintptr_t)FW_CC_STATUS_BAR_PTR;
     if (!fg_ptr_valid(status_bar)) return;
 
-    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
-        status_bar, FG_STYLE_BG_OPA, 0u, 0u);
+    if (g_fg.cc_status_bar_styled != status_bar) {
+        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+            status_bar, FG_STYLE_BG_OPA, 0u, 0u);
+        g_fg.cc_status_bar_styled = status_bar;
+    }
 
     cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(status_bar);
 
@@ -1647,11 +1665,7 @@ static void fg_cc_bg_sync_status_bar(void)
         if (fg_ptr_valid(bat) && *(const uint32_t *)bat == FW_LVX_BATTERY_CLASS) {
             uint8_t pct, chg;
 
-            /* Mute stock LvxBattery sharp-corner draw & black stencil */
-            CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
-                bat, FG_STYLE_BG_OPA, 0u, 0u);
-            CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
-                bat, FG_STYLE_BG_OPA, 0u, 0x20000u);
+            /* Keep stock LvxBattery stencil fields muted (pure RAM writes, zero LVGL invalidate) */
             *(void **)((uint8_t *)bat + 0x38u) = (void *)0; /* around_img */
             *((uint8_t *)bat + 0x54u) = 0u;
             *((uint8_t *)bat + 0x58u) = 0u;
@@ -1660,6 +1674,10 @@ static void fg_cc_bg_sync_status_bar(void)
             *((uint8_t *)bat + 0x61u) &= (uint8_t)~0x02u; /* disable stock uncentered text */
 
             if (g_fg.cc_bat_obj != bat || !g_fg.cc_bat_body) {
+                CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                    bat, FG_STYLE_BG_OPA, 0u, 0u);
+                CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                    bat, FG_STYLE_BG_OPA, 0u, 0x20000u);
                 void *body, *fill, *lbl, *nub;
                 body = CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(bat, (const void *)0);
                 if (fg_ptr_valid(body)) {
@@ -2124,8 +2142,15 @@ static void fg_wg_bg_sync_tiles(void *home_scr)
     if (CALL_FW(fn_lv_obj_get_screen_t, FW_LV_OBJ_GET_SCREEN)(wg_page) != home_scr) return;
 
     if (g_fg.wg_bg_parent[0] == wg_page && fg_ptr_valid(g_fg.wg_bg_img[0])) {
-        CALL_FW(fn_lv_obj_move_to_index_t, FW_LV_OBJ_MOVE_TO_INDEX)(g_fg.wg_bg_img[0], 0);
-        fg_make_fullscreen_wrappers_transparent(wg_page, g_fg.wg_bg_img[0]);
+        uint32_t cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(wg_page);
+        void *first  = (cnt > 0u) ? CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(wg_page, 0) : (void *)0;
+        if (first != g_fg.wg_bg_img[0]) {
+            CALL_FW(fn_lv_obj_move_to_index_t, FW_LV_OBJ_MOVE_TO_INDEX)(g_fg.wg_bg_img[0], 0);
+        }
+        if (cnt != g_fg.wg_bg_styled_cnt) {
+            fg_make_fullscreen_wrappers_transparent(wg_page, g_fg.wg_bg_img[0]);
+            g_fg.wg_bg_styled_cnt = cnt;
+        }
         return;
     }
 
@@ -2133,9 +2158,10 @@ static void fg_wg_bg_sync_tiles(void *home_scr)
     {
         void *img = fg_create_shared_blur_img(wg_page, fg_on_wg_bg_delete_slot, (void *)0);
         if (img) {
-            g_fg.wg_bg_img[0]    = img;
-            g_fg.wg_bg_parent[0] = wg_page;
+            g_fg.wg_bg_img[0]     = img;
+            g_fg.wg_bg_parent[0]  = wg_page;
             fg_make_fullscreen_wrappers_transparent(wg_page, img);
+            g_fg.wg_bg_styled_cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(wg_page);
         }
     }
 }
@@ -2167,25 +2193,40 @@ static void fg_launcher_bg_sync(void *home_scr, void *act_scr)
     }
     if (!is_launcher) return;
 
-    if (act_scr == g_fg.launcher_scr && fg_ptr_valid(g_fg.launcher_bg_img)) {
-        CALL_FW(fn_lv_obj_move_to_index_t, FW_LV_OBJ_MOVE_TO_INDEX)(g_fg.launcher_bg_img, 0);
-    } else {
-        void *img;
-        fg_launcher_bg_detach();
-        img = fg_create_shared_blur_img(act_scr, fg_on_launcher_bg_delete, (void *)0);
-        if (!img) return;
-        g_fg.launcher_bg_img = img;
-        g_fg.launcher_scr    = act_scr;
-    }
-
-    fg_make_fullscreen_wrappers_transparent(act_scr, g_fg.launcher_bg_img);
-    if (lroot_in_scr) {
-        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
-            lroot, FG_STYLE_BG_OPA, 0u, 0u);
-    }
-    if (fg_ptr_valid(lsub) && fg_obj_in_subtree(act_scr, lsub, 3u)) {
-        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
-            lsub, FG_STYLE_BG_OPA, 0u, 0u);
+    {
+        uint32_t cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(act_scr);
+        int need_style = 0;
+        if (act_scr == g_fg.launcher_scr && fg_ptr_valid(g_fg.launcher_bg_img)) {
+            void *first = (cnt > 0u) ? CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(act_scr, 0) : (void *)0;
+            if (first != g_fg.launcher_bg_img) {
+                CALL_FW(fn_lv_obj_move_to_index_t, FW_LV_OBJ_MOVE_TO_INDEX)(g_fg.launcher_bg_img, 0);
+                need_style = 1;
+            }
+            if (cnt != g_fg.launcher_bg_styled_cnt) {
+                need_style = 1;
+            }
+        } else {
+            void *img;
+            fg_launcher_bg_detach();
+            img = fg_create_shared_blur_img(act_scr, fg_on_launcher_bg_delete, (void *)0);
+            if (!img) return;
+            g_fg.launcher_bg_img = img;
+            g_fg.launcher_scr    = act_scr;
+            cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(act_scr);
+            need_style = 1;
+        }
+        if (need_style) {
+            fg_make_fullscreen_wrappers_transparent(act_scr, g_fg.launcher_bg_img);
+            if (lroot_in_scr) {
+                CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                    lroot, FG_STYLE_BG_OPA, 0u, 0u);
+            }
+            if (fg_ptr_valid(lsub) && fg_obj_in_subtree(act_scr, lsub, 3u)) {
+                CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                    lsub, FG_STYLE_BG_OPA, 0u, 0u);
+            }
+            g_fg.launcher_bg_styled_cnt = cnt;
+        }
     }
 }
 
@@ -2219,23 +2260,36 @@ static void fg_notify_bg_sync_tile(void *home_scr)
     if (!fg_ptr_valid(notify_page)) return;
     if (CALL_FW(fn_lv_obj_get_screen_t, FW_LV_OBJ_GET_SCREEN)(notify_page) != home_scr) return;
 
-    if (g_fg.notify_bg_parent == notify_page && fg_ptr_valid(g_fg.notify_bg_img)) {
-        CALL_FW(fn_lv_obj_move_to_index_t, FW_LV_OBJ_MOVE_TO_INDEX)(g_fg.notify_bg_img, 0);
-        fg_make_fullscreen_wrappers_transparent(notify_page, g_fg.notify_bg_img);
-    } else {
-        void *img;
-        fg_notify_bg_detach();
-        img = fg_create_shared_blur_img(notify_page, fg_on_notify_bg_delete, (void *)0);
-        if (!img) return;
-        g_fg.notify_bg_img    = img;
-        g_fg.notify_bg_parent = notify_page;
-        fg_make_fullscreen_wrappers_transparent(notify_page, img);
+    {
+        uint32_t cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(notify_page);
+        if (g_fg.notify_bg_parent == notify_page && fg_ptr_valid(g_fg.notify_bg_img)) {
+            void *first = (cnt > 0u) ? CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(notify_page, 0) : (void *)0;
+            if (first != g_fg.notify_bg_img) {
+                CALL_FW(fn_lv_obj_move_to_index_t, FW_LV_OBJ_MOVE_TO_INDEX)(g_fg.notify_bg_img, 0);
+            }
+            if (cnt != g_fg.notify_bg_styled_cnt) {
+                fg_make_fullscreen_wrappers_transparent(notify_page, g_fg.notify_bg_img);
+                g_fg.notify_bg_styled_cnt = cnt;
+            }
+        } else {
+            void *img;
+            fg_notify_bg_detach();
+            img = fg_create_shared_blur_img(notify_page, fg_on_notify_bg_delete, (void *)0);
+            if (!img) return;
+            g_fg.notify_bg_img        = img;
+            g_fg.notify_bg_parent     = notify_page;
+            g_fg.notify_list_styled   = (void *)0;
+            fg_make_fullscreen_wrappers_transparent(notify_page, img);
+            g_fg.notify_bg_styled_cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(notify_page);
+        }
     }
 
     notify_list = *(void * volatile *)(uintptr_t)FW_NOTIFY_LIST_PTR;
-    if (fg_ptr_valid(notify_list) && fg_obj_in_subtree(notify_page, notify_list, 3u)) {
+    if (notify_list != g_fg.notify_list_styled &&
+        fg_ptr_valid(notify_list) && fg_obj_in_subtree(notify_page, notify_list, 3u)) {
         CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
             notify_list, FG_STYLE_BG_OPA, 0u, 0u);
+        g_fg.notify_list_styled = notify_list;
     }
 }
 
@@ -2371,16 +2425,14 @@ static void fg_cc_bg_tick(void)
         if (fg_cc_bg_capture_watchface()) {
             g_fg.cc_last_wf_root = wf_root;
             g_fg.cc_last_wf_desc = wf_desc;
+            fg_wg_bg_sync_tiles(home_scr);
+            fg_notify_bg_sync_tile(home_scr);
         }
-    } else if (wf_changed) {
+    } else if (wf_changed && (now - g_fg.cc_bg_last_ms) >= 1500u) {
         if (fg_cc_bg_capture_watchface()) {
             g_fg.cc_last_wf_root = wf_root;
             g_fg.cc_last_wf_desc = wf_desc;
         }
-    }
-    if (g_fg.cc_bg_valid) {
-        fg_wg_bg_sync_tiles(home_scr);
-        fg_notify_bg_sync_tile(home_scr);
     }
 }
 
@@ -2391,7 +2443,7 @@ static void fg_subsys_ensure_init(const struct canopus_context_v1 *ctx)
         fg_zero(&g_fg, (uint32_t)sizeof(g_fg));
         g_fg.sys_hook_enabled = 1u;
         g_fg.cc_blur_enabled       = 1u;
-        g_fg.cc_anim_enabled       = 1u;
+        g_fg.cc_anim_enabled       = 0u; /* Opaque XRGB8888 fast-path & zero PAD_TOP reflow on dynamic watchfaces */
         g_fg.wg_blur_enabled       = 1u;
         g_fg.launcher_blur_enabled = 1u;
         g_fg.notify_blur_enabled   = 1u;

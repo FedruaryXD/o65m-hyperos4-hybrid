@@ -2,13 +2,13 @@ schema = 1
 
 [module]
 id = "rec_export"
-version = "1.7.2"
-version_code = 21
+version = "1.7.3"
+version_code = 22
 kind = "target"
 language = "c"
 lifecycle = "removable"
 canopus_abi = "2"
-description = "Background/screen-off Opus recording with Super Island live status, stock voice recording & system log export, one-click BleNet feedback upload, and HTTP music sync for REDMI Watch 5 eSIM (o65m 3.110.078)"
+description = "Stock voice recording & system log export, one-click BleNet feedback upload, and HTTP music sync for REDMI Watch 5 eSIM (o65m 3.110.078)"
 
 [build]
 sources = ["rec_export.c"]
@@ -16,12 +16,7 @@ sources = ["rec_export.c"]
 #   0x605c8811 = real NuttX task_create (unwrapped from WAMR shim 0x607cf9fd)
 #   0x605c569d = real NuttX waitpid (unwrapped from WAMR shim 0x607cfc81)
 #   0x60769255 = NuttX builtin curl_main (builtin table)
-#   0x60effe95 = miwear_media_session_cmd (background recorder mediad IPC)
-#   0x60f0498d/0x60f04ae1/0x60f04bad = wakelock create/acquire/release
-#   0x6060777d = NuttX time(time_t *)
-#   0x60b75b75 = NuttX mkdir(path, mode)
-#   0x61b8d3b0 = stock recorder_state[3] (conflict guard)
-allowed_constants = ["0x605c8811", "0x605c569d", "0x60769255", "0x60effe95", "0x60f0498d", "0x60f04ae1", "0x60f04bad", "0x6060777d", "0x60b75b75", "0x61b8d3b0"]
+allowed_constants = ["0x605c8811", "0x605c569d", "0x60769255"]
 
 [targets]
 include = ["redmi-watch-5-esim-3.110.078"]

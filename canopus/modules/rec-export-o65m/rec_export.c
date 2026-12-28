@@ -33,11 +33,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define O65M_MVG_CLIENT_ONLY
-#include "../o65m-core-o65m/o65m_motion_vg.h"
-
 #define REC_MODULE_ID        "rec_export"
-#define REC_MODULE_VERSION   "1.7.2"
+#define REC_MODULE_VERSION   "1.7.3"
 #define REC_FEEDBACK_URL     "https://canopus-store-o65m.pages.dev/api/feedback/upload"
 #define REC_FW_VERSION_PATH   "/quickapp/.fw_version"
 #define REC_FW_ROM_REV_PATH   "/quickapp/.rom_rev"
@@ -123,37 +120,6 @@
 #define FW_WAITPID           0x605c569du
 #define FW_CURL_MAIN         0x60769255u
 
-/* Verified o65m 3.110.078 background recorder (mediad) & wakelock APIs */
-#define FW_MEDIA_SESSION_CMD 0x60effe95u /* miwear_media_session_cmd(void *req) */
-#define FW_WL_CREATE         0x60f0498du /* wakelock_create(const char *name) */
-#define FW_WL_ACQUIRE        0x60f04ae1u /* wakelock_acquire(void *wl) */
-#define FW_WL_RELEASE        0x60f04badu /* wakelock_release(void *wl) */
-#define FW_NUTTX_TIME        0x6060777du /* int64_t time(int64_t *tloc) */
-#ifndef FW_NUTTX_MKDIR
-#define FW_NUTTX_MKDIR       0x60b75b75u /* int mkdir(const char *path, uint32_t mode) */
-#endif
-#define FW_STOCK_REC_STATE   0x61b8d3b0u /* uint8_t[3]: [expect, current, busy]; current 1..3 = stock active */
-
-#define REC_MEDIA_CMD_START    0x26u /* open + prepare + start */
-#define REC_MEDIA_CMD_PAUSE    0x22u
-#define REC_MEDIA_CMD_RESUME   0x27u
-#define REC_MEDIA_CMD_STOP     0x24u /* stop + close */
-#define REC_MEDIA_EVT_CLOSE    0x24u
-#define REC_MEDIA_EVT_START    0x34u
-#define REC_MEDIA_EVT_PAUSE    0x35u
-#define REC_MEDIA_EVT_COMPLETE 0x38u
-#define REC_SESSION_SIZE       0x4a0u
-#define REC_OPUS_OPTIONS       "format=opus:sample_rate=16000:ch_layout=mono:compression_level=1"
-#define BG_REC_TIMER_MS        1000u
-
-typedef enum {
-    BG_REC_IDLE      = 0,
-    BG_REC_STARTING  = 1,
-    BG_REC_RECORDING = 2,
-    BG_REC_PAUSED    = 3,
-    BG_REC_STOPPING  = 4,
-} bg_rec_state_t;
-
 #define NUTTX_O_RDONLY       0x0001
 #define NUTTX_SEEK_SET       0
 #define NUTTX_SEEK_END       2
@@ -192,8 +158,6 @@ typedef enum {
 #define EV_IP_ZERO_OCT       417u
 #define EV_IP_SAVE           418u
 #define EV_IP_CANCEL         419u
-#define EV_BGREC_START_OR_TOGGLE 430u
-#define EV_BGREC_STOP        431u
 
 #define CALL_FW(type, addr)  ((type)(uintptr_t)(addr))
 
@@ -211,11 +175,6 @@ typedef int (*fn_main_t)(int argc, char *argv[]);
 typedef int (*fn_task_create_t)(const char *name, int priority, int stack_size,
                                 fn_main_t entry, char *const argv[]);
 typedef int (*fn_waitpid_t)(int pid, int *stat_loc, int options);
-typedef void  (*fn_media_session_cmd_t)(void *req);
-typedef void *(*fn_wl_create_t)(const char *name);
-typedef void  (*fn_wl_op_t)(void *wl);
-typedef int64_t (*fn_nuttx_time_t)(int64_t *tloc);
-typedef int   (*fn_nuttx_mkdir_t)(const char *pathname, uint32_t mode);
 
 /* NuttX struct dirent layout on o65m: d_type at +0, d_name at +1 */
 struct o65m_dirent {
@@ -328,29 +287,9 @@ struct rec_state {
     char             ui_fb_power_sub[64];
     char             ui_fb_canopus_sub[64];
 
-    /* Background & screen-off recording state (native mediad Opus 16kHz) */
-    volatile uint8_t  bg_state;
-    volatile uint8_t  bg_dirty;
-    volatile uint32_t bg_handle;
-    uint32_t          bg_elapsed_ms;
-    uint32_t          bg_seg_start_ms;
-    int32_t           bg_timer_id;
-    uint32_t          bg_pill_id;
-    void             *bg_wl;
-    uint8_t           bg_wl_held;
-    uint8_t           bg_seq_in_sec;
-    uint32_t          bg_last_epoch;
-    char              bg_cur_name[REC_NAME_MAX];
-    char              bg_last_saved[REC_NAME_MAX];
-    uint32_t          bg_last_saved_sec;
-    char              bg_err_msg[64];
-    char              ui_bg_stat_buf[112];
-    char              bg_pill_title[48];
-    char              bg_pill_sub[112];
 };
 
 static struct rec_state g_rec;
-static uint8_t s_bg_session[REC_SESSION_SIZE] __attribute__((aligned(4)));
 static char s_fail_io_buf[REC_FAIL_FILE_MAX];
 static char s_music_enc_queue[REC_PUSH_QUEUE_MAX][REC_MUSIC_ENC_MAX];
 static uint32_t s_music_size_queue[REC_PUSH_QUEUE_MAX];
@@ -702,13 +641,6 @@ static void rec_ensure_init(const struct canopus_context_v1 *ctx)
         g_rec.scan_log_bytes = 0u;
         g_rec.ui_open = 0u;
         g_rec.ui_ctx = 0;
-        g_rec.bg_state = BG_REC_IDLE;
-        g_rec.bg_dirty = 0u;
-        g_rec.bg_handle = 0u;
-        g_rec.bg_timer_id = -1;
-        g_rec.bg_pill_id = 0u;
-        g_rec.bg_wl = 0;
-        g_rec.bg_wl_held = 0u;
         rec_copy_str(g_rec.server_url, REC_URL_MAX, REC_DEFAULT_URL);
         g_rec.inited = 1u;
     }
@@ -1260,381 +1192,6 @@ static void rec_refresh_ui_if_open(void)
     if (g_rec.ui_open && g_rec.ui_ctx != 0 && g_rec.ctx != 0) {
         (void)render_ui(g_rec.ctx, g_rec.ui_ctx);
     }
-}
-
-/* ---- Background & Screen-Off Recording Engine (native mediad Opus 16kHz) ---- */
-
-static uint32_t rec_bg_now_ms(const struct canopus_context_v1 *ctx)
-{
-    if (ctx != 0 && ctx->time != 0 && ctx->time->monotonic_ms != 0) {
-        return ctx->time->monotonic_ms(ctx);
-    }
-    return 0u;
-}
-
-static void rec_bg_hold_wakelock(void)
-{
-    if (g_rec.bg_wl == 0) {
-        g_rec.bg_wl = CALL_FW(fn_wl_create_t, FW_WL_CREATE)("rec_bg");
-    }
-    if (g_rec.bg_wl != 0 && !g_rec.bg_wl_held) {
-        CALL_FW(fn_wl_op_t, FW_WL_ACQUIRE)(g_rec.bg_wl);
-        g_rec.bg_wl_held = 1u;
-    }
-}
-
-static void rec_bg_release_wakelock(void)
-{
-    if (g_rec.bg_wl != 0 && g_rec.bg_wl_held) {
-        CALL_FW(fn_wl_op_t, FW_WL_RELEASE)(g_rec.bg_wl);
-        g_rec.bg_wl_held = 0u;
-    }
-}
-
-static uint32_t rec_bg_total_ms(const struct canopus_context_v1 *ctx)
-{
-    uint32_t ms = g_rec.bg_elapsed_ms;
-    if (g_rec.bg_state == BG_REC_RECORDING || g_rec.bg_state == BG_REC_STARTING) {
-        uint32_t now = rec_bg_now_ms(ctx);
-        if (now >= g_rec.bg_seg_start_ms) {
-            ms += (now - g_rec.bg_seg_start_ms);
-        }
-    }
-    return ms;
-}
-
-static uint32_t rec_bg_append_mmss(char *dst, uint32_t pos, uint32_t cap, uint32_t sec)
-{
-    uint32_t mm = sec / 60u;
-    uint32_t ss = sec % 60u;
-    if (mm < 10u) pos = rec_append_str(dst, pos, cap, "0");
-    pos = rec_append_u32(dst, pos, cap, mm);
-    pos = rec_append_str(dst, pos, cap, ":");
-    if (ss < 10u) pos = rec_append_str(dst, pos, cap, "0");
-    return rec_append_u32(dst, pos, cap, ss);
-}
-
-static void rec_bg_stop_timer(const struct canopus_context_v1 *ctx)
-{
-    if (g_rec.bg_timer_id >= 0 && ctx != 0 && ctx->time != 0 &&
-        ctx->time->timer_stop != 0) {
-        (void)ctx->time->timer_stop(ctx, g_rec.bg_timer_id);
-    }
-}
-
-static void rec_bg_destroy_timer(const struct canopus_context_v1 *ctx)
-{
-    rec_bg_stop_timer(ctx);
-    if (g_rec.bg_timer_id >= 0 && ctx != 0 && ctx->time != 0 &&
-        ctx->time->timer_destroy != 0) {
-        (void)ctx->time->timer_destroy(ctx, g_rec.bg_timer_id);
-        g_rec.bg_timer_id = -1;
-    }
-}
-
-static void rec_bg_dismiss_island(const struct canopus_context_v1 *ctx)
-{
-    if (g_rec.bg_pill_id != 0u) {
-        const o65m_mvg_api_v1_t *mvg = o65m_mvg_discover_api(ctx);
-        if (mvg != 0 && o65m_mvg_has_pill_ex(mvg)) {
-            (void)mvg->dismiss_pill(g_rec.bg_pill_id);
-        }
-        g_rec.bg_pill_id = 0u;
-    }
-}
-
-static int rec_bg_stop(const struct canopus_context_v1 *ctx);
-
-static void rec_bg_pill_cb(uint32_t pill_id, uint32_t event, void *user_data)
-{
-    (void)user_data;
-    if (pill_id != g_rec.bg_pill_id) {
-        return;
-    }
-    if (event == O65M_MVG_PILL_EV_TAP) {
-        g_rec.bg_pill_id = 0u;
-        (void)rec_bg_stop(g_rec.ctx);
-        rec_refresh_ui_if_open();
-    } else if (event == O65M_MVG_PILL_EV_DISMISS || event == O65M_MVG_PILL_EV_EXPIRED) {
-        g_rec.bg_pill_id = 0u;
-    }
-}
-
-static void rec_bg_sync_island(const struct canopus_context_v1 *ctx)
-{
-    const o65m_mvg_api_v1_t *mvg;
-    uint32_t sec;
-    uint32_t pos = 0u;
-
-    if (g_rec.bg_state == BG_REC_IDLE) {
-        rec_bg_dismiss_island(ctx);
-        return;
-    }
-    mvg = o65m_mvg_discover_api(ctx);
-    if (mvg == 0 || !o65m_mvg_has_pill_ex(mvg)) {
-        return;
-    }
-
-    sec = rec_bg_total_ms(ctx) / 1000u;
-    g_rec.bg_pill_title[0] = '\0';
-    if (g_rec.bg_state == BG_REC_PAUSED) {
-        pos = rec_append_str(g_rec.bg_pill_title, 0u, (uint32_t)sizeof(g_rec.bg_pill_title), "录音暂停 ");
-    } else {
-        pos = rec_append_str(g_rec.bg_pill_title, 0u, (uint32_t)sizeof(g_rec.bg_pill_title), "后台录音 ");
-    }
-    (void)rec_bg_append_mmss(g_rec.bg_pill_title, pos, (uint32_t)sizeof(g_rec.bg_pill_title), sec);
-
-    g_rec.bg_pill_sub[0] = '\0';
-    pos = rec_append_str(g_rec.bg_pill_sub, 0u, (uint32_t)sizeof(g_rec.bg_pill_sub),
-                         (g_rec.bg_state == BG_REC_PAUSED)
-                             ? "已暂停，可回模块继续或点下方停止保存\n文件: "
-                             : "息屏录制中，点下方按钮立即停止并保存\n文件: ");
-    (void)rec_append_str(g_rec.bg_pill_sub, pos, (uint32_t)sizeof(g_rec.bg_pill_sub), g_rec.bg_cur_name);
-
-    if (g_rec.bg_pill_id != 0u) {
-        if (mvg->update_pill_text(g_rec.bg_pill_id, g_rec.bg_pill_title, g_rec.bg_pill_sub) == 0) {
-            return;
-        }
-        g_rec.bg_pill_id = 0u;
-    }
-    {
-        o65m_mvg_pill_opts_t opts;
-        opts.title = g_rec.bg_pill_title;
-        opts.subtitle = g_rec.bg_pill_sub;
-        opts.duration_ms = 0u;
-        opts.accent_rgb = (g_rec.bg_state == BG_REC_PAUSED) ? 0xF59E0Bu : 0xEF4444u;
-        opts.cb = rec_bg_pill_cb;
-        opts.user_data = 0;
-        {
-            int32_t pid = mvg->show_pill_ex(&opts);
-            if (pid > 0) {
-                g_rec.bg_pill_id = (uint32_t)pid;
-            }
-        }
-    }
-}
-
-/* Called on mediad callback thread: NEVER touch LVGL or Canopus UI here! */
-static void rec_bg_media_cb(const void *evt)
-{
-    uint32_t h;
-    uint8_t cmd;
-    if (evt == 0) {
-        return;
-    }
-    h = *(const uint32_t *)((const uint8_t *)evt + 0x04u);
-    cmd = *(const uint8_t *)((const uint8_t *)evt + 0x08u);
-    if (h != 0u) {
-        g_rec.bg_handle = h;
-        *(uint32_t *)(s_bg_session + 0x04u) = h;
-    }
-    if (cmd == REC_MEDIA_EVT_START) {
-        if (g_rec.bg_state == BG_REC_STARTING || g_rec.bg_state == BG_REC_PAUSED) {
-            g_rec.bg_state = BG_REC_RECORDING;
-            g_rec.bg_dirty = 1u;
-        }
-    } else if (cmd == REC_MEDIA_EVT_PAUSE) {
-        if (g_rec.bg_state == BG_REC_RECORDING) {
-            g_rec.bg_state = BG_REC_PAUSED;
-            g_rec.bg_dirty = 1u;
-        }
-    } else if (cmd == REC_MEDIA_EVT_CLOSE || cmd == REC_MEDIA_EVT_COMPLETE) {
-        g_rec.bg_handle = 0u;
-        *(uint32_t *)(s_bg_session + 0x04u) = 0u;
-        g_rec.bg_state = BG_REC_IDLE;
-        g_rec.bg_dirty = 1u;
-        /* Release wakelock immediately so screen-off error/completion cannot block deep sleep */
-        rec_bg_release_wakelock();
-    }
-}
-
-static void rec_bg_on_timer(const struct canopus_context_v1 *ctx, int32_t timer_id, void *ud)
-{
-    uint32_t now;
-    (void)timer_id;
-    (void)ud;
-    if (ctx == 0) {
-        ctx = g_rec.ctx;
-    }
-    if (g_rec.bg_state == BG_REC_IDLE) {
-        rec_bg_release_wakelock();
-        rec_bg_stop_timer(ctx);
-        rec_bg_dismiss_island(ctx);
-        rec_scan_summary();
-        rec_refresh_ui_if_open();
-        return;
-    }
-    now = rec_bg_now_ms(ctx);
-    if (g_rec.bg_state == BG_REC_STARTING) {
-        uint32_t waited = (now >= g_rec.bg_seg_start_ms) ? (now - g_rec.bg_seg_start_ms) : 0u;
-        if (g_rec.bg_handle != 0u && waited >= 1500u) {
-            g_rec.bg_state = BG_REC_RECORDING;
-        } else if (g_rec.bg_handle == 0u && waited >= 5000u) {
-            g_rec.bg_state = BG_REC_IDLE;
-            rec_copy_str(g_rec.bg_err_msg, (uint32_t)sizeof(g_rec.bg_err_msg), "启动失败，请重试");
-            rec_bg_release_wakelock();
-            rec_bg_stop_timer(ctx);
-            rec_bg_dismiss_island(ctx);
-            rec_refresh_ui_if_open();
-            return;
-        }
-    }
-    g_rec.bg_dirty = 0u;
-    rec_bg_sync_island(ctx);
-    if (g_rec.ui_open && g_rec.ui_ctx != 0 && g_rec.ui_view == REC_VIEW_MAIN) {
-        (void)render_ui(ctx, g_rec.ui_ctx);
-    }
-}
-
-static void rec_bg_ensure_timer(const struct canopus_context_v1 *ctx)
-{
-    if (ctx == 0 || ctx->time == 0 || ctx->time->timer_create == 0 || ctx->time->timer_start == 0) {
-        return;
-    }
-    if (g_rec.bg_timer_id < 0) {
-        /* Foreground LVGL-safe timer: pauses automatically during screen-off while mediad records */
-        int32_t tid = ctx->time->timer_create(ctx, BG_REC_TIMER_MS, 1, rec_bg_on_timer, 0);
-        if (tid < 0) {
-            return;
-        }
-        g_rec.bg_timer_id = tid;
-    }
-    (void)ctx->time->timer_start(ctx, g_rec.bg_timer_id);
-}
-
-static int rec_bg_start(const struct canopus_context_v1 *ctx)
-{
-    uint8_t stock_mode;
-    int64_t ep;
-    uint32_t ep32;
-    uint32_t pos = 0u;
-    uint32_t i;
-
-    rec_ensure_init(ctx);
-    g_rec.bg_err_msg[0] = '\0';
-    if (g_rec.bg_state != BG_REC_IDLE) {
-        return 0;
-    }
-    stock_mode = *(const volatile uint8_t *)(uintptr_t)(FW_STOCK_REC_STATE + 1u);
-    if (stock_mode >= 1u && stock_mode <= 3u) {
-        rec_copy_str(g_rec.bg_err_msg, (uint32_t)sizeof(g_rec.bg_err_msg),
-                     "系统录音机正在录音，请先停止");
-        return -1;
-    }
-
-    (void)CALL_FW(fn_nuttx_mkdir_t, FW_NUTTX_MKDIR)(REC_DIR_PATH, 0755u);
-
-    ep = CALL_FW(fn_nuttx_time_t, FW_NUTTX_TIME)(0);
-    if (ep > 0) {
-        ep32 = (uint32_t)ep;
-    } else {
-        ep32 = rec_bg_now_ms(ctx) / 1000u;
-    }
-    if (ep32 == g_rec.bg_last_epoch) {
-        g_rec.bg_seq_in_sec = (uint8_t)((g_rec.bg_seq_in_sec < 99u) ? (g_rec.bg_seq_in_sec + 1u) : 1u);
-    } else {
-        g_rec.bg_last_epoch = ep32;
-        g_rec.bg_seq_in_sec = 1u;
-    }
-
-    g_rec.bg_cur_name[0] = '\0';
-    pos = rec_append_u32(g_rec.bg_cur_name, 0u, REC_NAME_MAX, ep32);
-    pos = rec_append_str(g_rec.bg_cur_name, pos, REC_NAME_MAX, "-");
-    if (g_rec.bg_seq_in_sec < 10u) {
-        pos = rec_append_str(g_rec.bg_cur_name, pos, REC_NAME_MAX, "0");
-    }
-    (void)rec_append_u32(g_rec.bg_cur_name, pos, REC_NAME_MAX, (uint32_t)g_rec.bg_seq_in_sec);
-
-    for (i = 0u; i < REC_SESSION_SIZE; i++) {
-        s_bg_session[i] = 0u;
-    }
-    *(uint32_t *)(s_bg_session + 0x04u) = 0u;
-    s_bg_session[0x08u] = REC_MEDIA_CMD_START;
-    *(const char **)(s_bg_session + 0x0cu) = "Capture";
-    *(const char **)(s_bg_session + 0x10u) = "Record";
-    s_bg_session[0x14u] = 0u;
-    pos = rec_append_str((char *)(s_bg_session + 0x15u), 0u, 64u, REC_DIR_PATH "/");
-    (void)rec_append_str((char *)(s_bg_session + 0x15u), pos, 64u, g_rec.bg_cur_name);
-    rec_copy_str((char *)(s_bg_session + 0x55u), 128u, REC_OPUS_OPTIONS);
-    *(void **)(s_bg_session + 0xd8u) = (void *)rec_bg_media_cb;
-
-    rec_bg_hold_wakelock();
-    g_rec.bg_handle = 0u;
-    g_rec.bg_elapsed_ms = 0u;
-    g_rec.bg_seg_start_ms = rec_bg_now_ms(ctx);
-    g_rec.bg_state = BG_REC_STARTING;
-    g_rec.bg_dirty = 1u;
-
-    CALL_FW(fn_media_session_cmd_t, FW_MEDIA_SESSION_CMD)(s_bg_session);
-    rec_bg_ensure_timer(ctx);
-    rec_bg_sync_island(ctx);
-    return 0;
-}
-
-static int rec_bg_pause(const struct canopus_context_v1 *ctx)
-{
-    uint32_t now;
-    if (g_rec.bg_state != BG_REC_RECORDING &&
-        !(g_rec.bg_state == BG_REC_STARTING && g_rec.bg_handle != 0u)) {
-        return -1;
-    }
-    if (g_rec.bg_handle == 0u) {
-        return -2;
-    }
-    now = rec_bg_now_ms(ctx);
-    if (now >= g_rec.bg_seg_start_ms) {
-        g_rec.bg_elapsed_ms += (now - g_rec.bg_seg_start_ms);
-    }
-    *(uint32_t *)(s_bg_session + 0x04u) = g_rec.bg_handle;
-    s_bg_session[0x08u] = REC_MEDIA_CMD_PAUSE;
-    CALL_FW(fn_media_session_cmd_t, FW_MEDIA_SESSION_CMD)(s_bg_session);
-    g_rec.bg_state = BG_REC_PAUSED;
-    rec_bg_release_wakelock();
-    rec_bg_sync_island(ctx);
-    return 0;
-}
-
-static int rec_bg_resume(const struct canopus_context_v1 *ctx)
-{
-    if (g_rec.bg_state != BG_REC_PAUSED || g_rec.bg_handle == 0u) {
-        return -1;
-    }
-    rec_bg_hold_wakelock();
-    g_rec.bg_seg_start_ms = rec_bg_now_ms(ctx);
-    *(uint32_t *)(s_bg_session + 0x04u) = g_rec.bg_handle;
-    s_bg_session[0x08u] = REC_MEDIA_CMD_RESUME;
-    CALL_FW(fn_media_session_cmd_t, FW_MEDIA_SESSION_CMD)(s_bg_session);
-    g_rec.bg_state = BG_REC_RECORDING;
-    rec_bg_sync_island(ctx);
-    return 0;
-}
-
-static int rec_bg_stop(const struct canopus_context_v1 *ctx)
-{
-    if (g_rec.bg_state == BG_REC_IDLE && g_rec.bg_handle == 0u) {
-        rec_bg_release_wakelock();
-        rec_bg_stop_timer(ctx);
-        rec_bg_dismiss_island(ctx);
-        return 0;
-    }
-    g_rec.bg_last_saved_sec = rec_bg_total_ms(ctx) / 1000u;
-    rec_copy_str(g_rec.bg_last_saved, REC_NAME_MAX, g_rec.bg_cur_name);
-    g_rec.bg_state = BG_REC_STOPPING;
-    if (g_rec.bg_handle != 0u) {
-        *(uint32_t *)(s_bg_session + 0x04u) = g_rec.bg_handle;
-        s_bg_session[0x08u] = REC_MEDIA_CMD_STOP;
-        CALL_FW(fn_media_session_cmd_t, FW_MEDIA_SESSION_CMD)(s_bg_session);
-    }
-    g_rec.bg_handle = 0u;
-    *(uint32_t *)(s_bg_session + 0x04u) = 0u;
-    g_rec.bg_state = BG_REC_IDLE;
-    g_rec.bg_dirty = 0u;
-    g_rec.bg_elapsed_ms = 0u;
-    rec_bg_release_wakelock();
-    rec_bg_stop_timer(ctx);
-    rec_bg_dismiss_island(ctx);
-    rec_scan_summary();
-    return 0;
 }
 
 static void rec_ensure_curl_timer(void)
@@ -3420,59 +2977,6 @@ static void rec_on_connect_msg(const struct canopus_context_v1 *ctx,
         } else {
             rec_send_text(ctx, "ERR PUSH_FAIL");
         }
-    } else if (rec_streq(g_rec.cmd_buf, "BGREC START")) {
-        int rc = rec_bg_start(ctx);
-        if (rc == 0) {
-            uint32_t pos = 0u;
-            g_rec.text_buf[0] = '\0';
-            pos = rec_append_str(g_rec.text_buf, pos, REC_TEXT_RESP_MAX, "OK BGREC START ");
-            (void)rec_append_str(g_rec.text_buf, pos, REC_TEXT_RESP_MAX, g_rec.bg_cur_name);
-            rec_send_text(ctx, g_rec.text_buf);
-            rec_refresh_ui_if_open();
-        } else {
-            rec_send_text(ctx, "ERR BGREC_START");
-        }
-    } else if (rec_streq(g_rec.cmd_buf, "BGREC PAUSE")) {
-        if (rec_bg_pause(ctx) == 0) {
-            rec_send_text(ctx, "OK BGREC PAUSED");
-            rec_refresh_ui_if_open();
-        } else {
-            rec_send_text(ctx, "ERR BGREC_PAUSE");
-        }
-    } else if (rec_streq(g_rec.cmd_buf, "BGREC RESUME")) {
-        if (rec_bg_resume(ctx) == 0) {
-            rec_send_text(ctx, "OK BGREC RECORDING");
-            rec_refresh_ui_if_open();
-        } else {
-            rec_send_text(ctx, "ERR BGREC_RESUME");
-        }
-    } else if (rec_streq(g_rec.cmd_buf, "BGREC STOP")) {
-        (void)rec_bg_stop(ctx);
-        {
-            uint32_t pos = 0u;
-            g_rec.text_buf[0] = '\0';
-            pos = rec_append_str(g_rec.text_buf, pos, REC_TEXT_RESP_MAX, "OK BGREC SAVED ");
-            pos = rec_append_str(g_rec.text_buf, pos, REC_TEXT_RESP_MAX, g_rec.bg_last_saved);
-            pos = rec_append_str(g_rec.text_buf, pos, REC_TEXT_RESP_MAX, " ");
-            (void)rec_append_u32(g_rec.text_buf, pos, REC_TEXT_RESP_MAX, g_rec.bg_last_saved_sec);
-            rec_send_text(ctx, g_rec.text_buf);
-        }
-        rec_refresh_ui_if_open();
-    } else if (rec_streq(g_rec.cmd_buf, "BGREC STATUS")) {
-        uint32_t pos = 0u;
-        const char *st = (g_rec.bg_state == BG_REC_RECORDING) ? "RECORDING" :
-                         (g_rec.bg_state == BG_REC_STARTING) ? "STARTING" :
-                         (g_rec.bg_state == BG_REC_PAUSED) ? "PAUSED" : "IDLE";
-        g_rec.text_buf[0] = '\0';
-        pos = rec_append_str(g_rec.text_buf, pos, REC_TEXT_RESP_MAX, "BGREC ");
-        pos = rec_append_str(g_rec.text_buf, pos, REC_TEXT_RESP_MAX, st);
-        pos = rec_append_str(g_rec.text_buf, pos, REC_TEXT_RESP_MAX, " ");
-        pos = rec_append_u32(g_rec.text_buf, pos, REC_TEXT_RESP_MAX, rec_bg_total_ms(ctx) / 1000u);
-        if (g_rec.bg_cur_name[0] != '\0') {
-            pos = rec_append_str(g_rec.text_buf, pos, REC_TEXT_RESP_MAX, " ");
-            (void)rec_append_str(g_rec.text_buf, pos, REC_TEXT_RESP_MAX, g_rec.bg_cur_name);
-        }
-        rec_send_text(ctx, g_rec.text_buf);
     } else {
         rec_send_text(ctx, "ERR UNKNOWN_CMD");
     }
@@ -4138,85 +3642,6 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
         rc = ctx->ui->navigation_page(tree, 1u, &page);
     }
     if (rc == CANOPUS_UI_OK) {
-        struct canopus_ui_section_props_v1 bg_sec = {
-            sizeof(bg_sec), "后台息屏录音 v1.7", rec_strlen("后台息屏录音 v1.7")
-        };
-        rc = ctx->ui->section(tree, 50u, &bg_sec);
-    }
-    if (rc == CANOPUS_UI_OK) {
-        uint32_t bg_sec_val = rec_bg_total_ms(ctx) / 1000u;
-        uint32_t bpos = 0u;
-        g_rec.ui_bg_stat_buf[0] = '\0';
-        if (g_rec.bg_state == BG_REC_STARTING) {
-            (void)rec_append_str(g_rec.ui_bg_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_bg_stat_buf),
-                                 "正在启动后台录音...");
-        } else if (g_rec.bg_state == BG_REC_RECORDING) {
-            bpos = rec_append_str(g_rec.ui_bg_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_bg_stat_buf),
-                                  "录音中 ");
-            bpos = rec_bg_append_mmss(g_rec.ui_bg_stat_buf, bpos,
-                                      (uint32_t)sizeof(g_rec.ui_bg_stat_buf), bg_sec_val);
-            (void)rec_append_str(g_rec.ui_bg_stat_buf, bpos,
-                                 (uint32_t)sizeof(g_rec.ui_bg_stat_buf), " · 息屏有效");
-        } else if (g_rec.bg_state == BG_REC_PAUSED) {
-            bpos = rec_append_str(g_rec.ui_bg_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_bg_stat_buf),
-                                  "已暂停 ");
-            (void)rec_bg_append_mmss(g_rec.ui_bg_stat_buf, bpos,
-                                     (uint32_t)sizeof(g_rec.ui_bg_stat_buf), bg_sec_val);
-        } else if (g_rec.bg_err_msg[0] != '\0') {
-            (void)rec_append_str(g_rec.ui_bg_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_bg_stat_buf),
-                                 g_rec.bg_err_msg);
-        } else if (g_rec.bg_last_saved[0] != '\0') {
-            bpos = rec_append_str(g_rec.ui_bg_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_bg_stat_buf),
-                                  "已保存 ");
-            bpos = rec_append_str(g_rec.ui_bg_stat_buf, bpos,
-                                  (uint32_t)sizeof(g_rec.ui_bg_stat_buf), g_rec.bg_last_saved);
-            bpos = rec_append_str(g_rec.ui_bg_stat_buf, bpos,
-                                  (uint32_t)sizeof(g_rec.ui_bg_stat_buf), " (");
-            bpos = rec_bg_append_mmss(g_rec.ui_bg_stat_buf, bpos,
-                                      (uint32_t)sizeof(g_rec.ui_bg_stat_buf), g_rec.bg_last_saved_sec);
-            (void)rec_append_str(g_rec.ui_bg_stat_buf, bpos,
-                                 (uint32_t)sizeof(g_rec.ui_bg_stat_buf), ")");
-        } else {
-            (void)rec_append_str(g_rec.ui_bg_stat_buf, 0u, (uint32_t)sizeof(g_rec.ui_bg_stat_buf),
-                                 "待机 · 支持息屏与切后台");
-        }
-        {
-            struct canopus_ui_status_row_props_v1 st_bg = {
-                sizeof(st_bg), "录音状态", rec_strlen("录音状态"),
-                g_rec.ui_bg_stat_buf, rec_strlen(g_rec.ui_bg_stat_buf)
-            };
-            rc = ctx->ui->status_row(tree, 51u, &st_bg);
-        }
-    }
-    if (rc == CANOPUS_UI_OK) {
-        const char *title = (g_rec.bg_state == BG_REC_RECORDING || g_rec.bg_state == BG_REC_STARTING)
-                                ? "暂停后台录音"
-                                : (g_rec.bg_state == BG_REC_PAUSED ? "继续后台录音" : "开始后台/息屏录音");
-        const char *sub = (g_rec.bg_state == BG_REC_RECORDING || g_rec.bg_state == BG_REC_STARTING)
-                              ? "点击暂停，息屏或切换应用仍保持会话"
-                              : (g_rec.bg_state == BG_REC_PAUSED
-                                     ? "恢复当前后台录音"
-                                     : "原生 Opus 录音，退出或息屏均不中断");
-        struct canopus_ui_action_row_props_v1 act_bg = {
-            sizeof(act_bg), title, rec_strlen(title), sub, rec_strlen(sub),
-            EV_BGREC_START_OR_TOGGLE, 1u
-        };
-        rc = ctx->ui->action_row(tree, 52u, &act_bg);
-    }
-    if (rc == CANOPUS_UI_OK && g_rec.bg_state != BG_REC_IDLE) {
-        struct canopus_ui_action_row_props_v1 act_bg_stop = {
-            sizeof(act_bg_stop),
-            "停止并保存录音", rec_strlen("停止并保存录音"),
-            "保存至系统录音库 (/data/app/recorder)",
-            rec_strlen("保存至系统录音库 (/data/app/recorder)"),
-            EV_BGREC_STOP, 1u
-        };
-        rc = ctx->ui->action_row(tree, 53u, &act_bg_stop);
-    }
-    if (rc == CANOPUS_UI_OK) {
-        rc = ctx->ui->end(tree);
-    }
-    if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_section_props_v1 sec = {
             sizeof(sec), "bt-net 高速传输 v1.7", rec_strlen("bt-net 高速传输 v1.7")
         };
@@ -4393,17 +3818,7 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
     }
 
     g_rec.ui_ctx = ui;
-    if (event->event_id == EV_BGREC_START_OR_TOGGLE) {
-        if (g_rec.bg_state == BG_REC_IDLE) {
-            (void)rec_bg_start(ctx);
-        } else if (g_rec.bg_state == BG_REC_PAUSED) {
-            (void)rec_bg_resume(ctx);
-        } else {
-            (void)rec_bg_pause(ctx);
-        }
-    } else if (event->event_id == EV_BGREC_STOP) {
-        (void)rec_bg_stop(ctx);
-    } else if (event->event_id == EV_PULL_MUSIC) {
+    if (event->event_id == EV_PULL_MUSIC) {
         (void)rec_begin_pull_music();
     } else if (event->event_id == EV_PUSH_ALL) {
         (void)rec_begin_push_all(0);
@@ -4522,8 +3937,6 @@ static int32_t rec_activate(const struct canopus_context_v1 *ctx)
 
 static int32_t rec_deactivate(const struct canopus_context_v1 *ctx)
 {
-    (void)rec_bg_stop(ctx);
-    rec_bg_destroy_timer(ctx);
     rec_stop_curl_timer();
     if (g_rec.curl_pid > 0) {
         int status = 0;
