@@ -24,7 +24,7 @@
 #include "../o65m-core-o65m/o65m_motion_vg.h"
 
 #define VP_MODULE_ID      "video_player"
-#define VP_MODULE_VERSION "2.2.0"
+#define VP_MODULE_VERSION "2.3.0"
 
 #ifndef CANOPUS_TARGET_ID
 #define CANOPUS_TARGET_ID "redmi-watch-5-esim-3.110.078"
@@ -282,14 +282,21 @@ typedef int (*fn_media_graph_send_cmd_t)(const char *, const char *, const char 
 #define VP_IPC_MAX            4096u  /* Full vp_cmd.json payload buffer */
 
 /* Canopus UI event IDs */
+#define VP_VIDEO_DIR          "/data/video"
+#define VP_LIB_MAX            24u
+#define VP_LIB_NAME_MAX       96u
+#define VP_LIB_PATH_MAX       128u
+#define VP_LIB_SUB_MAX        48u
+
 enum {
-    EV_TOGGLE_IPC  = 100,
-    EV_STOP_NOW    = 101,
-    EV_PLAY_LOCAL  = 102,
-    EV_TOGGLE_LOOP = 103,
-    EV_VOL_DOWN    = 104,
-    EV_VOL_UP      = 105,
-    EV_RESCAN      = 106
+    EV_TOGGLE_IPC     = 100,
+    EV_STOP_NOW       = 101,
+    EV_PLAY_LOCAL     = 102,
+    EV_TOGGLE_LOOP    = 103,
+    EV_VOL_DOWN       = 104,
+    EV_VOL_UP         = 105,
+    EV_RESCAN         = 106,
+    EV_PLAY_ITEM_BASE = 200
 };
 
 /* Overlay button IDs */
@@ -356,10 +363,12 @@ static struct {
     int32_t  last_err;
     char     last_msg[48];
 
-    /* Local test video discovery */
+    /* Local test video discovery & /data/video library */
     const char *local_path;
     int32_t     local_size_bytes;
     uint32_t    local_dur_sec;
+    uint32_t    lib_scanned;
+    uint32_t    lib_count;
 
     /* Active playback config & media state */
     char     active_path_buf[VP_PATH_MAX];
@@ -418,6 +427,14 @@ static char s_next_opt[VP_OPT_MAX];
 static char s_tmp_opt[VP_OPT_MAX];
 static char s_hdr_scratch[VP_HDR_MAX];
 static char s_hdr_merge[VP_HDR_MAX];
+
+struct vp_lib_item {
+    char     name[VP_LIB_NAME_MAX];
+    char     path[VP_LIB_PATH_MAX];
+    char     sub[VP_LIB_SUB_MAX];
+    int32_t  size_bytes;
+};
+static struct vp_lib_item s_vp_lib[VP_LIB_MAX];
 static char s_status_tmp_path[160];
 static char s_status_dst_path[160];
 
@@ -717,6 +734,102 @@ static void scan_local_test_file(void)
             g_vp.local_dur_sec = vp_probe_mp4_duration(k_video_candidates[i]);
             break;
         }
+    }
+}
+
+static char vp_ascii_lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static const char *vp_video_ext_tag(const char *name)
+{
+    uint32_t n;
+    if (!name) return 0;
+    n = vp_strlen(name);
+    if (n >= 4u && name[n - 4u] == '.') {
+        char c1 = vp_ascii_lower(name[n - 3u]);
+        char c2 = vp_ascii_lower(name[n - 2u]);
+        char c3 = vp_ascii_lower(name[n - 1u]);
+        if (c1 == 'm' && c2 == 'p' && c3 == '4') return "MP4";
+        if (c1 == 'm' && c2 == '4' && c3 == 'v') return "M4V";
+        if (c1 == 'm' && c2 == 'o' && c3 == 'v') return "MOV";
+    }
+    if (n >= 3u && name[n - 3u] == '.') {
+        char c1 = vp_ascii_lower(name[n - 2u]);
+        char c2 = vp_ascii_lower(name[n - 1u]);
+        if (c1 == 't' && c2 == 's') return "TS";
+    }
+    return 0;
+}
+
+static void vp_format_item_sub(char *dst, uint32_t cap, int32_t bytes, const char *tag)
+{
+    uint32_t p = 0u;
+    if (bytes >= 1048576) {
+        uint32_t ub = (uint32_t)bytes;
+        uint32_t mb = ub / 1048576u;
+        uint32_t tenth = ((ub % 1048576u) * 10u) / 1048576u;
+        p = vp_append_u32(dst, p, cap, mb);
+        p = vp_append_str(dst, p, cap, ".");
+        p = vp_append_u32(dst, p, cap, tenth);
+        p = vp_append_str(dst, p, cap, " MB");
+    } else if (bytes >= 1024) {
+        uint32_t kb = ((uint32_t)bytes) / 1024u;
+        p = vp_append_u32(dst, p, cap, kb);
+        p = vp_append_str(dst, p, cap, " KB");
+    } else if (bytes > 0) {
+        p = vp_append_u32(dst, p, cap, (uint32_t)bytes);
+        p = vp_append_str(dst, p, cap, " B");
+    } else {
+        p = vp_append_str(dst, p, cap, "未知大小");
+    }
+    if (tag && tag[0] != '\0') {
+        p = vp_append_str(dst, p, cap, " · ");
+        (void)vp_append_str(dst, p, cap, tag);
+    }
+}
+
+static void vp_scan_video_library(void)
+{
+    void *dir;
+    g_vp.lib_count = 0u;
+    g_vp.lib_scanned = 1u;
+
+    dir = CALL_FW(fn_opendir_t, FW_NUTTX_OPENDIR)(VP_VIDEO_DIR);
+    if (dir) {
+        for (;;) {
+            const uint8_t *ent = CALL_FW(fn_readdir_t, FW_NUTTX_READDIR)(dir);
+            const char *name;
+            const char *tag;
+            uint32_t idx;
+            uint32_t p;
+            int32_t sz;
+            if (!ent) break;
+            if (ent[0] == 4u) continue; /* DT_DIR */
+            name = (const char *)(ent + 1);
+            if (!name[0] || name[0] == '.') continue;
+            tag = vp_video_ext_tag(name);
+            if (!tag) continue;
+            if (g_vp.lib_count >= VP_LIB_MAX) break;
+
+            idx = g_vp.lib_count;
+            (void)vp_append_str(s_vp_lib[idx].name, 0u, VP_LIB_NAME_MAX, name);
+            p = 0u;
+            p = vp_append_str(s_vp_lib[idx].path, p, VP_LIB_PATH_MAX, VP_VIDEO_DIR);
+            p = vp_append_str(s_vp_lib[idx].path, p, VP_LIB_PATH_MAX, "/");
+            (void)vp_append_str(s_vp_lib[idx].path, p, VP_LIB_PATH_MAX, name);
+            sz = probe_file_size(s_vp_lib[idx].path);
+            if (sz <= 0) continue;
+            s_vp_lib[idx].size_bytes = sz;
+            vp_format_item_sub(s_vp_lib[idx].sub, VP_LIB_SUB_MAX, sz, tag);
+            g_vp.lib_count++;
+        }
+        (void)CALL_FW(fn_closedir_t, FW_NUTTX_CLOSEDIR)(dir);
+    }
+
+    if (g_vp.lib_count == 0u) {
+        scan_local_test_file();
     }
 }
 
@@ -2576,6 +2689,7 @@ static void vp_ipc_stop_timer(void)
 static char s_ui_stat_val[64];
 static char s_ui_caller_val[64];
 static char s_ui_vol_val[24];
+static char s_ui_lib_sec[48];
 
 static int32_t render_ui(const struct canopus_context_v1 *ctx, struct canopus_ui_context_v1 *ui)
 {
@@ -2585,6 +2699,7 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx, struct canopus_ui
     char *caller_val = s_ui_caller_val;
     char *vol_val = s_ui_vol_val;
     uint32_t p = 0u;
+    uint32_t i;
 
     if (!ctx || !ctx->ui || !ui) return CANOPUS_UI_ERR_STATE;
     rc = ctx->ui->tree_begin(ui, &tree);
@@ -2592,19 +2707,86 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx, struct canopus_ui
 
     {
         struct canopus_ui_navigation_page_props_v1 page = {
-            sizeof(page), "视频播放服务", vp_strlen("视频播放服务")
+            sizeof(page), "视频播放器", vp_strlen("视频播放器")
         };
         rc = ctx->ui->navigation_page(tree, 1u, &page);
     }
 
+    /* Section 1: Local video library (/data/video) */
+    p = 0u;
+    p = vp_append_str(s_ui_lib_sec, p, sizeof(s_ui_lib_sec), "本地视频");
+    if (g_vp.lib_count > 0u) {
+        p = vp_append_str(s_ui_lib_sec, p, sizeof(s_ui_lib_sec), " (");
+        p = vp_append_u32(s_ui_lib_sec, p, sizeof(s_ui_lib_sec), g_vp.lib_count);
+        (void)vp_append_str(s_ui_lib_sec, p, sizeof(s_ui_lib_sec), ")");
+    }
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_section_props_v1 sec = {
-            sizeof(sec), "快应用视频能力 v2.0", vp_strlen("快应用视频能力 v2.0")
+            sizeof(sec), s_ui_lib_sec, vp_strlen(s_ui_lib_sec)
         };
         rc = ctx->ui->section(tree, 10u, &sec);
     }
 
-    /* Playback state summary */
+    if (rc == CANOPUS_UI_OK && g_vp.overlay) {
+        struct canopus_ui_action_row_props_v1 act = {
+            sizeof(act),
+            "停止当前播放", vp_strlen("停止当前播放"),
+            "释放 VPU 与顶层画面", vp_strlen("释放 VPU 与顶层画面"),
+            EV_STOP_NOW,
+            1u
+        };
+        rc = ctx->ui->action_row(tree, 11u, &act);
+    }
+
+    if (g_vp.lib_count > 0u) {
+        for (i = 0u; i < g_vp.lib_count && rc == CANOPUS_UI_OK; i++) {
+            struct canopus_ui_action_row_props_v1 act = {
+                sizeof(act),
+                s_vp_lib[i].name, vp_strlen(s_vp_lib[i].name),
+                s_vp_lib[i].sub, vp_strlen(s_vp_lib[i].sub),
+                EV_PLAY_ITEM_BASE + i,
+                1u
+            };
+            rc = ctx->ui->action_row(tree, 100u + i, &act);
+        }
+    } else if (g_vp.local_path) {
+        if (rc == CANOPUS_UI_OK) {
+            struct canopus_ui_action_row_props_v1 act = {
+                sizeof(act),
+                "播放本地测试视频", vp_strlen("播放本地测试视频"),
+                g_vp.local_path, vp_strlen(g_vp.local_path),
+                EV_PLAY_LOCAL, 1u
+            };
+            rc = ctx->ui->action_row(tree, 150u, &act);
+        }
+    } else if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_status_row_props_v1 row = {
+            sizeof(row),
+            "暂无视频", vp_strlen("暂无视频"),
+            "请先用导出模块同步到 /data/video", vp_strlen("请先用导出模块同步到 /data/video")
+        };
+        rc = ctx->ui->status_row(tree, 151u, &row);
+    }
+
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_action_row_props_v1 act = {
+            sizeof(act),
+            "刷新视频列表", vp_strlen("刷新视频列表"),
+            "扫描 /data/video", vp_strlen("扫描 /data/video"),
+            EV_RESCAN, 1u
+        };
+        rc = ctx->ui->action_row(tree, 152u, &act);
+    }
+    if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree); /* close section 1 */
+
+    /* Section 2: Playback settings & status */
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_section_props_v1 sec = {
+            sizeof(sec), "播放设置", vp_strlen("播放设置")
+        };
+        rc = ctx->ui->section(tree, 20u, &sec);
+    }
+
     p = 0u;
     p = vp_append_str(stat_val, p, sizeof(s_ui_stat_val), vp_state_str());
     if (g_vp.is_playing) {
@@ -2617,12 +2799,57 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx, struct canopus_ui
     }
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_status_row_props_v1 row = {
-            sizeof(row), "状态", vp_strlen("状态"), stat_val, vp_strlen(stat_val)
+            sizeof(row), "播放状态", vp_strlen("播放状态"), stat_val, vp_strlen(stat_val)
         };
-        rc = ctx->ui->status_row(tree, 11u, &row);
+        rc = ctx->ui->status_row(tree, 21u, &row);
     }
 
-    /* Active QuickApp caller & IPC cmd count */
+    p = 0u;
+    p = vp_append_u32(vol_val, p, sizeof(s_ui_vol_val), g_vp.volume_pct);
+    (void)vp_append_str(vol_val, p, sizeof(s_ui_vol_val), "%");
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_status_row_props_v1 row = {
+            sizeof(row), "默认音量", vp_strlen("默认音量"), vol_val, vp_strlen(vol_val)
+        };
+        rc = ctx->ui->status_row(tree, 22u, &row);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_action_row_props_v1 act = {
+            sizeof(act), "音量 -20%", vp_strlen("音量 -20%"),
+            "降低默认播放音量", vp_strlen("降低默认播放音量"),
+            EV_VOL_DOWN, 1u
+        };
+        rc = ctx->ui->action_row(tree, 23u, &act);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_action_row_props_v1 act = {
+            sizeof(act), "音量 +20%", vp_strlen("音量 +20%"),
+            "提高默认播放音量", vp_strlen("提高默认播放音量"),
+            EV_VOL_UP, 1u
+        };
+        rc = ctx->ui->action_row(tree, 24u, &act);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        const char *sub = g_vp.default_loop ? "播完自动循环" : "播完停止并返回";
+        struct canopus_ui_switch_row_props_v1 row = {
+            sizeof(row),
+            "循环播放", vp_strlen("循环播放"),
+            sub, vp_strlen(sub),
+            EV_TOGGLE_LOOP,
+            g_vp.default_loop ? 1u : 0u,
+            1u
+        };
+        rc = ctx->ui->switch_row(tree, 25u, &row);
+    }
+    if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree); /* close section 2 */
+
+    /* Section 3: QuickApp IPC Video Service */
+    if (rc == CANOPUS_UI_OK) {
+        struct canopus_ui_section_props_v1 sec = {
+            sizeof(sec), "快应用视频服务 v2.3", vp_strlen("快应用视频服务 v2.3")
+        };
+        rc = ctx->ui->section(tree, 30u, &sec);
+    }
     p = 0u;
     if (g_vp.ipc_has_caller) {
         p = vp_append_str(caller_val, p, sizeof(s_ui_caller_val), g_vp.ipc_pkg);
@@ -2636,10 +2863,8 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx, struct canopus_ui
         struct canopus_ui_status_row_props_v1 row = {
             sizeof(row), "调用方", vp_strlen("调用方"), caller_val, vp_strlen(caller_val)
         };
-        rc = ctx->ui->status_row(tree, 12u, &row);
+        rc = ctx->ui->status_row(tree, 31u, &row);
     }
-
-    /* IPC switch */
     if (rc == CANOPUS_UI_OK) {
         const char *sub = g_vp.ipc_enabled ? "监听 vp_cmd.json" : "已暂停监听";
         struct canopus_ui_switch_row_props_v1 row = {
@@ -2650,87 +2875,9 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx, struct canopus_ui
             g_vp.ipc_enabled ? 1u : 0u,
             1u
         };
-        rc = ctx->ui->switch_row(tree, 13u, &row);
+        rc = ctx->ui->switch_row(tree, 32u, &row);
     }
-
-    /* Emergency stop button when playing */
-    if (rc == CANOPUS_UI_OK && g_vp.overlay) {
-        struct canopus_ui_action_row_props_v1 act = {
-            sizeof(act),
-            "停止当前播放", vp_strlen("停止当前播放"),
-            "释放 VPU 与顶层画面", vp_strlen("释放 VPU 与顶层画面"),
-            EV_STOP_NOW,
-            1u
-        };
-        rc = ctx->ui->action_row(tree, 14u, &act);
-    }
-
-    /* Volume & defaults */
-    p = 0u;
-    p = vp_append_u32(vol_val, p, sizeof(s_ui_vol_val), g_vp.volume_pct);
-    (void)vp_append_str(vol_val, p, sizeof(s_ui_vol_val), "%");
-    if (rc == CANOPUS_UI_OK) {
-        struct canopus_ui_status_row_props_v1 row = {
-            sizeof(row), "默认音量", vp_strlen("默认音量"), vol_val, vp_strlen(vol_val)
-        };
-        rc = ctx->ui->status_row(tree, 15u, &row);
-    }
-    if (rc == CANOPUS_UI_OK) {
-        struct canopus_ui_action_row_props_v1 act = {
-            sizeof(act), "音量 -20%", vp_strlen("音量 -20%"),
-            "降低默认播放音量", vp_strlen("降低默认播放音量"),
-            EV_VOL_DOWN, 1u
-        };
-        rc = ctx->ui->action_row(tree, 16u, &act);
-    }
-    if (rc == CANOPUS_UI_OK) {
-        struct canopus_ui_action_row_props_v1 act = {
-            sizeof(act), "音量 +20%", vp_strlen("音量 +20%"),
-            "提高默认播放音量", vp_strlen("提高默认播放音量"),
-            EV_VOL_UP, 1u
-        };
-        rc = ctx->ui->action_row(tree, 17u, &act);
-    }
-    if (rc == CANOPUS_UI_OK) {
-        const char *sub = g_vp.default_loop ? "默认循环" : "播完触发 eof";
-        struct canopus_ui_switch_row_props_v1 row = {
-            sizeof(row),
-            "默认循环", vp_strlen("默认循环"),
-            sub, vp_strlen(sub),
-            EV_TOGGLE_LOOP,
-            g_vp.default_loop ? 1u : 0u,
-            1u
-        };
-        rc = ctx->ui->switch_row(tree, 18u, &row);
-    }
-    if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree); /* close section 1 */
-
-    /* Local self-test playback */
-    if (rc == CANOPUS_UI_OK) {
-        struct canopus_ui_section_props_v1 sec = {
-            sizeof(sec), "本机自测", vp_strlen("本机自测")
-        };
-        rc = ctx->ui->section(tree, 20u, &sec);
-    }
-    if (rc == CANOPUS_UI_OK && g_vp.local_path) {
-        struct canopus_ui_action_row_props_v1 act = {
-            sizeof(act),
-            "播放本地测试视频", vp_strlen("播放本地测试视频"),
-            g_vp.local_path, vp_strlen(g_vp.local_path),
-            EV_PLAY_LOCAL, 1u
-        };
-        rc = ctx->ui->action_row(tree, 21u, &act);
-    }
-    if (rc == CANOPUS_UI_OK) {
-        struct canopus_ui_action_row_props_v1 act = {
-            sizeof(act),
-            "重扫本地视频", vp_strlen("重扫本地视频"),
-            "检测 /data/video_demo.mp4 等", vp_strlen("检测 /data/video_demo.mp4 等"),
-            EV_RESCAN, 1u
-        };
-        rc = ctx->ui->action_row(tree, 22u, &act);
-    }
-    if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree); /* close section 2 */
+    if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree); /* close section 3 */
     if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree); /* close navigation_page */
 
     if (rc == CANOPUS_UI_OK) return ctx->ui->tree_commit(tree);
@@ -2745,8 +2892,7 @@ static int32_t ui_on_open(const struct canopus_context_v1 *ctx,
     g_vp.ctx = ctx;
     g_vp.ui_ctx = ui;
     g_vp.ui_open = 1;
-    /* Keep ui_on_open zero-VFS for instant, crash-safe Manager entry.
-     * Local video is probed on explicit EV_RESCAN / EV_PLAY_LOCAL. */
+    vp_scan_video_library();
     return render_ui(ctx, ui);
 }
 
@@ -2770,6 +2916,24 @@ static int vp_ui_debounced(const struct canopus_context_v1 *ctx)
     return 0;
 }
 
+static void vp_play_fullscreen_local(const char *path)
+{
+    struct vp_play_cfg cfg;
+    if (!path || !path[0]) return;
+    g_vp.ipc_has_caller = 0u;
+    cfg.x = 0;
+    cfg.y = 0;
+    cfg.w = VP_SCREEN_W;
+    cfg.h = VP_SCREEN_H;
+    cfg.hud_enabled = 1u;
+    cfg.loop_enabled = g_vp.default_loop;
+    cfg.volume_pct = g_vp.volume_pct;
+    cfg.touch_pass = 0u;
+    cfg.ttl_sec = 0u;
+    cfg.duration_sec = 0u;
+    (void)open_video_overlay(path, 0, &cfg);
+}
+
 static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
                            struct canopus_ui_context_v1 *ui,
                            const struct canopus_ui_event_v1 *event, void *user_data)
@@ -2784,6 +2948,14 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
         return CANOPUS_UI_OK;
     }
 
+    if (event->event_id >= EV_PLAY_ITEM_BASE &&
+        event->event_id < EV_PLAY_ITEM_BASE + VP_LIB_MAX) {
+        uint32_t idx = event->event_id - EV_PLAY_ITEM_BASE;
+        if (idx < g_vp.lib_count) {
+            vp_play_fullscreen_local(s_vp_lib[idx].path);
+        }
+        return render_ui(ctx, ui);
+    }
     if (event->event_id == EV_TOGGLE_IPC) {
         g_vp.ipc_enabled = g_vp.ipc_enabled ? 0u : 1u;
         if (g_vp.ipc_enabled) vp_ipc_start_timer();
@@ -2799,15 +2971,7 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
     if (event->event_id == EV_PLAY_LOCAL) {
         if (!g_vp.local_path) scan_local_test_file();
         if (g_vp.local_path) {
-            struct vp_play_cfg cfg;
-            cfg.x = 0; cfg.y = 0; cfg.w = VP_SCREEN_W; cfg.h = VP_SCREEN_H;
-            cfg.hud_enabled = 1u;
-            cfg.loop_enabled = g_vp.default_loop;
-            cfg.volume_pct = g_vp.volume_pct;
-            cfg.touch_pass = 0u;
-            cfg.ttl_sec = 0u;
-            cfg.duration_sec = 0u;
-            (void)open_video_overlay(g_vp.local_path, 0, &cfg);
+            vp_play_fullscreen_local(g_vp.local_path);
         }
         return render_ui(ctx, ui);
     }
@@ -2826,7 +2990,7 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
         return render_ui(ctx, ui);
     }
     if (event->event_id == EV_RESCAN) {
-        scan_local_test_file();
+        vp_scan_video_library();
         return render_ui(ctx, ui);
     }
     return CANOPUS_UI_ERR_ARGUMENT;
@@ -2848,8 +3012,8 @@ static int32_t ui_on_back(const struct canopus_context_v1 *ctx,
 
 static void ui_on_close(const struct canopus_context_v1 *ctx, void *user_data)
 {
-        vp_cancel_ui_cooldown();
-(void)ctx;
+    vp_cancel_ui_cooldown();
+    (void)ctx;
     (void)user_data;
     /* Do NOT close QuickApp-owned playback just because Manager UI closed;
      * only close if no QuickApp caller owns it. */
@@ -2862,7 +3026,7 @@ static void ui_on_close(const struct canopus_context_v1 *ctx, void *user_data)
 
 static const struct canopus_ui_entry_v1 s_ui_entry = {
     sizeof(struct canopus_ui_entry_v1),
-    "视频播放服务",
+    "视频播放器",
     ui_on_open,
     ui_on_event,
     ui_on_back,

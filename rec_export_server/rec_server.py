@@ -91,6 +91,7 @@ MUSIC_SYNC_CONTENT_TYPES = {
 }
 TRANSCODE_SOURCE_EXTS = {".flac", ".wav", ".ogg", ".m4a"}
 MAX_MUSIC_UPLOAD_BYTES = 128 * 1024 * 1024
+MAX_VIDEO_UPLOAD_BYTES = 256 * 1024 * 1024
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 PROXY_FWD_REQ_HEADERS = ("Range", "Referer", "User-Agent", "Cookie", "Accept")
 PROXY_FWD_RESP_HEADERS = (
@@ -215,6 +216,12 @@ def is_safe_opus_name(name: str) -> bool:
 
 def is_safe_video_name(name: str) -> bool:
     if not name or name.startswith(".") or "/" in name or "\\" in name or ".." in name:
+        return False
+    if any(ord(c) < 32 for c in name):
+        return False
+    if len(name.encode("utf-8")) > 94:
+        return False
+    if name.lower() in DISALLOWED_NAMES:
         return False
     return Path(name).suffix.lower() in VIDEO_CONTENT_TYPES
 
@@ -824,10 +831,99 @@ def make_handler(
             target.unlink()
             self._send_text(HTTPStatus.OK, f"OK DELETED {raw_name}\n")
 
+        def _save_video_file(self, raw_name: str, data: bytes) -> dict | None:
+            leaf = Path(raw_name.replace("\\", "/")).name.strip()
+            if not is_safe_video_name(leaf):
+                return None
+            resolved_video_dir.mkdir(parents=True, exist_ok=True)
+            dst = resolved_video_dir / leaf
+            tmp = resolved_video_dir / f".{leaf}.part"
+            tmp.write_bytes(data)
+            tmp.replace(dst)
+            return {
+                "name": dst.name,
+                "size": dst.stat().st_size,
+                "url": "/videos/" + quote(dst.name),
+            }
+
+        def _handle_video_upload(self) -> None:
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            try:
+                content_len = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_LENGTH\n")
+                return
+            if content_len <= 0 or content_len > MAX_VIDEO_UPLOAD_BYTES:
+                self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_LENGTH\n")
+                return
+            body = self.rfile.read(content_len)
+            if len(body) != content_len:
+                self._send_text(HTTPStatus.BAD_REQUEST, "ERR TRUNCATED\n")
+                return
+
+            ctype = (self.headers.get("Content-Type") or "").strip()
+            saved: list[dict] = []
+            rejected: list[str] = []
+
+            if ctype.lower().startswith("multipart/form-data"):
+                raw_msg = (
+                    f"Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
+                    + body
+                )
+                msg = BytesParser(policy=email_policy_default).parsebytes(raw_msg)
+                for part in msg.iter_parts():
+                    fname = part.get_filename()
+                    payload = part.get_payload(decode=True)
+                    if not fname or payload is None:
+                        continue
+                    info = self._save_video_file(fname, payload)
+                    if info is None:
+                        rejected.append(fname)
+                    else:
+                        saved.append(info)
+            else:
+                raw_name = unquote((qs.get("name", [""])[0] or "").strip())
+                if not raw_name:
+                    self._send_text(HTTPStatus.BAD_REQUEST, "ERR MISSING_NAME\n")
+                    return
+                info = self._save_video_file(raw_name, body)
+                if info is None:
+                    self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_VIDEO_NAME\n")
+                    return
+                saved.append(info)
+
+            if not saved:
+                self._send_text(HTTPStatus.BAD_REQUEST, "ERR NO_VALID_FILES\n")
+                return
+            resp = {"ok": True, "saved": saved, "rejected": rejected}
+            self._send_text(
+                HTTPStatus.OK,
+                json.dumps(resp, ensure_ascii=False) + "\n",
+                "application/json; charset=utf-8",
+            )
+
+        def _handle_video_delete(self) -> None:
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            raw_name = unquote((qs.get("name", [""])[0] or "").strip())
+            if not is_safe_video_name(raw_name):
+                self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_VIDEO_NAME\n")
+                return
+            target = resolved_video_dir / raw_name
+            if not target.is_file():
+                self._send_text(HTTPStatus.NOT_FOUND, "ERR NOT_FOUND\n")
+                return
+            target.unlink()
+            self._send_text(HTTPStatus.OK, f"OK DELETED {raw_name}\n")
+
         def do_PUT(self) -> None:
             path = self.path.split("?", 1)[0]
             if path == "/music/upload":
                 self._handle_music_upload()
+                return
+            if path == "/videos/upload":
+                self._handle_video_upload()
                 return
             self._handle_upload()
 
@@ -838,6 +934,12 @@ def make_handler(
                 return
             if path == "/music/delete":
                 self._handle_music_delete()
+                return
+            if path == "/videos/upload":
+                self._handle_video_upload()
+                return
+            if path == "/videos/delete":
+                self._handle_video_delete()
                 return
             self._handle_upload()
 
@@ -922,6 +1024,23 @@ def make_handler(
             if path.startswith("/music/"):
                 raw_name = unquote(path[len("/music/"):]).strip()
                 self._serve_music(raw_name, head_only=False)
+                return
+
+            if path == "/video.txt":
+                resolved_video_dir.mkdir(parents=True, exist_ok=True)
+                vids = sorted(
+                    [
+                        p for p in resolved_video_dir.iterdir()
+                        if p.is_file() and is_safe_video_name(p.name) and p.suffix.lower() != ".m3u8"
+                    ],
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )[:64]
+                lines = [
+                    f"{p.stat().st_size}\t{quote(p.name, safe='')}\t{p.name}\n"
+                    for p in vids
+                ]
+                self._send_text(HTTPStatus.OK, "".join(lines), "text/plain; charset=utf-8")
                 return
 
             if path == "/videos.json":
@@ -1170,8 +1289,14 @@ def make_handler(
   <h2>一、已接收录音（共 {len(files)} 条）</h2>
   <div class="sub">保存目录：{html.escape(str(out_dir))}</div>
   {empty_html}
-  <h2>二、明文高速视频源（共 {len(vids)} 个）</h2>
-  <div class="sub">视频目录：{html.escape(str(resolved_video_dir))} · 支持 Range 断点续传与零 TLS 边下边播</div>
+  <h2>二、视频同步与明文高速视频源 WatchVideos（共 {len(vids)} 个）</h2>
+  <div class="sub">视频目录：{html.escape(str(resolved_video_dir))} · 清单：<code>/video.txt</code> · 支持手表拉取到 <code>/data/video/</code> 与在线 Range 播</div>
+  <div class="dropzone" id="videoDrop">
+    <div>拖拽 <code>.mp4</code> / <code>.m4v</code> / <code>.mov</code> / <code>.ts</code> 视频到此，或点击选择上传</div>
+    <label class="btn" for="videoPicker">选择视频上传</label>
+    <input id="videoPicker" type="file" multiple accept=".mp4,.m4v,.mov,.ts,video/*" style="display:none">
+    <div id="videoStatus" style="margin-top:8px;font-size:13px;color:#38bdf8;min-height:18px;"></div>
+  </div>
   {empty_vid_html}
   <h2>三、已接收系统日志（共 {len(log_entries)} 个）</h2>
   <div class="sub">日志目录：{html.escape(str(resolved_log_dir))} · 按 crash / power / canopus 分类保存</div>
@@ -1223,6 +1348,30 @@ def make_handler(
       if (r.ok) location.reload();
     }});
   }});
+  const vdrop = document.getElementById('videoDrop');
+  const vpicker = document.getElementById('videoPicker');
+  const vstatus = document.getElementById('videoStatus');
+  async function uploadVideos(fileList) {{
+    if (!fileList || !fileList.length) return;
+    const fd = new FormData();
+    for (const f of fileList) fd.append('file', f, f.name);
+    vstatus.textContent = '正在上传 ' + fileList.length + ' 个视频...';
+    try {{
+      const r = await fetch('/videos/upload', {{ method: 'POST', body: fd }});
+      const txt = await r.text();
+      if (!r.ok) {{ vstatus.textContent = '上传失败: ' + txt; return; }}
+      vstatus.textContent = '上传成功，正在刷新...';
+      location.reload();
+    }} catch (e) {{
+      vstatus.textContent = '上传异常: ' + e;
+    }}
+  }}
+  if (vpicker) vpicker.addEventListener('change', () => uploadVideos(vpicker.files));
+  if (vdrop) {{
+    ['dragenter','dragover'].forEach(ev => vdrop.addEventListener(ev, e => {{ e.preventDefault(); vdrop.classList.add('drag'); }}));
+    ['dragleave','drop'].forEach(ev => vdrop.addEventListener(ev, e => {{ e.preventDefault(); vdrop.classList.remove('drag'); }}));
+    vdrop.addEventListener('drop', e => uploadVideos(e.dataTransfer && e.dataTransfer.files));
+  }}
 }})();
 </script>
 </body>

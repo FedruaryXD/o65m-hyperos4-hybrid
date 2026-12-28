@@ -34,7 +34,7 @@
 #include <stdint.h>
 
 #define REC_MODULE_ID        "rec_export"
-#define REC_MODULE_VERSION   "1.7.3"
+#define REC_MODULE_VERSION   "1.7.4"
 #define REC_FEEDBACK_URL     "https://canopus-store-o65m.pages.dev/api/feedback/upload"
 #define REC_FW_VERSION_PATH   "/quickapp/.fw_version"
 #define REC_FW_ROM_REV_PATH   "/quickapp/.rom_rev"
@@ -57,6 +57,7 @@
 #define REC_PROBE_TMP_PATH   "/data/canopus/rec_probe.tmp"
 #define REC_MUSIC_LIST_TMP   "/data/canopus/rec_music_list.tmp"
 #define REC_MUSIC_DIR_PATH   "/data/music"
+#define REC_VIDEO_DIR_PATH   "/data/video"
 #define REC_MUSIC_ENC_MAX    240u
 #define REC_DIR_PATH         "/data/app/recorder"
 #define LOG_CRASH_DIR        "/data/log"
@@ -144,6 +145,7 @@
 #define EV_CANCEL_PUSH       407u
 #define EV_OPEN_FEEDBACK     408u
 #define EV_PULL_MUSIC        409u
+#define EV_PULL_VIDEO        424u
 #define EV_FB_TOGGLE_CRASH   420u
 #define EV_FB_TOGGLE_POWER   421u
 #define EV_FB_TOGGLE_CANOPUS 422u
@@ -279,6 +281,7 @@ struct rec_state {
     uint8_t          fb_sel_mask;
     uint8_t          push_is_feedback;
     uint8_t          push_is_music;
+    uint8_t          push_is_video;
     char             fb_batch_id[24];
     char             fb_fw_ver[48];
     char             fb_core_ver[24];
@@ -634,6 +637,7 @@ static void rec_ensure_init(const struct canopus_context_v1 *ctx)
         g_rec.fb_sel_mask = REC_FB_MASK_CRASH | REC_FB_MASK_POWER | REC_FB_MASK_CANOPUS;
         g_rec.push_is_feedback = 0u;
     g_rec.push_is_music = 0u;
+    g_rec.push_is_video = 0u;
         g_rec.fb_batch_id[0] = '\0';
         g_rec.fb_fw_ver[0] = '\0';
         g_rec.fb_core_ver[0] = '\0';
@@ -1729,6 +1733,7 @@ static int rec_begin_push_single(const char *name, const char *override_url)
     rec_copy_str(g_rec.push_queue[0], REC_NAME_MAX, name);
     g_rec.push_is_feedback = 0u;
     g_rec.push_is_music = 0u;
+    g_rec.push_is_video = 0u;
     g_rec.push_total = 1u;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -1778,6 +1783,7 @@ static int rec_begin_push_all(const char *override_url)
 
     g_rec.push_is_feedback = 0u;
     g_rec.push_is_music = 0u;
+    g_rec.push_is_video = 0u;
     g_rec.push_total = count;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -1827,6 +1833,7 @@ static int rec_begin_push_logs(const char *override_url)
 
     g_rec.push_is_feedback = 0u;
     g_rec.push_is_music = 0u;
+    g_rec.push_is_video = 0u;
     g_rec.push_total = acc.count;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -2173,6 +2180,7 @@ static int rec_begin_push_feedback(uint8_t mask)
     rec_make_feedback_batch_id();
     g_rec.push_is_feedback = 1u;
     g_rec.push_is_music = 0u;
+    g_rec.push_is_video = 0u;
     g_rec.push_total = acc.count;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -2216,6 +2224,7 @@ static int rec_begin_push_failed(const char *override_url)
 
     g_rec.push_is_feedback = 0u;
     g_rec.push_is_music = 0u;
+    g_rec.push_is_video = 0u;
     g_rec.push_total = count;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -2240,7 +2249,7 @@ static void rec_start_next_music_dl(void)
 
         g_rec.curl_src_path[0] = '\0';
         pos = rec_append_str(g_rec.curl_src_path, 0u, (uint32_t)sizeof(g_rec.curl_src_path),
-                             REC_MUSIC_DIR_PATH "/");
+                             g_rec.push_is_video ? (REC_VIDEO_DIR_PATH "/") : (REC_MUSIC_DIR_PATH "/"));
         (void)rec_append_str(g_rec.curl_src_path, pos, (uint32_t)sizeof(g_rec.curl_src_path),
                              raw_name);
 
@@ -2255,7 +2264,7 @@ static void rec_start_next_music_dl(void)
         pos = rec_append_str(g_rec.curl_dst_url, 0u, (uint32_t)sizeof(g_rec.curl_dst_url),
                              g_rec.push_base_url);
         pos = rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
-                             "/music/");
+                             g_rec.push_is_video ? "/videos/" : "/music/");
         (void)rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
                              enc_name);
 
@@ -2266,7 +2275,7 @@ static void rec_start_next_music_dl(void)
         argv_dl[4] = (char *)(uintptr_t)"--connect-timeout";
         argv_dl[5] = (char *)(uintptr_t)"15";
         argv_dl[6] = (char *)(uintptr_t)"--max-time";
-        argv_dl[7] = (char *)(uintptr_t)"300";
+        argv_dl[7] = (char *)(uintptr_t)(g_rec.push_is_video ? "600" : "300");
         argv_dl[8] = (char *)(uintptr_t)"--limit-rate";
         argv_dl[9] = (char *)(uintptr_t)"120k";
         argv_dl[10] = (char *)(uintptr_t)"-o";
@@ -2293,7 +2302,7 @@ static void rec_start_next_music_dl(void)
     rec_stop_curl_timer();
 }
 
-static int rec_begin_pull_music(void)
+static int rec_begin_pull_media(uint8_t is_video)
 {
     static char *argv_list[12];
     uint32_t pos;
@@ -2312,10 +2321,11 @@ static int rec_begin_pull_music(void)
     pos = rec_append_str(g_rec.curl_dst_url, 0u, (uint32_t)sizeof(g_rec.curl_dst_url),
                          g_rec.push_base_url);
     (void)rec_append_str(g_rec.curl_dst_url, pos, (uint32_t)sizeof(g_rec.curl_dst_url),
-                         "/music.txt");
+                         is_video ? "/video.txt" : "/music.txt");
 
     g_rec.push_is_feedback = 0u;
     g_rec.push_is_music = 1u;
+    g_rec.push_is_video = is_video ? 1u : 0u;
     g_rec.push_total = 0u;
     g_rec.push_index = 0u;
     g_rec.push_ok = 0u;
@@ -2348,6 +2358,16 @@ static int rec_begin_pull_music(void)
     g_rec.push_state = REC_PUSH_RUNNING;
     rec_ensure_curl_timer();
     return 1;
+}
+
+static int rec_begin_pull_music(void)
+{
+    return rec_begin_pull_media(0u);
+}
+
+static int rec_begin_pull_video(void)
+{
+    return rec_begin_pull_media(1u);
 }
 
 /* ---- Background-safe GETM burst pump (zero BUSY deadlock) ---- */
@@ -3709,6 +3729,17 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
         rc = ctx->ui->action_row(tree, 24u, &act_music);
     }
     if (rc == CANOPUS_UI_OK) {
+        uint8_t can_pull_video = (g_rec.push_state != REC_PUSH_RUNNING) ? 1u : 0u;
+        struct canopus_ui_action_row_props_v1 act_video = {
+            sizeof(act_video),
+            "一键拉取手机/电脑视频", rec_strlen("一键拉取手机/电脑视频"),
+            "从网页端 WatchVideos 同步至 /data/video/",
+            rec_strlen("从网页端 WatchVideos 同步至 /data/video/"),
+            EV_PULL_VIDEO, can_pull_video
+        };
+        rc = ctx->ui->action_row(tree, 25u, &act_video);
+    }
+    if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_action_row_props_v1 act1 = {
             sizeof(act1),
             "一键高速导出全部录音", rec_strlen("一键高速导出全部录音"),
@@ -3820,6 +3851,8 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
     g_rec.ui_ctx = ui;
     if (event->event_id == EV_PULL_MUSIC) {
         (void)rec_begin_pull_music();
+    } else if (event->event_id == EV_PULL_VIDEO) {
+        (void)rec_begin_pull_video();
     } else if (event->event_id == EV_PUSH_ALL) {
         (void)rec_begin_push_all(0);
     } else if (event->event_id == EV_PUSH_LOGS) {

@@ -2,13 +2,13 @@ schema = 1
 
 [module]
 id = "rec_export"
-version = "1.7.3"
-version_code = 22
+version = "1.7.4"
+version_code = 23
 kind = "target"
 language = "c"
 lifecycle = "removable"
 canopus_abi = "2"
-description = "Stock voice recording & system log export, one-click BleNet feedback upload, and HTTP music sync for REDMI Watch 5 eSIM (o65m 3.110.078)"
+description = "Stock voice recording & system log export, one-click BleNet feedback upload, and HTTP music & video sync (/data/music & /data/video) for REDMI Watch 5 eSIM (o65m 3.110.078)"
 
 [build]
 sources = ["rec_export.c"]
