@@ -546,6 +546,21 @@ static inline int sleep_h4_parse_view_file(const uint8_t *buf, uint32_t len,
     return 0;
 }
 
+static inline uint16_t sleep_scale_permille_u32(uint32_t num, uint32_t den)
+{
+    uint32_t res;
+    if (den == 0u || num == 0u) return 0u;
+    if (num >= den) return 1000u;
+    if (den <= 4000000u) {
+        res = (num * 1000u) / den;
+    } else {
+        uint32_t nd = num >> 10;
+        uint32_t dd = den >> 10;
+        res = (dd > 0u) ? ((nd * 1000u) / dd) : 0u;
+    }
+    return (uint16_t)(res > 1000u ? 1000u : res);
+}
+
 static inline int sleep_h4_parse_stage_file(const uint8_t *buf, uint32_t len,
                                             struct sleep_h4_summary *out)
 {
@@ -601,8 +616,8 @@ static inline int sleep_h4_parse_stage_file(const uint8_t *buf, uint32_t len,
             uint16_t sp;
             uint16_t ep;
             if (st > 3u || e_ts <= s_ts || (e_ts - s_ts) > 86400u) continue;
-            sp = (uint16_t)(((uint64_t)(s_ts - t_min) * 1000u) / (uint64_t)span);
-            ep = (uint16_t)(((uint64_t)(e_ts - t_min) * 1000u) / (uint64_t)span);
+            sp = sleep_scale_permille_u32(s_ts - t_min, span);
+            ep = sleep_scale_permille_u32(e_ts - t_min, span);
             if (ep <= sp) ep = (uint16_t)(sp + 1u);
             if (ep > 1000u) ep = 1000u;
 

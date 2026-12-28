@@ -680,8 +680,6 @@ static void    *s_os4_timer = 0;
 static uint8_t  s_os4_frame = 0u;
 static uint8_t  s_os4_target_score = 0u;
 static void    *s_os4_seg_objs[OS4_HYP_MAX_SEG];
-static int16_t  s_os4_seg_x[OS4_HYP_MAX_SEG];
-static int16_t  s_os4_seg_y[OS4_HYP_MAX_SEG];
 static int16_t  s_os4_seg_w[OS4_HYP_MAX_SEG];
 static uint16_t s_os4_seg_sp[OS4_HYP_MAX_SEG];
 static uint8_t  s_os4_seg_cnt = 0u;
@@ -998,8 +996,6 @@ static void open_os4_anim_overlay(void)
                 OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(
                     bar, OS4_ALIGN_TOP_LEFT, x, os4_stage_y(sg->stage));
                 s_os4_seg_objs[s_os4_seg_cnt] = bar;
-                s_os4_seg_x[s_os4_seg_cnt] = (int16_t)x;
-                s_os4_seg_y[s_os4_seg_cnt] = os4_stage_y(sg->stage);
                 s_os4_seg_w[s_os4_seg_cnt] = (int16_t)w;
                 s_os4_seg_sp[s_os4_seg_cnt] = sg->start_permille;
                 s_os4_seg_cnt++;
@@ -1019,8 +1015,6 @@ static void open_os4_anim_overlay(void)
                 OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(
                     bar, OS4_ALIGN_TOP_LEFT, x, os4_stage_y(demo_st[i]));
                 s_os4_seg_objs[s_os4_seg_cnt] = bar;
-                s_os4_seg_x[s_os4_seg_cnt] = (int16_t)x;
-                s_os4_seg_y[s_os4_seg_cnt] = os4_stage_y(demo_st[i]);
                 s_os4_seg_w[s_os4_seg_cnt] = (int16_t)w;
                 s_os4_seg_sp[s_os4_seg_cnt] = demo_sp[i];
                 s_os4_seg_cnt++;
