@@ -50,7 +50,7 @@
 | Module | Version | Key Checks |
 | :--- | :--- | :--- |
 | **`o65m_core`** | `v1.5.0` | HyperOS 4 60 FPS Control Center animation pipeline & pre-rendered watchface blur, 26 Liquid Glass v2.1 tiles (`battery_around.bin` rim fix), Q12 frosted glass, Dynamic Pill rounded-corner clipping (no black ghost pill), NotifyBridge, firmware version label, and 6 h MASS GC. |
-| **`astrolink`** | `v0.1.3` | Rust module (`resident-after-activation`, ABI 2). Confirm activation succeeds BOTH while Canopus Store QuickApp is open (no `-1104`) and during early boot before QuickApp framework starts (no `-1101`); confirm BLE peer discovery and bidirectional LE CoC messaging work without eSIM drops. |
+| **`astrolink`** | `v0.1.5` | Rust module (`resident-after-activation`, ABI 2). Confirm activation succeeds BOTH while Canopus Store QuickApp is open (no `-1104`) and during early boot before QuickApp framework starts (no `-1101`); confirm BLE peer discovery and bidirectional LE CoC messaging work without eSIM drops. |
 | **`vib_player`** | `v1.1.0` | Rust local speaker music player (`mediad`). Verify local library scan, playlists, cover art, LRC lyrics, companion transfer, and speaker playback (VHAP-to-WAV + MP3/M4A/AAC/OGG/OPUS/WAV/FLAC（支持自动扫描 `/data` 音频文件）). |
 | **`audio_probe`** | `v1.0.0` | Direct `mediad` (`Music` / `InMedia1`) speaker probe. Verify 440 Hz 2 s WAV test tone plays cleanly, hard-float volume slider adjusts gain without distortion, pause/resume works, and exit fades out cleanly. |
 | **`video_player`** | `v2.1.9` | Hantro x170 H.264/AAC hardware playback & File IPC (`iptv_quickapp`), `probesize` network stream stability, clean `flush eos` teardown, and 600 ms replay cooldown. |
@@ -107,7 +107,7 @@ Run locally from the repository root (`python3` stdlib unless noted):
 - [ ] **Store v1.2.6 & eSIM OTA**: CN proxy loads manifest; `< 30%` battery gate blocks OTA; `>= 30%` stages with chunked SHA-256 & atomic rename.
 - [ ] **Store `disable`/`remove`/`mass_install`/`-28`**: Self-management, USTAR bundle install, and crash quarantine recovery all pass.
 - [ ] **Control Center & `o65m_core` v1.5.0**: 26 Liquid Glass v2.1 tiles (`battery_around.bin` rim clean), 60 FPS CC pull-down animation & pre-rendered watchface blur smooth, stock OS 3 widgets intact, zero black ghost pill on Super Island.
-- [ ] **`astrolink` v0.1.3**: Activates cleanly both with Store open (no `-1104`) and on early boot (no `-1101`); BLE discovery/LE CoC messaging stable.
+- [ ] **`astrolink` v0.1.5**: Activates cleanly both with Store open (no `-1104`) and on early boot (no `-1101`); BLE discovery/LE CoC messaging stable.
 - [ ] **`vib_player` v1.2.0 & `audio_probe` v1.0.0**: Speaker output, volume control, pause/resume, and clean fade-out verified.
 - [ ] **`pressure_h4` v1.1.0 / `breath_h4` v1.1.0 / `sleep_h4` v2.1.0**: All H4 health modules render cleanly; `sleep_hrv_v6_snapshot.jsonl` verified.
 - [ ] **Companion tools**: All tools execute without import/runtime errors (`preflight_o65m.py` exits `0`).
@@ -161,3 +161,11 @@ When filing an issue at [`https://canopus-store-o65m.pages.dev/feedback/`](https
    - Switch tracks or expand/collapse the Media Super Island: confirm rounded-corner frosted glass clips cleanly with zero residual black pill ghosting.
 3. **Optional Phase 1 OS 4 `.res` Widget Build Checks** (only when built with `--port-os4-widgets`):
    - Verify all 5 groups (`health`, `weather`, `media`, `sports`, `time`), RTL mirroring (Arabic/Hebrew), and light/dark OLED contrast.
+
+## Module regression checks on a watch (pending)
+
+- Open Core 1.5.23, enter 诊断与演示, go back, then refresh HRV. Repeat with honeycomb enabled and disabled.
+- Drag the launcher, switch apps, reopen it and disable honeycomb. Check icon positions and taps, including after scrolling.
+- Cancel an ephemeris update and tap again before it finishes stopping. Confirm a single download task and check the remaining validity after a failed update.
+- With Music 1.3.4 set a sleep timer, change tracks and stop manually. Start another song after the original deadline. Check that it keeps playing.
+- With Sleep 2.2.2 compare heart rate and oxygen for a day with multiple sleep segments on the summary and history screens.

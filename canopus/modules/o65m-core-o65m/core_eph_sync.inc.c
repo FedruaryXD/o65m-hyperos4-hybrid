@@ -12,7 +12,7 @@
  *       * /data/user/gps/elpo_GAL.arh  (Galileo: 72B header + 12*nsat*72 B)
  *   - Each file covers 12 x 6-hour segments = 72 hours (3 days).
  *   - Sensor driver opens these files on demand when GNSS starts; atomically
- *     replacing them via unlink + rename takes effect immediately without reboot.
+ *     replacing them via rename takes effect immediately without reboot.
  *
  * Design & Power Hygiene:
  *   - ZERO extra timers: piggybacks on o65m_core's shared 500 ms foreground timer.
@@ -73,14 +73,15 @@ enum {
 typedef struct {
     const char *api_slug;
     const char *dst_path;
+    const char *backup_path;
     const char *label;
     uint8_t     is_gr;
 } eph_target_t;
 
 static const eph_target_t s_eph_targets[3] = {
-    { "gps", "/data/user/gps/elpo_G&R.arh", "GPS+GLO", 1u },
-    { "bds", "/data/user/gps/elpo_BD.arh",  "北斗",    0u },
-    { "gal", "/data/user/gps/elpo_GAL.arh", "伽利略",  0u },
+    { "gps", "/data/user/gps/elpo_G&R.arh", "/data/user/gps/elpo_G&R.arh.bak", "GPS+GLO", 1u },
+    { "bds", "/data/user/gps/elpo_BD.arh", "/data/user/gps/elpo_BD.arh.bak",  "北斗",    0u },
+    { "gal", "/data/user/gps/elpo_GAL.arh", "/data/user/gps/elpo_GAL.arh.bak", "伽利略",  0u },
 };
 
 typedef struct {
@@ -335,6 +336,16 @@ static uint8_t eph_validate_file(const char *path, uint8_t is_gr, uint32_t cur_g
     return eph_validate_file_ex(path, is_gr, cur_gh, out_rem_h, (eph_val_diag_t *)0);
 }
 
+/* Distinguish a missing path (NuttX ENOENT) from storage failures. */
+static int eph_path_state(const char *path)
+{
+    int fd = ((fn_eph_open_t)(uintptr_t)EPH_FW_NUTTX_OPEN)(path, EPH_O_RDONLY, 0);
+    if (fd < 0) return gps_read_errno16() == 2 ? 0 : -1;
+    return canopus_fw_close(fd) == 0 ? 1 : -1;
+}
+
+#include "core_eph_commit.h"
+
 static void eph_scan_local_status(void)
 {
     uint32_t cur_gh = eph_now_gps_hour();
@@ -467,40 +478,7 @@ static void eph_sync_finish(uint8_t final_state)
     g_eph.is_auto_run = 0u;
 }
 
-static void eph_sync_start(uint8_t is_auto)
-{
-    if (g_eph.state == EPH_ST_RUNNING) return;
-    gps_diag_log_line("EPH_START", is_auto ? "auto=1" : "auto=0");
-    g_eph.is_auto_run = is_auto;
-    g_eph.cur_idx = 0u;
-    g_eph.using_fallback = 0u;
-    g_eph.ok_count = 0u;
-    g_eph.fail_count = 0u;
-    g_eph.cooldown_ticks = 0u;
-    g_eph.file_ticks = 0u;
-    g_eph.curl_pid = -1;
-
-    if (eph_launch_current_file() == 0) {
-        g_eph.state = EPH_ST_RUNNING;
-        if (!is_auto) {
-            (void)mvg_show_island("正在更新星历", "eSIM/BtNet 直连下载 (1/3)",
-                                  2400u, 0x38BDF8u, -1, 0u,
-                                  (o65m_mvg_pill_cb_t)0, (void *)0);
-        }
-    } else {
-        eph_sync_finish(EPH_ST_ERROR);
-    }
-}
-
-static void eph_sync_toggle(const struct canopus_context_v1 *ctx)
-{
-    (void)ctx;
-    if (g_eph.state == EPH_ST_RUNNING) {
-        g_eph.state = EPH_ST_CANCEL;
-        return;
-    }
-    eph_sync_start(0u);
-}
+#include "core_eph_control.inc.c"
 
 static void eph_sync_toggle_auto(void)
 {
@@ -567,6 +545,11 @@ static void eph_sync_subsys_activate(const struct canopus_context_v1 *ctx)
     g_eph.boot_ticks = 0u;
     g_eph.auto_check_ticks = 0u;
     g_eph.fail_cooldown_ticks = 0u;
+    for (unsigned i = 0; i < 3u; ++i) {
+        const eph_target_t *t = &s_eph_targets[i];
+        if (eph_recover(t->dst_path, t->backup_path) != 0)
+            gps_diag_log_line("EPH_RECOVER_FAILED", t->api_slug);
+    }
     eph_scan_local_status();
     eph_diag_dump_snapshot("activate");
 }
@@ -622,12 +605,8 @@ static void eph_sync_subsys_tick(const struct canopus_context_v1 *ctx)
                         vd.fsz = gps_diag_probe_size(EPH_TMP_PATH);
                     }
                     if (valid) {
-                        /* Try atomic overwrite rename first; only unlink+retry if FS rejects overwrite */
-                        rrc = canopus_fw_rename(EPH_TMP_PATH, s_eph_targets[g_eph.cur_idx].dst_path);
-                        if (rrc != 0) {
-                            (void)canopus_fw_unlink(s_eph_targets[g_eph.cur_idx].dst_path);
-                            rrc = canopus_fw_rename(EPH_TMP_PATH, s_eph_targets[g_eph.cur_idx].dst_path);
-                        }
+                        const eph_target_t *target = &s_eph_targets[g_eph.cur_idx];
+                        rrc = eph_publish(target->dst_path, target->backup_path);
                         if (rrc == 0) {
                             g_eph.ok_count++;
                         } else {
@@ -673,6 +652,8 @@ static void eph_sync_subsys_tick(const struct canopus_context_v1 *ctx)
                         g_eph.cooldown_ticks = 1u;
                     }
                 }
+            } else if (reaped < 0 && gps_read_errno16() == 10) { /* ECHILD */
+                eph_sync_finish(g_eph.state == EPH_ST_CANCEL ? EPH_ST_IDLE : EPH_ST_ERROR);
             } else {
                 g_eph.file_ticks++;
                 if (g_eph.file_ticks >= EPH_FILE_TIMEOUT_TICKS) {

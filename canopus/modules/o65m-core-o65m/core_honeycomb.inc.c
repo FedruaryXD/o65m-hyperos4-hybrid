@@ -120,7 +120,7 @@ static inline float hc_clampf(float x, float lo, float hi)
 static inline float hc_sqrtf(float x)
 {
     if (x <= 0.0f) return 0.0f;
-#if defined(__ARM_ARCH) && defined(__ARM_FP) && (__ARM_FP & 4)
+#if defined(__arm__) && defined(__ARM_FP) && (__ARM_FP & 4)
     float out;
     __asm__("vsqrt.f32 %0, %1" : "=t"(out) : "t"(x));
     return out;
@@ -155,11 +155,9 @@ typedef struct {
 } hc_item_t;
 
 typedef struct {
-    int32_t x1;
-    int32_t y1;
-    int32_t w;
-    int32_t h;
-    uint8_t valid;
+    void *child;
+    int32_t dx;
+    int32_t dy;
 } hc_orig_rect_t;
 
 typedef struct {
@@ -200,6 +198,7 @@ typedef struct {
     uint32_t       rearrange_count;
     uint32_t       cmd_poll_ticks;
     uint8_t        haptic_cb_enabled;
+    uintptr_t      generation;
     hc_orig_rect_t orig_rects[HC_MAX_ITEMS];
 } hc_state_t;
 
@@ -673,194 +672,7 @@ static void hc_dump_diag(const struct canopus_context_v1 *ctx, const char *reaso
     }
 }
 
-static void hc_stop_anim_timer(void)
-{
-    if (g_hc.anim_timer != (void *)0) {
-        CALL_FW(fn_lv_timer_del_t, FW_LV_TIMER_DEL)(g_hc.anim_timer);
-        g_hc.anim_timer = (void *)0;
-    }
-}
-
-static void hc_apply_layout_to_lsub(void *lsub)
-{
-    uint32_t n, i;
-    if (!fg_ptr_valid(lsub)) return;
-    n = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
-    if (n > HC_MAX_ITEMS) n = HC_MAX_ITEMS;
-    if (n != g_hc.item_count) {
-        hc_gen_hex_cluster(&g_hc, n);
-        hc_compute_layout(&g_hc);
-    }
-
-    for (i = 0u; i < n; i++) {
-        void *ch = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(lsub, (int32_t)i);
-        const hc_item_t *it = &g_hc.items[i];
-        int32_t dx, dy;
-        if (!fg_ptr_valid(ch)) continue;
-
-        if (!g_hc.orig_rects[i].valid) {
-            int32_t x1 = *(int32_t *)((uint8_t *)ch + 0x1cu);
-            int32_t y1 = *(int32_t *)((uint8_t *)ch + 0x20u);
-            int32_t x2 = *(int32_t *)((uint8_t *)ch + 0x24u);
-            int32_t y2 = *(int32_t *)((uint8_t *)ch + 0x28u);
-            g_hc.orig_rects[i].x1 = x1;
-            g_hc.orig_rects[i].y1 = y1;
-            g_hc.orig_rects[i].w  = x2 - x1 + 1;
-            g_hc.orig_rects[i].h  = y2 - y1 + 1;
-            g_hc.orig_rects[i].valid = 1u;
-        }
-
-        /* Verified LVGL API: lv_obj_align(ch, FG_ALIGN_CENTER, dx, dy) */
-        dx = hc_round_i32(it->cx - HC_CENTER_X);
-        dy = hc_round_i32(it->cy - HC_CENTER_Y);
-        CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(ch, FG_ALIGN_CENTER, dx, dy);
-
-        /* Verified LVGL API: opacity fade near outer corners */
-        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
-            ch, FG_STYLE_IMAGE_OPA, (uint32_t)it->opa, 0u);
-
-#if FW_LV_IMAGE_SET_SCALE != 0u
-        {
-            typedef void (*fn_img_scale_t)(void *obj, uint32_t scale);
-            uint32_t lv_scale = (uint32_t)hc_round_i32(it->scale * 256.0f);
-            CALL_FW(fn_img_scale_t, FW_LV_IMAGE_SET_SCALE)(ch, lv_scale);
-        }
-#elif FW_LV_OBJ_SET_STYLE_TRANSFORM_SCALE != 0u
-        {
-            typedef void (*fn_xform_scale_t)(void *obj, int32_t scale, uint32_t sel);
-            int32_t lv_scale = hc_round_i32(it->scale * 256.0f);
-            CALL_FW(fn_xform_scale_t, FW_LV_OBJ_SET_STYLE_TRANSFORM_SCALE)(ch, lv_scale, 0u);
-        }
-#endif
-    }
-    CALL_FW(fn_lv_obj_invalidate_t, FW_LV_OBJ_INVALIDATE)(lsub);
-    g_hc.rearrange_count++;
-}
-
-static void hc_restore_lsub_layout(void *lsub)
-{
-    uint32_t n, i;
-    if (!fg_ptr_valid(lsub)) return;
-    n = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
-    if (n > HC_MAX_ITEMS) n = HC_MAX_ITEMS;
-    for (i = 0u; i < n; i++) {
-        void *ch = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(lsub, (int32_t)i);
-        if (!fg_ptr_valid(ch)) continue;
-        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
-            ch, FG_STYLE_IMAGE_OPA, 255u, 0u);
-#if FW_LV_IMAGE_SET_SCALE != 0u
-        {
-            typedef void (*fn_img_scale_t)(void *obj, uint32_t scale);
-            CALL_FW(fn_img_scale_t, FW_LV_IMAGE_SET_SCALE)(ch, 256u);
-        }
-#endif
-        g_hc.orig_rects[i].valid = 0u;
-    }
-    CALL_FW(fn_lv_obj_invalidate_t, FW_LV_OBJ_INVALIDATE)(lsub);
-}
-
-static void hc_anim_timer_cb(void *timer)
-{
-    uint32_t now = fg_now_ms();
-    float dt = HC_FRAME_DT_DEFAULT;
-    int active;
-    (void)timer;
-
-    if (!g_hc.enabled || !g_hc.attached || !fg_ptr_valid(g_hc.attached_lsub)) {
-        hc_stop_anim_timer();
-        return;
-    }
-
-    if (g_hc.last_step_ms != 0u && now > g_hc.last_step_ms) {
-        dt = (float)(now - g_hc.last_step_ms) * 0.001f;
-    }
-    g_hc.last_step_ms = now;
-
-#if FW_LV_INDEV_ENCODER_GET_DIFF != 0u
-    {
-        typedef int32_t (*fn_enc_diff_t)(void);
-        int32_t d = CALL_FW(fn_enc_diff_t, FW_LV_INDEV_ENCODER_GET_DIFF)();
-        if (d != 0) hc_on_crown_delta(&g_hc, d);
-    }
-#endif
-
-    active = hc_step(&g_hc, dt);
-    hc_emit_haptic_tick(g_core.ctx);
-    hc_apply_layout_to_lsub(g_hc.attached_lsub);
-
-    if (!active) {
-        hc_stop_anim_timer();
-    }
-}
-
-static void hc_ensure_anim_timer(void)
-{
-    if (g_hc.anim_timer != (void *)0) return;
-    g_hc.last_step_ms = fg_now_ms();
-    g_hc.anim_timer = CALL_FW(fn_lv_timer_create_t, FW_LV_TIMER_CREATE)(
-        (void *)hc_anim_timer_cb, HC_ANIM_TIMER_MS, (void *)0);
-}
-
-static void hc_on_lsub_event(void *event)
-{
-    uint32_t code;
-    int32_t pt[2];
-    if (!event || !g_hc.enabled || !g_hc.attached) return;
-    code = CALL_FW(fn_lv_event_get_code_t, FW_LV_EVENT_GET_CODE)(event);
-    if (code == FG_EVENT_DELETE) {
-        hc_stop_anim_timer();
-        g_hc.attached = 0u;
-        g_hc.attached_lsub = (void *)0;
-        return;
-    }
-    if (code == FG_EVENT_SCROLL_BEGIN) {
-        pt[0] = (int32_t)HC_CENTER_X;
-        pt[1] = (int32_t)HC_CENTER_Y;
-        CALL_FW(fn_lv_indev_get_point_t, FW_LV_INDEV_GET_POINT)((void *)0, pt);
-        hc_on_drag_start(&g_hc, (float)pt[0], (float)pt[1]);
-        hc_ensure_anim_timer();
-    } else if (code == FG_EVENT_SCROLL) {
-        pt[0] = (int32_t)g_hc.drag_last_x;
-        pt[1] = (int32_t)g_hc.drag_last_y;
-        CALL_FW(fn_lv_indev_get_point_t, FW_LV_INDEV_GET_POINT)((void *)0, pt);
-        hc_on_drag_move(&g_hc, (float)pt[0], (float)pt[1]);
-        hc_ensure_anim_timer();
-    } else if (code == FG_EVENT_SCROLL_END) {
-        hc_on_drag_end(&g_hc, g_hc.drag_vel_x, g_hc.drag_vel_y);
-        hc_ensure_anim_timer();
-    }
-}
-
-static void hc_detach_lsub(void)
-{
-    hc_stop_anim_timer();
-    if (g_hc.attached && fg_ptr_valid(g_hc.attached_lsub)) {
-        CALL_FW(fn_lv_obj_remove_event_cb_t, FW_LV_OBJ_REMOVE_EVENT_CB)(
-            g_hc.attached_lsub, (void *)hc_on_lsub_event);
-        hc_restore_lsub_layout(g_hc.attached_lsub);
-    }
-    g_hc.attached = 0u;
-    g_hc.attached_lsub = (void *)0;
-}
-
-static void hc_attach_lsub(void *lsub)
-{
-    uint32_t n;
-    if (!fg_ptr_valid(lsub)) return;
-    if (g_hc.attached && g_hc.attached_lsub == lsub) return;
-    if (g_hc.attached) hc_detach_lsub();
-
-    n = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
-    if (n == 0u) return;
-    hc_engine_init(&g_hc, n);
-    hc_compute_layout(&g_hc);
-
-    g_hc.attached_lsub = lsub;
-    g_hc.attached = 1u;
-    CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
-        lsub, (void *)hc_on_lsub_event, FG_EVENT_ALL, (void *)0);
-    hc_apply_layout_to_lsub(lsub);
-}
+#include "core_honeycomb_lvgl.inc.c"
 
 static void hc_toggle_enabled(const struct canopus_context_v1 *ctx)
 {
