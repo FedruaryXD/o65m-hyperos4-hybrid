@@ -14,6 +14,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from egmi_res_tool import LV_IMAGE_FLAGS_COMPRESSED, bkdr1313, encode_lvgl_v9_i8  # noqa: E402
 from liquid_glass_control_center import (  # noqa: E402
+    CONTROL_CENTER_STATUS_ICON_ASSETS,
+    Q65_OPEN_GLYPH_RED,
     extract_glyph_mask,
     infer_tile_mode,
     parse_egmi_res,
@@ -22,6 +24,7 @@ from liquid_glass_control_center import (  # noqa: E402
     restyle_common_battery_mask,
     restyle_control_center_charge_icon,
     restyle_control_center_liquid_glass,
+    restyle_control_center_status_icons,
 )
 from port_q65_assets import decode_lvgl_v9_i8_body, decode_lvgl_v9_i8_to_pil  # noqa: E402
 
@@ -190,16 +193,48 @@ class LiquidGlassControlCenterTests(unittest.TestCase):
             0,
         )
 
+        # Verify all 6 blue 4G / cellular signal status icons stage with matching headers
+        st_icons = restyle_control_center_status_icons(cc_entries)
+        self.assertEqual(set(st_icons.keys()), set(CONTROL_CENTER_STATUS_ICON_ASSETS.keys()))
+        im_4g = decode_lvgl_v9_i8_to_pil(st_icons[0x9BD32B8B]).convert("RGBA")
+        opaque_4g = [p[:3] for p in im_4g.get_flattened_data() if p[3] > 180]
+        self.assertTrue(len(opaque_4g) > 50)
+        self.assertIn((71, 136, 255), opaque_4g)
 
-    def test_q65_synthesized_glyphs_for_o65m_exclusive_tiles(self) -> None:
-        from PIL import Image, ImageDraw
+    def test_mute_open_uses_q65_red_glyph_on_ice_white(self) -> None:
+        h_mute = bkdr1313("mute_open.bin")
+        raw = encode_lvgl_v9_i8(_make_circle_tile((34, 34, 34, 255), (255, 255, 255, 255)), compress=False)
+        staged = restyle_control_center_liquid_glass({h_mute: raw})
+        self.assertIn(h_mute, staged)
+        im = decode_lvgl_v9_i8_to_pil(staged[h_mute]).convert("RGBA")
+        bg = im.getpixel((64, 16))
+        glyph = im.getpixel((64, 64))
+        self.assertGreaterEqual(bg[3], 250)
+        self.assertTrue(225 <= bg[0] <= 240 and 236 <= bg[2] <= 250)
+        self.assertGreaterEqual(glyph[0], int(Q65_OPEN_GLYPH_RED[0]) - 15)
+        self.assertLessEqual(glyph[1], int(Q65_OPEN_GLYPH_RED[1]) + 15)
+        self.assertLessEqual(glyph[2], int(Q65_OPEN_GLYPH_RED[2]) + 15)
 
-        # Dummy 128x128 stock circular tiles
-        dummy = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
-        d = ImageDraw.Draw(dummy)
+    def test_status_icons_skip_header_mismatch(self) -> None:
+        import struct
+
+        bad_hdr = struct.pack("<BBHHHHH", 0x19, 0x0A, 0x0008, 32, 32, 32, 0) + b"\x00" * 16
+        good_hdr = struct.pack("<BBHHHHH", 0x19, 0x0A, 0x0008, 48, 48, 48, 0) + b"\x00" * 16
+        entries = {0x9BD32B8B: bad_hdr}
+        self.assertEqual(restyle_control_center_status_icons(entries), {})
+        entries_ok = {0x9BD32B8B: good_hdr}
+        staged = restyle_control_center_status_icons(entries_ok)
+        self.assertIn(0x9BD32B8B, staged)
+
+    def test_native_air_and_network_glyphs_preserved_and_fusion_synthesized(self) -> None:
+        # Distinctive hollow center ring: preserved for air_mode_* and mobile_network_*,
+        # replaced by filled circle fusion glyph for interconnect_*.
+        ring = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+        d = ImageDraw.Draw(ring)
         d.ellipse((1, 1, 126, 126), fill=(32, 32, 32, 255))
-        d.rectangle((56, 56, 72, 72), fill=(255, 255, 255, 255))
-        raw = encode_lvgl_v9_i8(dummy, compress=True)
+        d.rectangle((38, 38, 90, 90), fill=(255, 255, 255, 255))
+        d.rectangle((56, 56, 72, 72), fill=(32, 32, 32, 255))  # hollow hole at (64, 64)
+        raw = encode_lvgl_v9_i8(ring, compress=True)
 
         names = [
             "air_mode_close.bin", "air_mode_open.bin", "air_mode_forbid.bin",
@@ -209,11 +244,20 @@ class LiquidGlassControlCenterTests(unittest.TestCase):
         entries = {bkdr1313(n): raw for n in names}
         staged = restyle_control_center_liquid_glass(entries)
         self.assertEqual(len(staged), len(names))
-        for n in ("air_mode_open.bin", "mobile_network_open.bin", "interconnect_open.bin"):
-            im = decode_lvgl_v9_i8_to_pil(staged[bkdr1313(n)])
+        for n in ("air_mode_open.bin", "mobile_network_open.bin"):
+            im = decode_lvgl_v9_i8_to_pil(staged[bkdr1313(n)]).convert("RGBA")
             bg = im.getpixel((64, 16))
+            hole = im.getpixel((64, 64))
+            bar = im.getpixel((45, 64))
             self.assertGreaterEqual(bg[3], 250)
             self.assertTrue(225 <= bg[0] <= 240 and 236 <= bg[2] <= 250)
+            # Native hollow center stays ice-white; stroke at (45, 64) is blue #4788FF
+            self.assertTrue(hole[0] >= 225 and hole[2] >= 236)
+            self.assertTrue(bar[2] >= 240 and bar[0] <= 90)
+        # interconnect_open uses synthesized fusion glyph (filled circle covers (64, 64) / (51, 53))
+        im_fus = decode_lvgl_v9_i8_to_pil(staged[bkdr1313("interconnect_open.bin")]).convert("RGBA")
+        fus_pt = im_fus.getpixel((51, 53))
+        self.assertTrue(fus_pt[2] >= 240 and fus_pt[0] <= 90)
 
 
 if __name__ == "__main__":

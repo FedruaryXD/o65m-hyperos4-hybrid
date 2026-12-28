@@ -1539,7 +1539,9 @@ def patch_egmi(
 
         cc_app_hash, cc_entries = parse_egmi_res(cc_rf.data)
         cc_changed = False
-        cc_staged = port_control_center_os4_tiles(q_files, cc_entries, grasslte_air=grasslte_air)
+        # Keep o65m's native classic straight-wing `air_mode_*` / `air_mode_conn.bin`
+        # icons (matching the eSIM HyperOS 4 pack) rather than grasslte's swept-back jet.
+        cc_staged = port_control_center_os4_tiles(q_files, cc_entries, grasslte_air=None)
         if cc_staged:
             payload_delta += sum(len(v) - len(cc_entries[k]) for k, v in cc_staged.items())
             cc_entries.update(cc_staged)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import struct
 import sys
 from pathlib import Path
 from typing import Dict, Optional, Tuple
@@ -235,92 +236,29 @@ def _mask_from_ss4(draw_fn) -> list[list[float]]:
     return [[px[x, y] / 255.0 for x in range(128)] for y in range(128)]
 
 
-def _draw_rounded_poly(draw, pts, radius: float, fill: int = 255) -> None:
-    draw.polygon(pts, fill=fill)
-    if radius > 0.0:
-        w = max(1, int(round(radius * 2.0)))
-        n = len(pts)
-        for i in range(n):
-            x1, y1 = pts[i]
-            x2, y2 = pts[(i + 1) % n]
-            draw.line([(x1, y1), (x2, y2)], fill=fill, width=w)
-            draw.ellipse((x1 - radius, y1 - radius, x1 + radius, y1 + radius), fill=fill)
-
-
-def _draw_q65_air_mode_glyph(draw, s: int) -> None:
-    """Q65 HyperOS 4 rounded chunky airplane silhouette (for o65m air_mode_*)."""
-    cx, cy = 64.0 * s, 64.0 * s
-    fw = 5.3 * s
-    draw.rounded_rectangle([cx - fw, cy - 28.0 * s, cx + fw, cy + 25.0 * s], radius=fw, fill=255)
-    lw = [
-        (cx - 2.0 * s, cy - 10.0 * s),
-        (cx - 28.0 * s, cy + 4.5 * s),
-        (cx - 28.0 * s, cy + 10.2 * s),
-        (cx - 2.0 * s, cy + 3.2 * s),
-    ]
-    rw = [
-        (cx + 2.0 * s, cy - 10.0 * s),
-        (cx + 28.0 * s, cy + 4.5 * s),
-        (cx + 28.0 * s, cy + 10.2 * s),
-        (cx + 2.0 * s, cy + 3.2 * s),
-    ]
-    _draw_rounded_poly(draw, lw, 2.7 * s, 255)
-    _draw_rounded_poly(draw, rw, 2.7 * s, 255)
-    lt = [
-        (cx - 2.0 * s, cy + 16.5 * s),
-        (cx - 13.0 * s, cy + 22.5 * s),
-        (cx - 13.0 * s, cy + 26.0 * s),
-        (cx - 2.0 * s, cy + 23.2 * s),
-    ]
-    rt = [
-        (cx + 2.0 * s, cy + 16.5 * s),
-        (cx + 13.0 * s, cy + 22.5 * s),
-        (cx + 13.0 * s, cy + 26.0 * s),
-        (cx + 2.0 * s, cy + 23.2 * s),
-    ]
-    _draw_rounded_poly(draw, lt, 2.1 * s, 255)
-    _draw_rounded_poly(draw, rt, 2.1 * s, 255)
-
-
-def _draw_q65_mobile_network_glyph(draw, s: int) -> None:
-    """Q65 HyperOS 4 chunky rounded bidirectional cellular data arrows (for o65m eSIM data)."""
-    cx, cy = 64.0 * s, 64.0 * s
-    sw = 4.4 * s
-    wing_w = int(round(8.2 * s))
-    r_cap = 4.1 * s
-
-    # Left arrow (down)
-    lx = cx - 14.5 * s
-    draw.rounded_rectangle([lx - sw, cy - 25.5 * s, lx + sw, cy + 20.5 * s], radius=sw, fill=255)
-    draw.line([(lx, cy + 22.5 * s), (lx - 11.5 * s, cy + 11.0 * s)], fill=255, width=wing_w)
-    draw.line([(lx, cy + 22.5 * s), (lx + 10.0 * s, cy + 12.5 * s)], fill=255, width=wing_w)
-    for px_, py_ in [(lx, cy + 22.5 * s), (lx - 11.5 * s, cy + 11.0 * s), (lx + 10.0 * s, cy + 12.5 * s)]:
-        draw.ellipse((px_ - r_cap, py_ - r_cap, px_ + r_cap, py_ + r_cap), fill=255)
-
-    # Right arrow (up)
-    rx = cx + 14.5 * s
-    draw.rounded_rectangle([rx - sw, cy - 20.5 * s, rx + sw, cy + 25.5 * s], radius=sw, fill=255)
-    draw.line([(rx, cy - 22.5 * s), (rx + 11.5 * s, cy - 11.0 * s)], fill=255, width=wing_w)
-    draw.line([(rx, cy - 22.5 * s), (rx - 10.0 * s, cy - 12.5 * s)], fill=255, width=wing_w)
-    for px_, py_ in [(rx, cy - 22.5 * s), (rx + 11.5 * s, cy - 11.0 * s), (rx - 10.0 * s, cy - 12.5 * s)]:
-        draw.ellipse((px_ - r_cap, py_ - r_cap, px_ + r_cap, py_ + r_cap), fill=255)
-
-
 def _draw_q65_fusion_glyph(draw, s: int) -> None:
     """Q65 HyperOS 4 3-circle HyperConnect / Fusion glyph (matching q65 icon/fusion.bin)."""
     for x, y, r in ((51.5, 53.5, 16.5), (82.5, 59.5, 11.5), (67.5, 81.5, 9.5)):
         draw.ellipse(((x - r) * s, (y - r) * s, (x + r) * s, (y + r) * s), fill=255)
 
 
+# Only keep Q65 synthesized geometry for HyperConnect / Fusion.
+# `air_mode_*` and `mobile_network_*` preserve the native eSIM HyperOS 4 glyphs
+# (classic straight-wing airplane & bidirectional arrows) styled via Liquid Glass.
 Q65_SYNTHESIZED_GLYPHS = {
-    bkdr1313("air_mode_close.bin"): _draw_q65_air_mode_glyph,
-    bkdr1313("air_mode_open.bin"): _draw_q65_air_mode_glyph,
-    bkdr1313("air_mode_forbid.bin"): _draw_q65_air_mode_glyph,
-    bkdr1313("mobile_network_close.bin"): _draw_q65_mobile_network_glyph,
-    bkdr1313("mobile_network_open.bin"): _draw_q65_mobile_network_glyph,
-    bkdr1313("mobile_network_forbid.bin"): _draw_q65_mobile_network_glyph,
     bkdr1313("interconnect_close.bin"): _draw_q65_fusion_glyph,
     bkdr1313("interconnect_open.bin"): _draw_q65_fusion_glyph,
+}
+
+# Verified blue 4G (I8 RLE) & 5 blue cellular signal bar (I4 RLE) status-bar
+# icons extracted from the eSIM HyperOS 4 `control_center.res` partition.
+CONTROL_CENTER_STATUS_ICON_ASSETS: Dict[int, str] = {
+    0x9BD32B8B: "bar_4g_blue_9bd32b8b.bin",
+    0x5D271F87: "signal_4_5d271f87.bin",
+    0x60077306: "signal_3_60077306.bin",
+    0x62E7C685: "signal_2_62e7c685.bin",
+    0x65C81A04: "signal_1_65c81a04.bin",
+    0xC60FC7D3: "signal_0_c60fc7d3.bin",
 }
 
 
@@ -469,6 +407,35 @@ def restyle_control_center_charge_icon(entries: Dict[int, bytes]) -> Dict[int, b
     return {h_chg: encode_lvgl_v9_i8(out, compress=compressed)}
 
 
+def restyle_control_center_status_icons(
+    entries: Dict[int, bytes],
+    assets_dir: Optional[Path] = None,
+) -> Dict[int, bytes]:
+    """Replace Control Center blue 4G and 5 cellular signal bar icons from repo assets.
+
+    Strictly verifies the 12-byte LVGL v9 image header (`magic, cf, flags, w, h, stride`)
+    matches the existing `control_center.res` entry before staging.
+    """
+    base_dir = assets_dir if assets_dir is not None else (
+        SCRIPT_DIR.parent / "assets" / "h4_reusable" / "control_center"
+    )
+    staged: Dict[int, bytes] = {}
+    for entry_hash, filename in CONTROL_CENTER_STATUS_ICON_ASSETS.items():
+        existing = entries.get(entry_hash)
+        if existing is None or len(existing) < 12:
+            continue
+        asset_path = base_dir / filename
+        if not asset_path.is_file():
+            continue
+        asset_bytes = asset_path.read_bytes()
+        if len(asset_bytes) < 12:
+            continue
+        if struct.unpack_from("<BBHHHH", asset_bytes, 0) != struct.unpack_from("<BBHHHH", existing, 0):
+            continue
+        staged[entry_hash] = asset_bytes
+    return staged
+
+
 def restyle_control_center_liquid_glass(entries: Dict[int, bytes]) -> Dict[int, bytes]:
     """Convert all 128x128 circular Control Center tiles in `entries` to Liquid Glass I8.
 
@@ -495,6 +462,7 @@ def restyle_control_center_liquid_glass(entries: Dict[int, bytes]) -> Dict[int, 
             raise ValueError(f"Invalid Liquid Glass Control Center tile 0x{entry_hash:08x}")
         staged[entry_hash] = new_payload
     staged.update(restyle_control_center_charge_icon(entries))
+    staged.update(restyle_control_center_status_icons(entries))
     return staged
 
 
