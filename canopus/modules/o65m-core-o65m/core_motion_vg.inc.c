@@ -3519,7 +3519,10 @@ static void mvg_on_close_tap(void *event)
 {
     if (CALL_FW(fn_lv_event_get_code_t, FW_LV_EVENT_GET_CODE)(event) == MVG_EVENT_CLICKED) {
         mvg_close_demo();
-        if (g_mvg.ui_open && g_mvg.ui_ctx) (void)core_render_ui(g_mvg.ctx, g_mvg.ui_ctx);
+        if (g_core.ui_open && g_core.ui_ctx && fg_ptr_valid(g_core.ui_scr) &&
+            CALL_FW(fn_lv_screen_active_t, FW_LV_SCREEN_ACTIVE)((void *)0) == g_core.ui_scr) {
+            (void)core_render_ui(g_core.ctx, g_core.ui_ctx);
+        }
     }
 }
 

@@ -203,6 +203,7 @@
 #define FG_CHARGE_W                    16u
 #define FG_CHARGE_H                    20u
 #define FG_CHARGE_BYTES                (FG_CHARGE_W * FG_CHARGE_H * 4u)
+#define FG_FLAG_HIDDEN                 (1u << 0)
 #define FG_FLAG_CLICKABLE              (1u << 1)
 #define FG_FLAG_SCROLLABLE             (1u << 4)
 #define FG_EVENT_ALL                   0u
@@ -421,6 +422,11 @@ typedef struct {
     uint32_t                         launcher_bg_styled_cnt;
     void                            *launcher_bg_img;
     void                            *launcher_scr;
+    void                            *launcher_lroot_hooked;
+    void                            *launcher_labels_app_list;
+    uint32_t                         launcher_labels_styled_cnt;
+    uint8_t                          launcher_bg_on_home;
+    uint8_t                          _pad_ln2[3];
 
     uint32_t                         notify_blur_enabled;
     uint8_t                          notify_bg_in_delete;
@@ -2087,23 +2093,28 @@ static void fg_clear_ancestor_chain(void *obj, void *stop_root)
     }
 }
 
-static void fg_apply_card_glass_style(void *obj)
+static void fg_apply_card_glass_style(void *obj, uint32_t radius)
 {
     CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
         obj, FG_STYLE_BG_COLOR, 0xFFFFFFu, 0u);
     CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
-        obj, FG_STYLE_BG_OPA, 38u, 0u);
+        obj, FG_STYLE_BG_OPA, 36u, 0u);
     CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
         obj, FG_STYLE_BORDER_WIDTH, 1u, 0u);
     CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
         obj, FG_STYLE_BORDER_COLOR, 0xFFFFFFu, 0u);
     CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
-        obj, FG_STYLE_BORDER_OPA, 80u, 0u);
+        obj, FG_STYLE_BORDER_OPA, 72u, 0u);
+    if (radius > 0u) {
+        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+            obj, FG_STYLE_RADIUS, radius, 0u);
+    }
 }
 
 static void fg_style_list_cards_rec(void *root, void *skip_img,
                                     int32_t min_w, int32_t max_w,
                                     int32_t min_h, int32_t max_h,
+                                    uint32_t radius,
                                     uint32_t depth)
 {
     uint32_t cnt, i;
@@ -2121,9 +2132,46 @@ static void fg_style_list_cards_rec(void *root, void *skip_img,
         w = x2 - x1 + 1;
         h = y2 - y1 + 1;
         if (w >= min_w && w <= max_w && h >= min_h && h <= max_h) {
-            fg_apply_card_glass_style(ch);
+            fg_apply_card_glass_style(ch, radius);
         } else if (depth < 2u && w >= 400 && h >= 320) {
-            fg_style_list_cards_rec(ch, skip_img, min_w, max_w, min_h, max_h, depth + 1u);
+            fg_style_list_cards_rec(ch, skip_img, min_w, max_w, min_h, max_h, radius, depth + 1u);
+        }
+    }
+}
+
+static void fg_style_notify_cards(void *notify_list, void *skip_img)
+{
+    uint32_t cnt, i;
+    if (!fg_ptr_valid(notify_list)) return;
+    cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(notify_list);
+    if (cnt > 24u) cnt = 24u;
+    for (i = 0u; i < cnt; i++) {
+        void *outer = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(notify_list, (int32_t)i);
+        void *inner;
+        uint32_t ocnt, icnt;
+        int32_t x1, y1, x2, y2, w, h;
+        if (!fg_ptr_valid(outer) || outer == skip_img) continue;
+        /* Keep outer list-item wrapper fully transparent and borderless */
+        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+            outer, FG_STYLE_BG_OPA, 0u, 0u);
+        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+            outer, FG_STYLE_BORDER_WIDTH, 0u, 0u);
+        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+            outer, FG_STYLE_BORDER_OPA, 0u, 0u);
+        ocnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(outer);
+        if (ocnt == 0u) continue;
+        inner = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(outer, 0);
+        if (!fg_ptr_valid(inner) || inner == skip_img) continue;
+        x1 = *(const int32_t *)((const uint8_t *)inner + 0x1cu);
+        y1 = *(const int32_t *)((const uint8_t *)inner + 0x20u);
+        x2 = *(const int32_t *)((const uint8_t *)inner + 0x24u);
+        y2 = *(const int32_t *)((const uint8_t *)inner + 0x28u);
+        w = x2 - x1 + 1;
+        h = y2 - y1 + 1;
+        icnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(inner);
+        /* Match real notification cards (skip "清除全部" header and "共 N 条新消息" footer) */
+        if (w >= 340 && w <= 424 && h >= 84 && h <= 380 && icnt >= 2u) {
+            fg_apply_card_glass_style(inner, 36u);
         }
     }
 }
@@ -2256,24 +2304,130 @@ static void fg_wg_bg_detach_all(void)
     g_fg.wg_bg_in_delete = 0u;
 }
 
+static int32_t fg_obj_find_child_index(void *parent, void *target)
+{
+    uint32_t cnt, i;
+    if (!fg_ptr_valid(parent) || !target) return -1;
+    cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(parent);
+    if (cnt > 32u) cnt = 32u;
+    for (i = 0u; i < cnt; i++) {
+        if (CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(parent, (int32_t)i) == target) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+static void fg_launcher_fix_grid_labels(void *lroot, int hide_snapshots)
+{
+    void *app_list;
+    uint32_t cnt, i, matched = 0u;
+
+    if (!fg_ptr_valid(lroot)) return;
+    if (CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lroot) == 0u) return;
+    app_list = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(lroot, 0);
+    if (!fg_ptr_valid(app_list) || app_list == g_fg.launcher_bg_img) return;
+
+    cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(app_list);
+    if (cnt > 64u) cnt = 64u;
+    for (i = 0u; i < cnt; i++) {
+        void *icon = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(app_list, (int32_t)i);
+        void *ch0, *ch1;
+        int32_t x0_1, x0_2, w0, x1_1, y1_1, x1_2, y1_2, w1, h1;
+        if (!fg_ptr_valid(icon)) continue;
+        if (CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(icon) < 2u) continue;
+        ch0 = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(icon, 0);
+        ch1 = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(icon, 1);
+        if (!fg_ptr_valid(ch0) || !fg_ptr_valid(ch1)) continue;
+        x0_1 = *(const int32_t *)((const uint8_t *)ch0 + 0x1cu);
+        x0_2 = *(const int32_t *)((const uint8_t *)ch0 + 0x24u);
+        w0   = x0_2 - x0_1 + 1;
+        x1_1 = *(const int32_t *)((const uint8_t *)ch1 + 0x1cu);
+        y1_1 = *(const int32_t *)((const uint8_t *)ch1 + 0x20u);
+        x1_2 = *(const int32_t *)((const uint8_t *)ch1 + 0x24u);
+        y1_2 = *(const int32_t *)((const uint8_t *)ch1 + 0x28u);
+        w1   = x1_2 - x1_1 + 1;
+        h1   = y1_2 - y1_1 + 1;
+        /* Only 4-col grid items have 104px label + 104x(2*line_h+3) opaque RGB565 snapshot */
+        if (w0 < 80 || w0 > 128 || w1 < 80 || w1 > 128 || h1 < 14 || h1 > 100) continue;
+        matched++;
+        if (hide_snapshots) {
+            void *ud0 = *(void * const *)((const uint8_t *)ch0 + 0x18u);
+            CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(ch0, FG_FLAG_HIDDEN);
+            CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                ch0, FG_STYLE_BG_OPA, 0u, 0u);
+            if (fg_ptr_valid(ud0)) {
+                /* Clear skip_draw flag checked by launcher_child_cb_609f3c84 */
+                ((uint8_t *)ud0)[0x12u] = 0u;
+            }
+            CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_ADD_FLAG)(ch1, FG_FLAG_HIDDEN);
+        } else {
+            CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(ch1, FG_FLAG_HIDDEN);
+        }
+    }
+    if (hide_snapshots) {
+        if (matched > 0u) {
+            g_fg.launcher_labels_app_list   = app_list;
+            g_fg.launcher_labels_styled_cnt = cnt;
+            CALL_FW(fn_lv_obj_invalidate_t, FW_LV_OBJ_INVALIDATE)(app_list);
+        }
+    } else {
+        g_fg.launcher_labels_app_list   = (void *)0;
+        g_fg.launcher_labels_styled_cnt = 0u;
+    }
+}
+
 static void fg_on_launcher_bg_delete(void *event)
 {
     (void)event;
     if (g_fg.launcher_bg_in_delete) return;
-    g_fg.launcher_bg_img = (void *)0;
-    g_fg.launcher_scr    = (void *)0;
+    g_fg.launcher_bg_img     = (void *)0;
+    g_fg.launcher_scr        = (void *)0;
+    g_fg.launcher_bg_on_home = 0u;
+}
+
+static void fg_launcher_bg_detach(void);
+
+static void fg_on_launcher_lroot_delete(void *event)
+{
+    (void)event;
+    if (g_fg.launcher_bg_in_delete) return;
+    g_fg.launcher_lroot_hooked      = (void *)0;
+    g_fg.launcher_labels_app_list   = (void *)0;
+    g_fg.launcher_labels_styled_cnt = 0u;
+    fg_launcher_bg_detach();
 }
 
 static void fg_launcher_bg_detach(void)
 {
-    if (g_fg.launcher_bg_img && !g_fg.launcher_bg_in_delete) {
-        void *img = g_fg.launcher_bg_img;
-        g_fg.launcher_bg_in_delete = 1u;
-        g_fg.launcher_bg_img       = (void *)0;
-        g_fg.launcher_scr          = (void *)0;
-        CALL_FW(fn_lv_obj_delete_t, FW_LV_OBJ_DELETE)(img);
-        g_fg.launcher_bg_in_delete = 0u;
+    if (g_fg.launcher_bg_in_delete) return;
+    g_fg.launcher_bg_in_delete = 1u;
+
+    if (fg_ptr_valid(g_fg.launcher_lroot_hooked)) {
+        void *lroot_now = *(void * volatile *)(uintptr_t)FW_LAUNCHER_ROOT_PTR;
+        void *hooked    = g_fg.launcher_lroot_hooked;
+        g_fg.launcher_lroot_hooked = (void *)0;
+        if (hooked == lroot_now) {
+            fg_launcher_fix_grid_labels(hooked, 0);
+        }
+        (void)CALL_FW(fn_lv_obj_remove_event_cb_t, FW_LV_OBJ_REMOVE_EVENT_CB)(
+            hooked, (void *)fg_on_launcher_lroot_delete);
     }
+
+    if (g_fg.launcher_bg_img) {
+        void *img = g_fg.launcher_bg_img;
+        g_fg.launcher_bg_img = (void *)0;
+        g_fg.launcher_scr    = (void *)0;
+        CALL_FW(fn_lv_obj_delete_t, FW_LV_OBJ_DELETE)(img);
+    } else {
+        g_fg.launcher_scr = (void *)0;
+    }
+
+    g_fg.launcher_bg_on_home        = 0u;
+    g_fg.launcher_bg_styled_cnt     = 0u;
+    g_fg.launcher_labels_app_list   = (void *)0;
+    g_fg.launcher_labels_styled_cnt = 0u;
+    g_fg.launcher_bg_in_delete      = 0u;
 }
 
 static void fg_wg_bg_sync_tiles(void *home_scr)
@@ -2294,7 +2448,7 @@ static void fg_wg_bg_sync_tiles(void *home_scr)
         if (cnt != g_fg.wg_bg_styled_cnt) {
             fg_make_fullscreen_wrappers_transparent(wg_page, g_fg.wg_bg_img[0]);
             if (g_fg.wg_card_blur_enabled) {
-                fg_style_list_cards_rec(wg_page, g_fg.wg_bg_img[0], 360, 428, 90, 280, 0u);
+                fg_style_list_cards_rec(wg_page, g_fg.wg_bg_img[0], 360, 428, 90, 280, 40u, 0u);
             }
             g_fg.wg_bg_styled_cnt = cnt;
         }
@@ -2309,83 +2463,179 @@ static void fg_wg_bg_sync_tiles(void *home_scr)
             g_fg.wg_bg_parent[0]  = wg_page;
             fg_make_fullscreen_wrappers_transparent(wg_page, img);
             if (g_fg.wg_card_blur_enabled) {
-                fg_style_list_cards_rec(wg_page, img, 360, 428, 90, 280, 0u);
+                fg_style_list_cards_rec(wg_page, img, 360, 428, 90, 280, 40u, 0u);
             }
             g_fg.wg_bg_styled_cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(wg_page);
         }
     }
 }
 
-static void fg_launcher_bg_sync(void *home_scr, void *target_root)
+static void fg_launcher_bg_sync(void *home_scr, void *act_scr)
 {
     void *lroot;
     void *lsub;
-    void *lroot_scr = (void *)0;
-    int is_launcher = 0;
-    int lroot_in_target = 0;
-    uint32_t now;
+    void *lroot_scr;
+    void *lparent;
+    void *wg_page;
+    void *nt_page;
+    void *cc_page;
+    void *bg_parent = (void *)0;
+    void *app_list = (void *)0;
+    uint8_t on_home = 0u;
+    int32_t lx1, ly1, lx2, ly2;
 
-    if (!g_fg.launcher_blur_enabled || !g_fg.cc_bg_valid) return;
-    if (!fg_ptr_valid(target_root) || target_root == home_scr) return;
+    if (!g_fg.launcher_blur_enabled || !g_fg.cc_bg_valid) {
+        if (g_fg.launcher_bg_img || g_fg.launcher_lroot_hooked) {
+            fg_launcher_bg_detach();
+        }
+        return;
+    }
 
     lroot = *(void * volatile *)(uintptr_t)FW_LAUNCHER_ROOT_PTR;
     lsub  = *(void * volatile *)(uintptr_t)FW_LAUNCHER_SUB_PTR;
-    if (fg_ptr_valid(lroot)) {
-        lroot_scr = CALL_FW(fn_lv_obj_get_screen_t, FW_LV_OBJ_GET_SCREEN)(lroot);
-        if (lroot == target_root || lroot_scr == target_root) {
-            is_launcher = 1;
-            lroot_in_target = 1;
+    if (!fg_ptr_valid(lroot) || !fg_ptr_valid(act_scr)) {
+        if (g_fg.launcher_bg_img || g_fg.launcher_lroot_hooked) {
+            fg_launcher_bg_detach();
         }
+        return;
     }
-    if (!is_launcher) {
-        if (!fg_ptr_valid(lroot_scr) || lroot_scr == target_root) {
-            now = fg_now_ms();
-            if (g_fg.launcher_seen_ms != 0u && (now - g_fg.launcher_seen_ms) < 2500u) {
-                is_launcher = 1;
-            }
+
+    lroot_scr = CALL_FW(fn_lv_obj_get_screen_t, FW_LV_OBJ_GET_SCREEN)(lroot);
+    if (lroot_scr != act_scr) {
+        if (g_fg.launcher_bg_img || g_fg.launcher_lroot_hooked) {
+            fg_launcher_bg_detach();
         }
+        return;
     }
-    if (!is_launcher) return;
+
+    lx1 = *(const int32_t *)((const uint8_t *)lroot + 0x1cu);
+    ly1 = *(const int32_t *)((const uint8_t *)lroot + 0x20u);
+    lx2 = *(const int32_t *)((const uint8_t *)lroot + 0x24u);
+    ly2 = *(const int32_t *)((const uint8_t *)lroot + 0x28u);
+    if (lx2 < 0 || lx1 >= (int32_t)FG_SCREEN_W ||
+        ly2 < 0 || ly1 >= (int32_t)FG_SCREEN_H) {
+        if (g_fg.launcher_bg_on_home && (g_fg.launcher_bg_img || g_fg.launcher_lroot_hooked)) {
+            fg_launcher_bg_detach();
+        }
+        return;
+    }
+
+    lparent = CALL_FW(fn_lv_obj_get_parent_t, FW_LV_OBJ_GET_PARENT)(lroot);
+    wg_page = *(void * volatile *)(uintptr_t)FW_CV_WIDGET_PAGE_PTR;
+    nt_page = *(void * volatile *)(uintptr_t)FW_CV_NOTIFY_PAGE_PTR;
+    cc_page = g_fg.cc_bg_parent;
+
+    /* HARD GUARD: NEVER attach launcher_bg_img inside lroot or lsub!
+     * launcher_page_on_destroy (0x609f6ba0) assumes lv_obj_get_child(lroot, 0)
+     * is MiWear's persistent lv_app_list_t and dereferences *(child0 + 0x5c). */
+    if (act_scr != home_scr && act_scr != lroot && act_scr != lsub) {
+        bg_parent = act_scr;
+        on_home   = 0u;
+    } else if (fg_ptr_valid(lparent) && lparent != lroot && lparent != lsub) {
+        if (lparent != home_scr && lparent != wg_page &&
+            lparent != nt_page && lparent != cc_page) {
+            bg_parent = lparent;
+            on_home   = 0u;
+        } else if (lparent == home_scr) {
+            if (fg_obj_find_child_index(home_scr, lroot) < 0) return;
+            bg_parent = home_scr;
+            on_home   = 1u;
+        } else {
+            return;
+        }
+    } else {
+        /* lroot is top-level screen with no safe parent wrapper: detach & refuse */
+        if (g_fg.launcher_bg_img || g_fg.launcher_lroot_hooked) {
+            fg_launcher_bg_detach();
+        }
+        return;
+    }
+
+    if (bg_parent == lroot || bg_parent == lsub) return;
 
     {
-        uint32_t cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(target_root);
         int need_style = 0;
-        if (target_root == g_fg.launcher_scr && fg_ptr_valid(g_fg.launcher_bg_img)) {
-            void *first = (cnt > 0u) ? CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(target_root, 0) : (void *)0;
-            if (first != g_fg.launcher_bg_img) {
-                CALL_FW(fn_lv_obj_move_to_index_t, FW_LV_OBJ_MOVE_TO_INDEX)(g_fg.launcher_bg_img, 0);
-                need_style = 1;
-            }
-            if (cnt != g_fg.launcher_bg_styled_cnt) {
-                need_style = 1;
-            }
-        } else {
+        uint32_t cnt;
+
+        if (g_fg.launcher_scr != bg_parent || !fg_ptr_valid(g_fg.launcher_bg_img)) {
             void *img;
             fg_launcher_bg_detach();
-            img = fg_create_shared_blur_img(target_root, fg_on_launcher_bg_delete, (void *)0);
+            img = fg_create_shared_blur_img(bg_parent, fg_on_launcher_bg_delete, (void *)0);
             if (!img) return;
-            g_fg.launcher_bg_img = img;
-            g_fg.launcher_scr    = target_root;
-            cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(target_root);
-            need_style = 1;
-        }
-        if (need_style) {
-            fg_make_fullscreen_wrappers_transparent(target_root, g_fg.launcher_bg_img);
-            if (lroot_in_target) {
-                fg_clear_ancestor_chain(lroot, target_root);
-                CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
-                    lroot, FG_STYLE_BG_OPA, 0u, 0u);
-            }
-            if (fg_ptr_valid(lsub)) {
-                void *lsub_scr = CALL_FW(fn_lv_obj_get_screen_t, FW_LV_OBJ_GET_SCREEN)(lsub);
-                if (lsub_scr == target_root || (lroot_in_target && lsub_scr == lroot_scr)) {
-                    fg_clear_ancestor_chain(lsub, target_root);
-                    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
-                        lsub, FG_STYLE_BG_OPA, 0u, 0u);
+            if (on_home) {
+                int32_t lidx = fg_obj_find_child_index(bg_parent, lroot);
+                if (lidx >= 0) {
+                    int32_t want = (lidx > 0) ? (lidx - 1) : 0;
+                    CALL_FW(fn_lv_obj_move_to_index_t, FW_LV_OBJ_MOVE_TO_INDEX)(img, want);
                 }
             }
-            CALL_FW(fn_lv_obj_invalidate_t, FW_LV_OBJ_INVALIDATE)(target_root);
+            g_fg.launcher_bg_img     = img;
+            g_fg.launcher_scr        = bg_parent;
+            g_fg.launcher_bg_on_home = on_home;
+            g_fg.launcher_lroot_hooked = lroot;
+            CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
+                lroot, (void *)fg_on_launcher_lroot_delete, FG_EVENT_DELETE, (void *)0);
+            need_style = 1;
+        } else {
+            if (on_home) {
+                int32_t lidx = fg_obj_find_child_index(bg_parent, lroot);
+                int32_t iidx = fg_obj_find_child_index(bg_parent, g_fg.launcher_bg_img);
+                if (lidx > 0 && iidx >= 0 && iidx != lidx - 1) {
+                    int32_t want = (iidx < lidx) ? (lidx - 1) : lidx;
+                    CALL_FW(fn_lv_obj_move_to_index_t, FW_LV_OBJ_MOVE_TO_INDEX)(
+                        g_fg.launcher_bg_img, want);
+                }
+            } else {
+                void *first = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(bg_parent, 0);
+                if (first != g_fg.launcher_bg_img) {
+                    CALL_FW(fn_lv_obj_move_to_index_t, FW_LV_OBJ_MOVE_TO_INDEX)(
+                        g_fg.launcher_bg_img, 0);
+                    need_style = 1;
+                }
+            }
+            if (g_fg.launcher_lroot_hooked != lroot) {
+                if (fg_ptr_valid(g_fg.launcher_lroot_hooked)) {
+                    (void)CALL_FW(fn_lv_obj_remove_event_cb_t, FW_LV_OBJ_REMOVE_EVENT_CB)(
+                        g_fg.launcher_lroot_hooked, (void *)fg_on_launcher_lroot_delete);
+                }
+                g_fg.launcher_lroot_hooked = lroot;
+                CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
+                    lroot, (void *)fg_on_launcher_lroot_delete, FG_EVENT_DELETE, (void *)0);
+                need_style = 1;
+            }
+        }
+
+        cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(bg_parent);
+        if (cnt != g_fg.launcher_bg_styled_cnt) {
+            need_style = 1;
+        }
+
+        if (CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lroot) > 0u) {
+            app_list = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(lroot, 0);
+        }
+
+        if (need_style) {
+            if (!on_home) {
+                fg_make_fullscreen_wrappers_transparent(bg_parent, g_fg.launcher_bg_img);
+            }
+            fg_clear_ancestor_chain(lroot, bg_parent);
+            CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                lroot, FG_STYLE_BG_OPA, 0u, 0u);
+            if (fg_ptr_valid(app_list) && app_list != g_fg.launcher_bg_img) {
+                CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                    app_list, FG_STYLE_BG_OPA, 0u, 0u);
+            }
+            CALL_FW(fn_lv_obj_invalidate_t, FW_LV_OBJ_INVALIDATE)(bg_parent);
             g_fg.launcher_bg_styled_cnt = cnt;
+        }
+
+        if (fg_ptr_valid(app_list) && app_list != g_fg.launcher_bg_img) {
+            uint32_t al_cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(app_list);
+            if (need_style ||
+                app_list != g_fg.launcher_labels_app_list ||
+                al_cnt != g_fg.launcher_labels_styled_cnt) {
+                fg_launcher_fix_grid_labels(lroot, 1);
+            }
         }
     }
 }
@@ -2449,13 +2699,21 @@ static void fg_notify_bg_sync_tile(void *home_scr)
     if (fg_ptr_valid(notify_list) &&
         (CALL_FW(fn_lv_obj_get_screen_t, FW_LV_OBJ_GET_SCREEN)(notify_list) == home_scr ||
          fg_obj_in_subtree(notify_page, notify_list, 3u))) {
+        int32_t npx1 = *(const int32_t *)((const uint8_t *)notify_page + 0x1cu);
+        int32_t npy1 = *(const int32_t *)((const uint8_t *)notify_page + 0x20u);
+        int32_t npx2 = *(const int32_t *)((const uint8_t *)notify_page + 0x24u);
+        int32_t npy2 = *(const int32_t *)((const uint8_t *)notify_page + 0x28u);
+        int np_visible = (npx2 >= 0 && npx1 < (int32_t)FG_SCREEN_W &&
+                          npy2 >= 0 && npy1 < (int32_t)FG_SCREEN_H);
         uint32_t nl_cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(notify_list);
-        if (notify_list != g_fg.notify_list_styled || nl_cnt != g_fg.notify_list_styled_cnt) {
+        if (np_visible ||
+            notify_list != g_fg.notify_list_styled ||
+            nl_cnt != g_fg.notify_list_styled_cnt) {
             fg_clear_ancestor_chain(notify_list, notify_page);
             CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
                 notify_list, FG_STYLE_BG_OPA, 0u, 0u);
             if (g_fg.notify_card_blur_enabled) {
-                fg_style_list_cards_rec(notify_list, g_fg.notify_bg_img, 340, 428, 72, 300, 0u);
+                fg_style_notify_cards(notify_list, g_fg.notify_bg_img);
             }
             g_fg.notify_list_styled     = notify_list;
             g_fg.notify_list_styled_cnt = nl_cnt;
@@ -2579,23 +2837,13 @@ static void fg_cc_bg_tick(void)
     if (g_fg.cc_bg_valid) {
         fg_wg_bg_sync_tiles(home_scr);
         fg_notify_bg_sync_tile(home_scr);
-        if (g_fg.launcher_blur_enabled) {
-            void *lroot = *(void * volatile *)(uintptr_t)FW_LAUNCHER_ROOT_PTR;
-            void *wg_page = *(void * volatile *)(uintptr_t)FW_CV_WIDGET_PAGE_PTR;
-            void *nt_page = *(void * volatile *)(uintptr_t)FW_CV_NOTIFY_PAGE_PTR;
-            if (fg_ptr_valid(lroot) && lroot != home_scr &&
-                lroot != wg_page && lroot != nt_page && lroot != cc_page &&
-                CALL_FW(fn_lv_obj_get_screen_t, FW_LV_OBJ_GET_SCREEN)(lroot) == home_scr) {
-                int32_t lx1 = *(const int32_t *)((const uint8_t *)lroot + 0x1cu);
-                int32_t ly1 = *(const int32_t *)((const uint8_t *)lroot + 0x20u);
-                int32_t lx2 = *(const int32_t *)((const uint8_t *)lroot + 0x24u);
-                int32_t ly2 = *(const int32_t *)((const uint8_t *)lroot + 0x28u);
-                if (lx2 >= 0 && lx1 < (int32_t)FG_SCREEN_W &&
-                    ly2 >= 0 && ly1 < (int32_t)FG_SCREEN_H) {
-                    fg_launcher_bg_sync(home_scr, lroot);
-                }
-            }
-        }
+        fg_launcher_bg_sync(home_scr, act_scr);
+    }
+
+    /* Never capture the launcher overlay as the watchface backdrop */
+    if (g_fg.launcher_bg_on_home && g_fg.launcher_bg_img) {
+        g_fg.cc_last_act_scr = act_scr;
+        return;
     }
 
     home_paused = *(const uint8_t volatile *)(uintptr_t)FW_HOME_PAUSED_FLAG;

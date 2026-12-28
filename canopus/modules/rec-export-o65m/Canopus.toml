@@ -2,8 +2,8 @@ schema = 1
 
 [module]
 id = "rec_export"
-version = "1.7.5"
-version_code = 24
+version = "1.7.6"
+version_code = 25
 kind = "target"
 language = "c"
 lifecycle = "removable"
@@ -16,7 +16,7 @@ sources = ["rec_export.c"]
 #   0x605c8811 = real NuttX task_create (unwrapped from WAMR shim 0x607cf9fd)
 #   0x605c569d = real NuttX waitpid (unwrapped from WAMR shim 0x607cfc81)
 #   0x60769255 = NuttX builtin curl_main (builtin table)
-allowed_constants = ["0x605c8811", "0x605c569d", "0x60769255"]
+allowed_constants = ["0x605c8811", "0x605c569d", "0x60769255", "0x609b9159"]
 
 [targets]
 include = ["redmi-watch-5-esim-3.110.078"]

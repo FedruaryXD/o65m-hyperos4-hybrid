@@ -34,7 +34,7 @@
 #include <stdint.h>
 
 #define REC_MODULE_ID        "rec_export"
-#define REC_MODULE_VERSION   "1.7.5"
+#define REC_MODULE_VERSION   "1.7.6"
 #define REC_FEEDBACK_URL     "https://canopus-store-o65m.pages.dev/api/feedback/upload"
 #define REC_FW_VERSION_PATH   "/quickapp/.fw_version"
 #define REC_FW_ROM_REV_PATH   "/quickapp/.rom_rev"
@@ -122,6 +122,7 @@
 #define FW_TASK_CREATE       0x605c8811u
 #define FW_WAITPID           0x605c569du
 #define FW_CURL_MAIN         0x60769255u
+#define REC_FW_LV_SCREEN_ACTIVE 0x609b9159u
 
 #define NUTTX_O_RDONLY       0x0001
 #define NUTTX_SEEK_SET       0
@@ -179,6 +180,7 @@ typedef int (*fn_main_t)(int argc, char *argv[]);
 typedef int (*fn_task_create_t)(const char *name, int priority, int stack_size,
                                 fn_main_t entry, char *const argv[]);
 typedef int (*fn_waitpid_t)(int pid, int *stat_loc, int options);
+typedef void *(*rec_fn_lv_screen_active_t)(void *);
 
 /* NuttX struct dirent layout on o65m: d_type at +0, d_name at +1 */
 struct o65m_dirent {
@@ -211,6 +213,7 @@ struct rec_state {
     uint8_t  ui_open;
     const struct canopus_context_v1 *ctx;
     struct canopus_ui_context_v1    *ui_ctx;
+    void                            *ui_scr;
 
     /* BLE L2 0x43 active file handle & GETM burst pump */
     int      open_fd;
@@ -1212,6 +1215,13 @@ static void rec_stop_curl_timer(void)
 static void rec_refresh_ui_if_open(void)
 {
     if (g_rec.ui_open && g_rec.ui_ctx != 0 && g_rec.ctx != 0) {
+        void *act_scr = CALL_FW(rec_fn_lv_screen_active_t, REC_FW_LV_SCREEN_ACTIVE)((void *)0);
+        if (g_rec.ui_scr == 0 || act_scr != g_rec.ui_scr) {
+            g_rec.ui_open = 0u;
+            g_rec.ui_ctx = 0;
+            g_rec.ui_scr = 0;
+            return;
+        }
         (void)render_ui(g_rec.ctx, g_rec.ui_ctx);
     }
 }
@@ -3846,6 +3856,7 @@ static int32_t ui_on_open(const struct canopus_context_v1 *ctx,
     (void)user_data;
     rec_ensure_init(ctx);
     g_rec.ui_ctx = ui;
+    g_rec.ui_scr = CALL_FW(rec_fn_lv_screen_active_t, REC_FW_LV_SCREEN_ACTIVE)((void *)0);
     g_rec.ui_open = 1u;
     g_rec.ui_view = REC_VIEW_MAIN;
     rec_scan_summary();
@@ -3867,6 +3878,7 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
     }
 
     g_rec.ui_ctx = ui;
+    g_rec.ui_scr = CALL_FW(rec_fn_lv_screen_active_t, REC_FW_LV_SCREEN_ACTIVE)((void *)0);
     if (event->event_id == EV_PULL_MUSIC) {
         (void)rec_begin_pull_music();
     } else if (event->event_id == EV_PULL_VIDEO) {
@@ -3949,6 +3961,7 @@ static void ui_on_close(const struct canopus_context_v1 *ctx, void *user_data)
     g_rec.ui_open = 0u;
     g_rec.ui_view = REC_VIEW_MAIN;
     g_rec.ui_ctx = 0;
+    g_rec.ui_scr = 0;
 }
 
 static const struct canopus_ui_entry_v1 s_ui_entry = {
@@ -4002,6 +4015,9 @@ static int32_t rec_deactivate(const struct canopus_context_v1 *ctx)
     if (ctx != 0 && ctx->ui != 0 && ctx->ui->set_entry != 0) {
         (void)ctx->ui->set_entry(ctx, 0);
     }
+    g_rec.ui_open = 0u;
+    g_rec.ui_ctx = 0;
+    g_rec.ui_scr = 0;
     rec_close_active(ctx);
     rec_pump_destroy(ctx);
     return 0;

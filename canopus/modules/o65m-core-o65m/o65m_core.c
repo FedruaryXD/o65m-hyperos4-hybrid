@@ -45,7 +45,7 @@
 #include "motion_backdrop.h"
 
 #define O65M_CORE_MODULE_ID       "o65m_core"
-#define O65M_CORE_MODULE_VERSION  "1.5.20"
+#define O65M_CORE_MODULE_VERSION  "1.5.21"
 #define O65M_CORE_VER_TMP_PATH    "/tmp/o65m_core_ver.txt"
 #define O65M_CORE_TICK_MS         500u
 
@@ -59,6 +59,7 @@
 typedef struct {
     const struct canopus_context_v1 *ctx;
     struct canopus_ui_context_v1    *ui_ctx;
+    void                            *ui_scr;
     int32_t  shared_timer_id;
     uint8_t  initialized;
     uint8_t  ui_open;
@@ -116,6 +117,14 @@ static void core_on_shared_tick(const struct canopus_context_v1 *ctx,
     eph_sync_subsys_tick(ctx);
     stock_rec_subsys_tick(ctx);
     hc_subsys_tick(ctx);
+    if (g_core.ui_open) {
+        void *act_scr = CALL_FW(fn_lv_screen_active_t, FW_LV_SCREEN_ACTIVE)((void *)0);
+        if (!fg_ptr_valid(g_core.ui_scr) || act_scr != g_core.ui_scr) {
+            g_core.ui_open = 0u;
+            g_core.ui_ctx  = (struct canopus_ui_context_v1 *)0;
+            g_core.ui_scr  = (void *)0;
+        }
+    }
     if (g_core.ui_open && g_core.ui_ctx != (struct canopus_ui_context_v1 *)0) {
         if (prev_gps_st != g_gps.state ||
             prev_eph_st != g_eph.state ||
@@ -490,6 +499,7 @@ static int32_t core_ui_on_open(const struct canopus_context_v1 *ctx,
     (void)user_data;
     g_core.ctx     = ctx;
     g_core.ui_ctx  = ui;
+    g_core.ui_scr  = CALL_FW(fn_lv_screen_active_t, FW_LV_SCREEN_ACTIVE)((void *)0);
     g_core.ui_open = 1u;
     g_fg.ctx       = ctx;
     g_fg.ui_ctx    = ui;
@@ -515,6 +525,7 @@ static int32_t core_ui_on_event(const struct canopus_context_v1 *ctx,
     }
 
     g_core.ui_ctx = ui;
+    g_core.ui_scr = CALL_FW(fn_lv_screen_active_t, FW_LV_SCREEN_ACTIVE)((void *)0);
     if (event->event_id == CORE_EV_TOGGLE_SPRING_ANIM) {
         if (g_mvg.spring_anim_enabled) {
             g_mvg.spring_anim_enabled = 0u;
@@ -640,6 +651,7 @@ static void core_ui_on_close(const struct canopus_context_v1 *ctx, void *user_da
     mvg_close_demo();
     g_core.ui_open = 0u;
     g_core.ui_ctx  = (struct canopus_ui_context_v1 *)0;
+    g_core.ui_scr  = (void *)0;
 }
 
 static const struct canopus_ui_entry_v1 s_core_ui_entry = {
@@ -757,6 +769,9 @@ static int32_t core_deactivate(const struct canopus_context_v1 *ctx)
     if (ctx && ctx->ui && ctx->ui->set_entry) {
         (void)ctx->ui->set_entry(ctx, (const struct canopus_ui_entry_v1 *)0);
     }
+    g_core.ui_open = 0u;
+    g_core.ui_ctx  = (struct canopus_ui_context_v1 *)0;
+    g_core.ui_scr  = (void *)0;
     return 0;
 }
 

@@ -451,7 +451,7 @@ static void hc_set_zoom(hc_state_t *st, float new_zoom)
 }
 
 /* Crown / rotary encoder hook (ready once FW_LV_INDEV_ENCODER_GET_DIFF is found) */
-static void hc_on_crown_delta(hc_state_t *st, int32_t steps)
+static void __attribute__((unused)) hc_on_crown_delta(hc_state_t *st, int32_t steps)
 {
     if (!st || !st->enabled || steps == 0) return;
     hc_set_zoom(st, st->spring_zoom.target + (float)steps * 0.08f);
@@ -633,7 +633,7 @@ static void hc_dump_diag(const struct canopus_context_v1 *ctx, const char *reaso
     pos = fg_append_str(out, pos, sizeof(out), "\n");
 
     if (fg_ptr_valid(lsub)) {
-        uint32_t n = CALL_FW(fn_lv_obj_get_child_count_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
+        uint32_t n = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
         uint32_t i;
         pos = fg_append_str(out, pos, sizeof(out), "lsub_child_count=");
         pos = fg_append_u32(out, pos, sizeof(out), n);
@@ -685,7 +685,7 @@ static void hc_apply_layout_to_lsub(void *lsub)
 {
     uint32_t n, i;
     if (!fg_ptr_valid(lsub)) return;
-    n = CALL_FW(fn_lv_obj_get_child_count_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
+    n = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
     if (n > HC_MAX_ITEMS) n = HC_MAX_ITEMS;
     if (n != g_hc.item_count) {
         hc_gen_hex_cluster(&g_hc, n);
@@ -741,7 +741,7 @@ static void hc_restore_lsub_layout(void *lsub)
 {
     uint32_t n, i;
     if (!fg_ptr_valid(lsub)) return;
-    n = CALL_FW(fn_lv_obj_get_child_count_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
+    n = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
     if (n > HC_MAX_ITEMS) n = HC_MAX_ITEMS;
     for (i = 0u; i < n; i++) {
         void *ch = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(lsub, (int32_t)i);
@@ -804,7 +804,7 @@ static void hc_ensure_anim_timer(void)
 static void hc_on_lsub_event(void *event)
 {
     uint32_t code;
-    int16_t pt[2];
+    int32_t pt[2];
     if (!event || !g_hc.enabled || !g_hc.attached) return;
     code = CALL_FW(fn_lv_event_get_code_t, FW_LV_EVENT_GET_CODE)(event);
     if (code == FG_EVENT_DELETE) {
@@ -814,15 +814,15 @@ static void hc_on_lsub_event(void *event)
         return;
     }
     if (code == FG_EVENT_SCROLL_BEGIN) {
-        pt[0] = (int16_t)HC_CENTER_X;
-        pt[1] = (int16_t)HC_CENTER_Y;
-        (void)CALL_FW(fn_lv_indev_get_point_t, FW_LV_INDEV_GET_POINT)((void *)0, pt);
+        pt[0] = (int32_t)HC_CENTER_X;
+        pt[1] = (int32_t)HC_CENTER_Y;
+        CALL_FW(fn_lv_indev_get_point_t, FW_LV_INDEV_GET_POINT)((void *)0, pt);
         hc_on_drag_start(&g_hc, (float)pt[0], (float)pt[1]);
         hc_ensure_anim_timer();
     } else if (code == FG_EVENT_SCROLL) {
-        pt[0] = (int16_t)g_hc.drag_last_x;
-        pt[1] = (int16_t)g_hc.drag_last_y;
-        (void)CALL_FW(fn_lv_indev_get_point_t, FW_LV_INDEV_GET_POINT)((void *)0, pt);
+        pt[0] = (int32_t)g_hc.drag_last_x;
+        pt[1] = (int32_t)g_hc.drag_last_y;
+        CALL_FW(fn_lv_indev_get_point_t, FW_LV_INDEV_GET_POINT)((void *)0, pt);
         hc_on_drag_move(&g_hc, (float)pt[0], (float)pt[1]);
         hc_ensure_anim_timer();
     } else if (code == FG_EVENT_SCROLL_END) {
@@ -850,7 +850,7 @@ static void hc_attach_lsub(void *lsub)
     if (g_hc.attached && g_hc.attached_lsub == lsub) return;
     if (g_hc.attached) hc_detach_lsub();
 
-    n = CALL_FW(fn_lv_obj_get_child_count_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
+    n = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
     if (n == 0u) return;
     hc_engine_init(&g_hc, n);
     hc_compute_layout(&g_hc);
