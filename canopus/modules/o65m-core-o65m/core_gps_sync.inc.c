@@ -144,6 +144,7 @@ typedef struct {
     uint32_t last_sats;
     int32_t  last_rc;
     uint32_t rx_frames;
+    uint32_t last_logged_sats;
 } core_gps_sync_state_t;
 
 static core_gps_sync_state_t g_gps;
@@ -565,6 +566,14 @@ static int32_t gps_ntp_start(const struct canopus_context_v1 *ctx, uint8_t from_
     pid = CALL_FW(fn_gps_task_create_t, GPS_SYNC_FW_TASK_CREATE)(
         "o65m_ntp", GPS_NTP_TASK_PRIO, GPS_NTP_TASK_STACK,
         gps_ntp_worker_main, (char *const *)0);
+    {
+        char d[96];
+        uint32_t dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "fallback=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)from_fallback);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " pid=");
+        (void)gps_diag_append_i32(d, dp, (uint32_t)sizeof(d), (int32_t)pid);
+        gps_diag_log_line("NTP_START", d);
+    }
     if (pid <= 0) {
         g_gps.state = from_fallback ? GPS_ST_TIMEOUT : GPS_ST_ERR_NTP;
         (void)mvg_show_island("阿里云 NTP 启动失败", "无法创建后台对时任务",
@@ -599,6 +608,18 @@ static int32_t gps_sync_start(const struct canopus_context_v1 *ctx)
     }
     gps_close_fd();
     g_gps.fd = open_fn(GPS_SYNC_DEV_PATH, MVG_NUTTX_O_RDONLY_NONBLOCK, 0);
+    {
+        int errv = 0;
+        int *ep = canopus_fw_errno_location();
+        char d[128];
+        uint32_t dp;
+        if (ep) errv = *ep;
+        dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "path=" GPS_SYNC_DEV_PATH " fd=");
+        dp = gps_diag_append_i32(d, dp, (uint32_t)sizeof(d), g_gps.fd);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " errno=");
+        (void)gps_diag_append_i32(d, dp, (uint32_t)sizeof(d), (int32_t)errv);
+        gps_diag_log_line("GPS_OPEN", d);
+    }
     if (g_gps.fd < 0) {
         g_gps.last_rc = g_gps.fd;
         /* sensor_gps0 unavailable: automatically fall back to Aliyun NTP */
@@ -610,6 +631,7 @@ static int32_t gps_sync_start(const struct canopus_context_v1 *ctx)
     g_gps.prev_utc_sec      = 0ULL;
     g_gps.cur_sats          = 0u;
     g_gps.rx_frames         = 0u;
+    g_gps.last_logged_sats  = 0xFFFFFFFFu;
     g_gps.ntp_from_fallback = 0u;
     (void)mvg_show_island("GPS 搜星对时中", "30s超时自动回落阿里云NTP",
                           2500u, 0x38BDF8u, -1, 0u,
@@ -670,6 +692,22 @@ static void gps_sync_apply_time(uint64_t utc_sec, uint32_t utc_nsec,
 
     g_gps.last_rc = rc;
     g_gps.last_sats = sats;
+    {
+        char d[160];
+        uint32_t dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "src=");
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), (source == GPS_SRC_NTP) ? "ntp" : "gps");
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " utc=");
+        dp = nb_append_i64(d, dp, (uint32_t)sizeof(d), (int64_t)utc_sec);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " before=");
+        dp = nb_append_i64(d, dp, (uint32_t)sizeof(d), before_ts.tv_sec);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " delta=");
+        dp = gps_diag_append_i32(d, dp, (uint32_t)sizeof(d), delta32);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " sats=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), sats);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " rc=");
+        (void)gps_diag_append_i32(d, dp, (uint32_t)sizeof(d), (int32_t)rc);
+        gps_diag_log_line("GPS_APPLY", d);
+    }
     if (rc == 0) {
         g_gps.last_sync_utc  = utc_sec;
         g_gps.last_delta_sec = delta32;
@@ -731,6 +769,18 @@ static void gps_sync_subsys_tick(const struct canopus_context_v1 *ctx)
             uint8_t ok = g_ntp_res.ok;
             uint64_t sec = g_ntp_res.utc_sec;
             uint32_t nsec = g_ntp_res.utc_nsec;
+            {
+                char d[144];
+                uint32_t dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "ok=");
+                dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)ok);
+                dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " err_stage=");
+                dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_ntp_res.err_stage);
+                dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " ip=");
+                dp = gps_diag_append_hex32(d, dp, (uint32_t)sizeof(d), g_ntp_res.used_ip_be);
+                dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " utc=");
+                (void)nb_append_i64(d, dp, (uint32_t)sizeof(d), (int64_t)sec);
+                gps_diag_log_line("NTP_DONE", d);
+            }
             gps_ntp_try_reap(0);
             if (ok) {
                 gps_sync_apply_time(sec, nsec, 0u, GPS_SRC_NTP);
@@ -745,6 +795,7 @@ static void gps_sync_subsys_tick(const struct canopus_context_v1 *ctx)
         }
         if (g_gps.elapsed_ticks >= GPS_NTP_TIMEOUT_TICKS) {
             uint8_t fail_st = g_gps.ntp_from_fallback ? GPS_ST_TIMEOUT : GPS_ST_ERR_NTP;
+            gps_diag_log_line("NTP_TIMEOUT", g_gps.ntp_from_fallback ? "from_fallback=1" : "from_fallback=0");
             gps_sync_stop(fail_st);
             (void)mvg_show_island("阿里云 NTP 对时超时", "请检查网络连接后重试",
                                   3000u, 0xFBBF24u, -1, 0u,
@@ -767,6 +818,29 @@ static void gps_sync_subsys_tick(const struct canopus_context_v1 *ctx)
         g_gps.cur_sats = sample.satellites_used;
 
         utc_sec = gps_normalize_utc(sample.time_utc, &utc_nsec);
+        if (g_gps.rx_frames == 1u ||
+            sample.satellites_used != g_gps.last_logged_sats ||
+            (g_gps.elapsed_ticks % 10u) == 0u) {
+            char d[224];
+            uint32_t dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "t=");
+            dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_gps.elapsed_ticks / 2u);
+            dp = fg_append_str(d, dp, (uint32_t)sizeof(d), "s fr=");
+            dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), g_gps.rx_frames);
+            dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " sats=");
+            dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), sample.satellites_used);
+            dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " raw_utc=");
+            dp = nb_append_i64(d, dp, (uint32_t)sizeof(d), (int64_t)sample.time_utc);
+            dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " norm=");
+            dp = nb_append_i64(d, dp, (uint32_t)sizeof(d), (int64_t)utc_sec);
+            dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " lat=");
+            dp = gps_diag_append_hex32(d, dp, (uint32_t)sizeof(d), sample.latitude_bits);
+            dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " lon=");
+            dp = gps_diag_append_hex32(d, dp, (uint32_t)sizeof(d), sample.longitude_bits);
+            dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " hdop=");
+            (void)gps_diag_append_hex32(d, dp, (uint32_t)sizeof(d), sample.hdop_bits);
+            gps_diag_log_line("GPS_SAMPLE", d);
+            g_gps.last_logged_sats = sample.satellites_used;
+        }
         if (utc_sec == 0ULL) continue;
 
         if (g_gps.valid_streak == 0u) {
@@ -784,6 +858,16 @@ static void gps_sync_subsys_tick(const struct canopus_context_v1 *ctx)
     }
 
     if (g_gps.elapsed_ticks >= GPS_SYNC_TIMEOUT_TICKS) {
+        {
+            char d[128];
+            uint32_t dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "frames=");
+            dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), g_gps.rx_frames);
+            dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " cur_sats=");
+            dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), g_gps.cur_sats);
+            dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " streak=");
+            (void)fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_gps.valid_streak);
+            gps_diag_log_line("GPS_TIMEOUT", d);
+        }
         /* Close GPS immediately to stop GNSS power draw, then fall back to Aliyun NTP */
         gps_close_fd();
         g_gps.valid_streak = 0u;

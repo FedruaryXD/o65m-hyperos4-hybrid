@@ -45,7 +45,7 @@
 #include "motion_backdrop.h"
 
 #define O65M_CORE_MODULE_ID       "o65m_core"
-#define O65M_CORE_MODULE_VERSION  "1.5.15"
+#define O65M_CORE_MODULE_VERSION  "1.5.16"
 #define O65M_CORE_VER_TMP_PATH    "/tmp/o65m_core_ver.txt"
 #define O65M_CORE_TICK_MS         500u
 
@@ -88,6 +88,7 @@ static o65m_core_state_t g_core;
 #include "core_fw_version.inc.c"
 #include "core_mass_gc.inc.c"
 #include "core_screenshot.inc.c"
+#include "core_gps_diag.inc.c"
 #include "core_gps_sync.inc.c"
 #include "core_eph_sync.inc.c"
 #include "core_stock_rec.inc.c"
@@ -151,6 +152,7 @@ enum {
     CORE_EV_EPH_SYNC       = 119u,
     CORE_EV_TOGGLE_EPH_AUTO = 120u,
     CORE_EV_TOGGLE_STOCK_REC_WL = 121u,
+    CORE_EV_GPS_DIAG_SNAP       = 122u,
 };
 
 static int32_t core_add_switch(const struct canopus_context_v1 *ctx,
@@ -411,6 +413,22 @@ static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
                              CORE_EV_TOGGLE_EPH_AUTO, g_eph.auto_enabled);
     }
     if (rc == CANOPUS_UI_OK) {
+        char diag_detail[64];
+        if (g_gps_diag_last_size > 0u) {
+            uint32_t p2 = fg_append_str(diag_detail, 0u, (uint32_t)sizeof(diag_detail), "gps_diag.log (");
+            p2 = fg_append_u32(diag_detail, p2, (uint32_t)sizeof(diag_detail),
+                               (g_gps_diag_last_size + 512u) / 1024u);
+            (void)fg_append_str(diag_detail, p2, (uint32_t)sizeof(diag_detail), "KB) · 可在导出模块提交反馈站");
+        } else {
+            (void)fg_append_str(diag_detail, 0u, (uint32_t)sizeof(diag_detail),
+                                "写入 /data/canopus/gps_diag.log");
+        }
+        rc = core_add_action(ctx, tree, 40u,
+                             "采集 GPS 诊断日志",
+                             diag_detail,
+                             CORE_EV_GPS_DIAG_SNAP);
+    }
+    if (rc == CANOPUS_UI_OK) {
         rc = core_add_action(ctx, tree, 29u,
                              "媒体超级岛演示", "上一首 / 暂停 / 下一首",
                              CORE_EV_TEST_MEDIA_ISLAND);
@@ -569,6 +587,12 @@ static int32_t core_ui_on_event(const struct canopus_context_v1 *ctx,
         eph_sync_toggle_auto();
     } else if (event->event_id == CORE_EV_TOGGLE_STOCK_REC_WL) {
         stock_rec_toggle_enabled();
+    } else if (event->event_id == CORE_EV_GPS_DIAG_SNAP) {
+        eph_scan_local_status();
+        eph_diag_dump_snapshot("manual_ui");
+        (void)mvg_show_island("GPS 诊断日志已采集", "请到导出模块一键上传反馈站",
+                              3000u, 0x38BDF8u, -1, 0u,
+                              (o65m_mvg_pill_cb_t)0, (void *)0);
     } else if (event->event_id == CORE_EV_REFRESH_HRV) {
         core_hrv_refresh(ctx);
     }

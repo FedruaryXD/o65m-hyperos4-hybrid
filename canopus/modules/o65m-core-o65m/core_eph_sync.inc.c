@@ -170,10 +170,27 @@ static uint8_t eph_check_record_xor(const uint32_t *rec)
     return (xor_sum == rec[17]) ? 1u : 0u;
 }
 
+typedef struct {
+    uint8_t  rc;        /* 0=ok, 1=open, 2=size, 3=align, 4=read, 5=mask0, 6=hdr_xor,
+                           7=nsat_mismatch, 8=rec0_xor, 9=tail_xor, 10=gh0_rng,
+                           11=gh_span, 12=future, 13=expired, 14=gr_mod12 */
+    uint8_t  rem_h;
+    uint32_t fsz;
+    uint32_t nsat;
+    uint32_t gh0;
+    uint32_t gh_tail;
+    uint32_t w0;
+    uint32_t w1;
+    uint32_t w4;
+    uint32_t r0w0;
+    uint32_t r0w17;
+} eph_val_diag_t;
+
 /* Validate an Airoha AG3335M ELPO binary file (header, size/segment alignment,
  * first & tail 72-byte records' 18-word XOR checksums, and GPS-hour span/freshness).
  * Returns 1 if structurally valid and not expired, and writes remaining hours (0..72). */
-static uint8_t eph_validate_file(const char *path, uint8_t is_gr, uint32_t cur_gh, uint8_t *out_rem_h)
+static uint8_t eph_validate_file_ex(const char *path, uint8_t is_gr, uint32_t cur_gh,
+                                    uint8_t *out_rem_h, eph_val_diag_t *diag)
 {
     int fd;
     int64_t fsz;
@@ -189,17 +206,25 @@ static uint8_t eph_validate_file(const char *path, uint8_t is_gr, uint32_t cur_g
     uint32_t gh_tail;
 
     if (out_rem_h) *out_rem_h = 0u;
+    if (diag) gps_memzero(diag, (uint32_t)sizeof(*diag));
+
     fd = ((fn_eph_open_t)(uintptr_t)EPH_FW_NUTTX_OPEN)(path, EPH_O_RDONLY, 0);
-    if (fd < 0) return 0u;
+    if (fd < 0) {
+        if (diag) diag->rc = 1u;
+        return 0u;
+    }
 
     fsz = canopus_fw_lseek(fd, 0, EPH_SEEK_END);
+    if (diag && fsz > 0) diag->fsz = (fsz > 0x7FFFFFFFLL) ? 0x7FFFFFFFu : (uint32_t)fsz;
     if (fsz < (int64_t)EPH_MIN_FILE_BYTES || fsz > (int64_t)EPH_MAX_FILE_BYTES) {
         (void)canopus_fw_close(fd);
+        if (diag) diag->rc = 2u;
         return 0u;
     }
     fsz_u = (uint32_t)fsz;
     if ((fsz_u % 72u) != 0u) {
         (void)canopus_fw_close(fd);
+        if (diag) diag->rc = 3u;
         return 0u;
     }
     total_recs = fsz_u / 72u;
@@ -210,46 +235,104 @@ static uint8_t eph_validate_file(const char *path, uint8_t is_gr, uint32_t cur_g
         canopus_fw_lseek(fd, (int32_t)tail_off, EPH_SEEK_SET) != (int64_t)tail_off ||
         canopus_fw_read(fd, tail_rec, 72u) != 72) {
         (void)canopus_fw_close(fd);
+        if (diag) diag->rc = 4u;
         return 0u;
     }
     (void)canopus_fw_close(fd);
 
+    if (diag) {
+        diag->w0 = words[0];
+        diag->w1 = words[1];
+        diag->w4 = words[4];
+    }
+
     if (!is_gr) {
         /* 72-byte BD/GAL header: satellite bitmasks at +0x04 (words[1]) and +0x10 (words[4]) */
         uint32_t nsat;
-        if ((words[1] | words[4]) == 0u) return 0u;
-        if (!eph_check_record_xor(&words[0])) return 0u;
+        if ((words[1] | words[4]) == 0u) {
+            if (diag) diag->rc = 5u;
+            return 0u;
+        }
+        if (!eph_check_record_xor(&words[0])) {
+            if (diag) diag->rc = 6u;
+            return 0u;
+        }
         nsat = eph_popcount32(words[1]) + eph_popcount32(words[4]);
-        if (total_recs <= 1u || nsat == 0u) return 0u;
+        if (diag) diag->nsat = nsat;
+        if (total_recs <= 1u || nsat == 0u) {
+            if (diag) diag->rc = 7u;
+            return 0u;
+        }
         data_recs = total_recs - 1u;
-        if (data_recs != (nsat * 12u)) return 0u;
+        if (data_recs != (nsat * 12u)) {
+            if (diag) diag->rc = 7u;
+            return 0u;
+        }
         rec = &words[18];
     } else {
-        if (total_recs < 12u || (total_recs % 12u) != 0u) return 0u;
+        if (total_recs < 12u || (total_recs % 12u) != 0u) {
+            if (diag) diag->rc = 14u;
+            return 0u;
+        }
+        if (diag) diag->nsat = total_recs / 12u;
         rec = &words[0];
     }
 
-    if (!eph_check_record_xor(rec)) return 0u;
-    if (!eph_check_record_xor(tail_rec)) return 0u;
+    if (diag) {
+        diag->r0w0 = rec[0];
+        diag->r0w17 = rec[17];
+    }
+    if (!eph_check_record_xor(rec)) {
+        if (diag) diag->rc = 8u;
+        return 0u;
+    }
+    if (!eph_check_record_xor(tail_rec)) {
+        if (diag) diag->rc = 9u;
+        return 0u;
+    }
 
     gh0 = rec[0] & 0x00FFFFFFu;
     gh_tail = tail_rec[0] & 0x00FFFFFFu;
-    if (gh0 < EPH_MIN_GPS_HOUR || gh0 > EPH_MAX_GPS_HOUR) return 0u;
-    if (gh_tail < gh0 || gh_tail > gh0 + EPH_VALID_HOURS || (gh_tail - gh0) < 60u) return 0u;
+    if (diag) {
+        diag->gh0 = gh0;
+        diag->gh_tail = gh_tail;
+    }
+    if (gh0 < EPH_MIN_GPS_HOUR || gh0 > EPH_MAX_GPS_HOUR) {
+        if (diag) diag->rc = 10u;
+        return 0u;
+    }
+    if (gh_tail < gh0 || gh_tail > gh0 + EPH_VALID_HOURS || (gh_tail - gh0) < 60u) {
+        if (diag) diag->rc = 11u;
+        return 0u;
+    }
 
     if (cur_gh >= EPH_MIN_GPS_HOUR) {
-        if (cur_gh + 12u < gh0) return 0u; /* absurdly far in future */
-        if (cur_gh >= gh0 + EPH_VALID_HOURS) return 0u; /* expired */
-        if (out_rem_h) {
+        if (cur_gh + 12u < gh0) {
+            if (diag) diag->rc = 12u;
+            return 0u; /* absurdly far in future */
+        }
+        if (cur_gh >= gh0 + EPH_VALID_HOURS) {
+            if (diag) diag->rc = 13u;
+            return 0u; /* expired */
+        }
+        {
             uint32_t rem = (cur_gh >= gh0) ? (gh0 + EPH_VALID_HOURS - cur_gh) : EPH_VALID_HOURS;
             if (rem > EPH_VALID_HOURS) rem = EPH_VALID_HOURS;
-            *out_rem_h = (uint8_t)rem;
+            if (out_rem_h) *out_rem_h = (uint8_t)rem;
+            if (diag) diag->rem_h = (uint8_t)rem;
         }
     } else {
         /* System clock not synced yet: structure + XOR are valid */
         if (out_rem_h) *out_rem_h = (uint8_t)EPH_VALID_HOURS;
+        if (diag) diag->rem_h = (uint8_t)EPH_VALID_HOURS;
     }
+    if (diag) diag->rc = 0u;
     return 1u;
+}
+
+static uint8_t eph_validate_file(const char *path, uint8_t is_gr, uint32_t cur_gh, uint8_t *out_rem_h)
+{
+    return eph_validate_file_ex(path, is_gr, cur_gh, out_rem_h, (eph_val_diag_t *)0);
 }
 
 static void eph_scan_local_status(void)
@@ -272,6 +355,8 @@ static void eph_scan_local_status(void)
     g_eph.local_valid_count = cnt;
     g_eph.local_min_rem_h = (cnt > 0u) ? min_rem : 0u;
 }
+
+static void eph_diag_dump_snapshot(const char *reason);
 
 static int eph_launch_current_file(void)
 {
@@ -310,6 +395,20 @@ static int eph_launch_current_file(void)
         EPH_CURL_TASK_STACK,
         (fn_gps_task_entry_t)(uintptr_t)EPH_FW_CURL_MAIN,
         argv_curl);
+    {
+        char d[224];
+        uint32_t dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "idx=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.cur_idx);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " slug=");
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), s_eph_targets[g_eph.cur_idx].api_slug);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " fb=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.using_fallback);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " pid=");
+        dp = gps_diag_append_i32(d, dp, (uint32_t)sizeof(d), (int32_t)pid);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " url=");
+        (void)fg_append_str(d, dp, (uint32_t)sizeof(d), g_eph.cur_url);
+        gps_diag_log_line("EPH_DL_START", d);
+    }
     if (pid <= 0) return -1;
 
     g_eph.curl_pid = pid;
@@ -325,6 +424,21 @@ static void eph_sync_finish(uint8_t final_state)
     g_eph.cooldown_ticks = 0u;
     (void)canopus_fw_unlink(EPH_TMP_PATH);
     eph_scan_local_status();
+    {
+        char d[144];
+        uint32_t dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "state=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)final_state);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " ok=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.ok_count);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " fail=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.fail_count);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " mask=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.local_valid_mask);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " rem_h=");
+        (void)fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.local_min_rem_h);
+        gps_diag_log_line("EPH_FINISH", d);
+    }
+    eph_diag_dump_snapshot("eph_finish");
 
     if (final_state == EPH_ST_DONE && g_eph.ok_count > 0u) {
         g_eph.fail_cooldown_ticks = 0u;
@@ -356,6 +470,7 @@ static void eph_sync_finish(uint8_t final_state)
 static void eph_sync_start(uint8_t is_auto)
 {
     if (g_eph.state == EPH_ST_RUNNING) return;
+    gps_diag_log_line("EPH_START", is_auto ? "auto=1" : "auto=0");
     g_eph.is_auto_run = is_auto;
     g_eph.cur_idx = 0u;
     g_eph.using_fallback = 0u;
@@ -453,6 +568,7 @@ static void eph_sync_subsys_activate(const struct canopus_context_v1 *ctx)
     g_eph.auto_check_ticks = 0u;
     g_eph.fail_cooldown_ticks = 0u;
     eph_scan_local_status();
+    eph_diag_dump_snapshot("activate");
 }
 
 static void eph_sync_subsys_tick(const struct canopus_context_v1 *ctx)
@@ -493,24 +609,54 @@ static void eph_sync_subsys_tick(const struct canopus_context_v1 *ctx)
                     eph_sync_finish(EPH_ST_IDLE);
                     return;
                 }
-                if (status == 0 && g_eph.cur_idx < 3u) {
-                    uint32_t cur_gh = eph_now_gps_hour();
-                    valid = eph_validate_file(EPH_TMP_PATH, s_eph_targets[g_eph.cur_idx].is_gr,
-                                              cur_gh, (uint8_t *)0);
+                {
+                    eph_val_diag_t vd;
+                    int rrc = -999;
+                    gps_memzero(&vd, (uint32_t)sizeof(vd));
+                    vd.rc = 99u;
+                    if (status == 0 && g_eph.cur_idx < 3u) {
+                        uint32_t cur_gh = eph_now_gps_hour();
+                        valid = eph_validate_file_ex(EPH_TMP_PATH, s_eph_targets[g_eph.cur_idx].is_gr,
+                                                     cur_gh, (uint8_t *)0, &vd);
+                    } else {
+                        vd.fsz = gps_diag_probe_size(EPH_TMP_PATH);
+                    }
+                    if (valid) {
+                        /* Try atomic overwrite rename first; only unlink+retry if FS rejects overwrite */
+                        rrc = canopus_fw_rename(EPH_TMP_PATH, s_eph_targets[g_eph.cur_idx].dst_path);
+                        if (rrc != 0) {
+                            (void)canopus_fw_unlink(s_eph_targets[g_eph.cur_idx].dst_path);
+                            rrc = canopus_fw_rename(EPH_TMP_PATH, s_eph_targets[g_eph.cur_idx].dst_path);
+                        }
+                        if (rrc == 0) {
+                            g_eph.ok_count++;
+                        } else {
+                            (void)canopus_fw_unlink(EPH_TMP_PATH);
+                            g_eph.fail_count++;
+                        }
+                    }
+                    {
+                        char d[224];
+                        uint32_t dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "idx=");
+                        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.cur_idx);
+                        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " fb=");
+                        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.using_fallback);
+                        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " wst=");
+                        dp = gps_diag_append_i32(d, dp, (uint32_t)sizeof(d), (int32_t)status);
+                        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " sz=");
+                        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), vd.fsz);
+                        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " vrc=");
+                        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)vd.rc);
+                        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " gh0=");
+                        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), vd.gh0);
+                        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " ght=");
+                        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), vd.gh_tail);
+                        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " rrc=");
+                        (void)gps_diag_append_i32(d, dp, (uint32_t)sizeof(d), (int32_t)rrc);
+                        gps_diag_log_line("EPH_DL_DONE", d);
+                    }
                 }
                 if (valid) {
-                    /* Try atomic overwrite rename first; only unlink+retry if FS rejects overwrite */
-                    int rrc = canopus_fw_rename(EPH_TMP_PATH, s_eph_targets[g_eph.cur_idx].dst_path);
-                    if (rrc != 0) {
-                        (void)canopus_fw_unlink(s_eph_targets[g_eph.cur_idx].dst_path);
-                        rrc = canopus_fw_rename(EPH_TMP_PATH, s_eph_targets[g_eph.cur_idx].dst_path);
-                    }
-                    if (rrc == 0) {
-                        g_eph.ok_count++;
-                    } else {
-                        (void)canopus_fw_unlink(EPH_TMP_PATH);
-                        g_eph.fail_count++;
-                    }
                     g_eph.cur_idx++;
                     g_eph.using_fallback = 0u;
                     g_eph.cooldown_ticks = 1u; /* 500 ms drain before next file */
@@ -570,4 +716,73 @@ static void eph_sync_subsys_deactivate(const struct canopus_context_v1 *ctx)
     }
     (void)canopus_fw_unlink(EPH_TMP_PATH);
     g_eph.state = EPH_ST_IDLE;
+}
+
+
+static void eph_diag_dump_snapshot(const char *reason)
+{
+    uint32_t cur_gh = eph_now_gps_hour();
+    uint8_t i;
+    char d[256];
+    uint32_t dp;
+
+    dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "reason=");
+    dp = fg_append_str(d, dp, (uint32_t)sizeof(d), reason ? reason : "snap");
+    dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " ver=" O65M_CORE_MODULE_VERSION " cur_gh=");
+    dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), cur_gh);
+    dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " valid_mask=");
+    dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.local_valid_mask);
+    dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " rem_h=");
+    dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.local_min_rem_h);
+    dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " auto=");
+    dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.auto_enabled);
+    dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " gps_st=");
+    dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_gps.state);
+    dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " gps_fr=");
+    dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), g_gps.rx_frames);
+    dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " gps_sats=");
+    (void)fg_append_u32(d, dp, (uint32_t)sizeof(d), g_gps.last_sats);
+    gps_diag_log_line("SNAPSHOT", d);
+
+    /* 1. List all files in /data/user/gps (reveals any stock metadata/config files) */
+    gps_diag_dump_dir("GPS_DIR", EPH_DIR_PATH, (const char *)0, 32u);
+
+    /* 2. Deep ELPO binary audit for all 3 constellations */
+    for (i = 0u; i < 3u; i++) {
+        eph_val_diag_t vd;
+        uint8_t rem = 0u;
+        uint8_t ok = eph_validate_file_ex(s_eph_targets[i].dst_path, s_eph_targets[i].is_gr,
+                                          cur_gh, &rem, &vd);
+        dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "slug=");
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), s_eph_targets[i].api_slug);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " ok=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)ok);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " rc=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)vd.rc);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " sz=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), vd.fsz);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " nsat=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), vd.nsat);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " gh0=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), vd.gh0);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " ght=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), vd.gh_tail);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " rem=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)rem);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " w0=");
+        dp = gps_diag_append_hex32(d, dp, (uint32_t)sizeof(d), vd.w0);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " w1=");
+        dp = gps_diag_append_hex32(d, dp, (uint32_t)sizeof(d), vd.w1);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " w4=");
+        (void)gps_diag_append_hex32(d, dp, (uint32_t)sizeof(d), vd.w4);
+        gps_diag_log_line("ELPO_AUDIT", d);
+    }
+
+    /* 3. Enumerate GPS/GNSS uORB topics in /dev/uorb */
+    gps_diag_dump_dir("UORB_GPS", "/dev/uorb", "gps", 16u);
+    gps_diag_dump_dir("UORB_GNSS", "/dev/uorb", "gnss", 16u);
+
+    /* 4. Check sibling GPS/AGPS directories if present */
+    gps_diag_dump_dir("GPS_SIB", "/data/gps", (const char *)0, 16u);
+    gps_diag_dump_dir("GPS_SIB", "/data/log/gps", (const char *)0, 16u);
 }
