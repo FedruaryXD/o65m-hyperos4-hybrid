@@ -353,8 +353,8 @@ impl ApPatchOptions {
             enable_boot_hook: false,
             enable_ui_boost: true,
             enable_canopus: false,
-            fix_gnss_altitude: false,
-            fix_gnss_epo: false,
+            fix_gnss_altitude: true,
+            fix_gnss_epo: true,
             fix_wamr_multi_instance: true,
         }
     }
@@ -1058,6 +1058,15 @@ mod tests {
         );
         assert_eq!(RCS_MODEM_NEW.len(), RCS_MODEM_EXPECT.len());
         assert_eq!(RCS_POWER_LOG_NEW.len(), RCS_POWER_LOG_EXPECT.len());
+    }
+
+    #[test]
+    fn preset_all_enables_gnss_fixes() {
+        let opts = ApPatchOptions::preset_all();
+        assert!(opts.fix_gnss_altitude);
+        assert!(opts.fix_gnss_epo);
+        assert!(opts.needs_ap());
+        assert!(opts.needs_sensor());
     }
 
     #[test]

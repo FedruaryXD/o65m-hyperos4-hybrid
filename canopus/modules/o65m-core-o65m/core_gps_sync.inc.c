@@ -120,6 +120,16 @@ enum {
     GPS_SRC_NTP  = 2u,
 };
 
+enum {
+    NTP_STEP_SKIP    = 0u,
+    NTP_STEP_OK      = 1u,
+    NTP_STEP_SOCKET  = 2u,
+    NTP_STEP_CONNECT = 3u,
+    NTP_STEP_SEND    = 4u,
+    NTP_STEP_RECV    = 5u,
+    NTP_STEP_PARSE   = 6u,
+};
+
 typedef struct {
     volatile uint8_t  done;
     volatile uint8_t  ok;
@@ -128,6 +138,14 @@ typedef struct {
     uint64_t          utc_sec;
     uint32_t          utc_nsec;
     uint32_t          used_ip_be;
+    uint8_t           dns_step[2];
+    int16_t           dns_err[2];
+    uint32_t          dns_resolved_ip_be;
+    uint8_t           ntp_count;
+    uint32_t          ntp_cand_ip_be[3];
+    uint8_t           ntp_step[3];
+    int16_t           ntp_err[3];
+    int32_t           ntp_rx_bytes[3];
 } gps_ntp_worker_res_t;
 
 typedef struct {
@@ -187,14 +205,86 @@ static uint16_t gps_read_be16(const uint8_t *p)
  * Pure-C UDP DNS A-record query for `ntp.aliyun.com` + SNTPv4 client
  * Runs exclusively in the background NuttX worker task (never on UI thread).
  * -------------------------------------------------------------------------- */
-static int gps_udp_open_connected(uint32_t ip_be, uint16_t port, int timeout_sec)
+static int16_t gps_read_errno16(void)
+{
+    int *ep = canopus_fw_errno_location();
+    int v = ep ? *ep : 0;
+    if (v > 32767) return 32767;
+    if (v < -32768) return -32768;
+    return (int16_t)v;
+}
+
+static uint32_t gps_diag_append_ipv4(char *dst, uint32_t pos, uint32_t cap, uint32_t ip_be)
+{
+    pos = fg_append_u32(dst, pos, cap, (ip_be >> 0) & 0xFFu);
+    pos = fg_append_str(dst, pos, cap, ".");
+    pos = fg_append_u32(dst, pos, cap, (ip_be >> 8) & 0xFFu);
+    pos = fg_append_str(dst, pos, cap, ".");
+    pos = fg_append_u32(dst, pos, cap, (ip_be >> 16) & 0xFFu);
+    pos = fg_append_str(dst, pos, cap, ".");
+    return fg_append_u32(dst, pos, cap, (ip_be >> 24) & 0xFFu);
+}
+
+static const char *gps_ntp_step_name(uint8_t step)
+{
+    switch (step) {
+    case NTP_STEP_OK:      return "ok";
+    case NTP_STEP_SOCKET:  return "socket";
+    case NTP_STEP_CONNECT: return "connect";
+    case NTP_STEP_SEND:    return "send";
+    case NTP_STEP_RECV:    return "recv";
+    case NTP_STEP_PARSE:   return "parse";
+    default:               return "skip";
+    }
+}
+
+static void gps_diag_log_ntp_details(void)
+{
+    char d[192];
+    uint32_t dp, i;
+    uint8_t n = g_ntp_res.ntp_count;
+    if (n > 3u) n = 3u;
+
+    dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "s0=");
+    dp = fg_append_str(d, dp, (uint32_t)sizeof(d), gps_ntp_step_name(g_ntp_res.dns_step[0]));
+    dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " e0=");
+    dp = gps_diag_append_i32(d, dp, (uint32_t)sizeof(d), (int32_t)g_ntp_res.dns_err[0]);
+    dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " s1=");
+    dp = fg_append_str(d, dp, (uint32_t)sizeof(d), gps_ntp_step_name(g_ntp_res.dns_step[1]));
+    dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " e1=");
+    dp = gps_diag_append_i32(d, dp, (uint32_t)sizeof(d), (int32_t)g_ntp_res.dns_err[1]);
+    dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " res=");
+    (void)gps_diag_append_ipv4(d, dp, (uint32_t)sizeof(d), g_ntp_res.dns_resolved_ip_be);
+    gps_diag_log_line("NTP_DNS", d);
+
+    for (i = 0u; i < n; i++) {
+        dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "i=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), i);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " ip=");
+        dp = gps_diag_append_ipv4(d, dp, (uint32_t)sizeof(d), g_ntp_res.ntp_cand_ip_be[i]);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " step=");
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), gps_ntp_step_name(g_ntp_res.ntp_step[i]));
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " errno=");
+        dp = gps_diag_append_i32(d, dp, (uint32_t)sizeof(d), (int32_t)g_ntp_res.ntp_err[i]);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " rx=");
+        (void)gps_diag_append_i32(d, dp, (uint32_t)sizeof(d), g_ntp_res.ntp_rx_bytes[i]);
+        gps_diag_log_line("NTP_TRY", d);
+    }
+}
+
+static int gps_udp_open_connected(uint32_t ip_be, uint16_t port, int timeout_sec,
+                                  uint8_t *out_step, int16_t *out_err)
 {
     int sock;
     gps_nuttx_timeval_t tv;
     gps_sockaddr_in_t sa;
 
     sock = canopus_fw_socket(GPS_NUTTX_AF_INET, GPS_NUTTX_SOCK_DGRAM, 0);
-    if (sock < 0) return -1;
+    if (sock < 0) {
+        if (out_step) *out_step = NTP_STEP_SOCKET;
+        if (out_err)  *out_err  = gps_read_errno16();
+        return -1;
+    }
 
     tv.tv_sec = (int64_t)timeout_sec;
     tv.tv_usec = 0;
@@ -209,6 +299,8 @@ static int gps_udp_open_connected(uint32_t ip_be, uint16_t port, int timeout_sec
     sa.sin_addr   = ip_be;
 
     if (canopus_fw_connect(sock, &sa, (uint32_t)sizeof(sa)) < 0) {
+        if (out_step) *out_step = NTP_STEP_CONNECT;
+        if (out_err)  *out_err  = gps_read_errno16();
         (void)canopus_fw_close(sock);
         return -1;
     }
@@ -272,7 +364,7 @@ static uint32_t gps_dns_parse_a_reply(const uint8_t *rsp, uint32_t len, uint16_t
     return 0u;
 }
 
-static uint32_t gps_dns_resolve_aliyun_ntp(uint32_t dns_ip_be)
+static uint32_t gps_dns_resolve_aliyun_ntp(uint32_t dns_ip_be, uint8_t *out_step, int16_t *out_err)
 {
     /* Standard DNS A-record query for "ntp.aliyun.com" (32 bytes) */
     static const uint8_t k_dns_req[32] = {
@@ -290,21 +382,37 @@ static uint32_t gps_dns_resolve_aliyun_ntp(uint32_t dns_ip_be)
         0x00u, 0x01u  /* QCLASS = IN */
     };
     uint8_t rsp[256];
+    uint32_t ip;
     int sock, nr;
 
+    if (out_step) *out_step = NTP_STEP_SKIP;
+    if (out_err)  *out_err  = 0;
     if (g_ntp_res.cancel_req) return 0u;
-    sock = gps_udp_open_connected(dns_ip_be, GPS_DNS_PORT, GPS_NTP_SOCK_TIMEOUT_SEC);
+    sock = gps_udp_open_connected(dns_ip_be, GPS_DNS_PORT, GPS_NTP_SOCK_TIMEOUT_SEC, out_step, out_err);
     if (sock < 0) return 0u;
 
     if (canopus_fw_send(sock, k_dns_req, (uint32_t)sizeof(k_dns_req), 0) != (int)sizeof(k_dns_req)) {
+        if (out_step) *out_step = NTP_STEP_SEND;
+        if (out_err)  *out_err  = gps_read_errno16();
         (void)canopus_fw_close(sock);
         return 0u;
     }
     nr = canopus_fw_recv(sock, rsp, (uint32_t)sizeof(rsp), 0);
+    if (nr < 12) {
+        if (out_step) *out_step = NTP_STEP_RECV;
+        if (out_err)  *out_err  = (nr < 0) ? gps_read_errno16() : (int16_t)0;
+        (void)canopus_fw_close(sock);
+        return 0u;
+    }
     (void)canopus_fw_close(sock);
-    if (nr < 12) return 0u;
 
-    return gps_dns_parse_a_reply(rsp, (uint32_t)nr, 0x4F36u);
+    ip = gps_dns_parse_a_reply(rsp, (uint32_t)nr, 0x4F36u);
+    if (ip == 0u) {
+        if (out_step) *out_step = NTP_STEP_PARSE;
+        return 0u;
+    }
+    if (out_step) *out_step = NTP_STEP_OK;
+    return ip;
 }
 
 static int gps_sntp_parse_reply(const uint8_t *rsp, uint32_t len,
@@ -340,28 +448,46 @@ static int gps_sntp_parse_reply(const uint8_t *rsp, uint32_t len,
     return 0;
 }
 
-static int gps_sntp_query_ip(uint32_t ip_be, uint64_t *out_sec, uint32_t *out_nsec)
+static int gps_sntp_query_ip(uint32_t ip_be, uint64_t *out_sec, uint32_t *out_nsec,
+                             uint8_t *out_step, int16_t *out_err, int32_t *out_rx)
 {
     uint8_t req[48];
     uint8_t rsp[64];
-    int sock, nr;
+    int sock, nr, prc;
 
+    if (out_step) *out_step = NTP_STEP_SKIP;
+    if (out_err)  *out_err  = 0;
+    if (out_rx)   *out_rx   = -1;
     if (ip_be == 0u || g_ntp_res.cancel_req) return -1;
     gps_memzero(req, (uint32_t)sizeof(req));
     req[0] = 0x23u; /* LI=0, VN=4, Mode=3 (Client) */
 
-    sock = gps_udp_open_connected(ip_be, GPS_NTP_PORT, GPS_NTP_SOCK_TIMEOUT_SEC);
+    sock = gps_udp_open_connected(ip_be, GPS_NTP_PORT, GPS_NTP_SOCK_TIMEOUT_SEC, out_step, out_err);
     if (sock < 0) return -1;
 
     if (canopus_fw_send(sock, req, (uint32_t)sizeof(req), 0) != (int)sizeof(req)) {
+        if (out_step) *out_step = NTP_STEP_SEND;
+        if (out_err)  *out_err  = gps_read_errno16();
         (void)canopus_fw_close(sock);
         return -1;
     }
     nr = canopus_fw_recv(sock, rsp, (uint32_t)sizeof(rsp), 0);
+    if (out_rx) *out_rx = (int32_t)nr;
+    if (nr < 48) {
+        if (out_step) *out_step = NTP_STEP_RECV;
+        if (out_err)  *out_err  = (nr < 0) ? gps_read_errno16() : (int16_t)0;
+        (void)canopus_fw_close(sock);
+        return -1;
+    }
     (void)canopus_fw_close(sock);
-    if (nr < 48) return -1;
 
-    return gps_sntp_parse_reply(rsp, (uint32_t)nr, out_sec, out_nsec);
+    prc = gps_sntp_parse_reply(rsp, (uint32_t)nr, out_sec, out_nsec);
+    if (prc != 0) {
+        if (out_step) *out_step = NTP_STEP_PARSE;
+        return -1;
+    }
+    if (out_step) *out_step = NTP_STEP_OK;
+    return 0;
 }
 
 static int gps_ntp_worker_main(int argc, char *argv[])
@@ -377,9 +503,20 @@ static int gps_ntp_worker_main(int argc, char *argv[])
     (void)argv;
 
     /* Step 1: Resolve ntp.aliyun.com via Aliyun Public DNS (223.5.5.5 -> 223.6.6.6) */
-    resolved_ip = gps_dns_resolve_aliyun_ntp(gps_ipv4_be(223u, 5u, 5u, 5u));
-    if (resolved_ip == 0u && !g_ntp_res.cancel_req) {
-        resolved_ip = gps_dns_resolve_aliyun_ntp(gps_ipv4_be(223u, 6u, 6u, 6u));
+    {
+        uint8_t dstep = NTP_STEP_SKIP;
+        int16_t derr  = 0;
+        resolved_ip = gps_dns_resolve_aliyun_ntp(gps_ipv4_be(223u, 5u, 5u, 5u), &dstep, &derr);
+        g_ntp_res.dns_step[0] = dstep;
+        g_ntp_res.dns_err[0]  = derr;
+        if (resolved_ip == 0u && !g_ntp_res.cancel_req) {
+            dstep = NTP_STEP_SKIP;
+            derr  = 0;
+            resolved_ip = gps_dns_resolve_aliyun_ntp(gps_ipv4_be(223u, 6u, 6u, 6u), &dstep, &derr);
+            g_ntp_res.dns_step[1] = dstep;
+            g_ntp_res.dns_err[1]  = derr;
+        }
+        g_ntp_res.dns_resolved_ip_be = resolved_ip;
     }
 
     if (resolved_ip != 0u) {
@@ -395,8 +532,18 @@ static int gps_ntp_worker_main(int argc, char *argv[])
     for (i = 0u; i < ncand; i++) {
         uint64_t sec = 0ULL;
         uint32_t nsec = 0u;
+        uint8_t step = NTP_STEP_SKIP;
+        int16_t errv = 0;
+        int32_t rx   = -1;
+        int rc;
         if (g_ntp_res.cancel_req) break;
-        if (gps_sntp_query_ip(candidates[i], &sec, &nsec) == 0) {
+        g_ntp_res.ntp_cand_ip_be[i] = candidates[i];
+        g_ntp_res.ntp_count = (uint8_t)(i + 1u);
+        rc = gps_sntp_query_ip(candidates[i], &sec, &nsec, &step, &errv, &rx);
+        g_ntp_res.ntp_step[i]     = step;
+        g_ntp_res.ntp_err[i]      = errv;
+        g_ntp_res.ntp_rx_bytes[i] = rx;
+        if (rc == 0) {
             g_ntp_res.utc_sec    = sec;
             g_ntp_res.utc_nsec   = nsec;
             g_ntp_res.used_ip_be = candidates[i];
@@ -556,13 +703,7 @@ static int32_t gps_ntp_start(const struct canopus_context_v1 *ctx, uint8_t from_
         return -1;
     }
 
-    g_ntp_res.done       = 0u;
-    g_ntp_res.ok         = 0u;
-    g_ntp_res.cancel_req = 0u;
-    g_ntp_res.err_stage  = 0u;
-    g_ntp_res.utc_sec    = 0ULL;
-    g_ntp_res.utc_nsec   = 0u;
-    g_ntp_res.used_ip_be = 0u;
+    gps_memzero((void *)&g_ntp_res, (uint32_t)sizeof(g_ntp_res));
     __asm__ volatile("" ::: "memory");
 
     pid = CALL_FW(fn_gps_task_create_t, GPS_SYNC_FW_TASK_CREATE)(
@@ -635,14 +776,9 @@ static int32_t gps_sync_start(const struct canopus_context_v1 *ctx)
         adp = fg_append_str(ad, adp, (uint32_t)sizeof(ad), " errno=");
         (void)gps_diag_append_i32(ad, adp, (uint32_t)sizeof(ad), (int32_t)alt_err);
         gps_diag_log_line("GPS_ALT_OPEN", ad);
-#ifdef CANOPUS_SUP_NUTTX_CLOSE
         if (alt_fd >= 0) {
-            mvg_nuttx_close_fn close_fn = (mvg_nuttx_close_fn)(uintptr_t)CANOPUS_SUP_NUTTX_CLOSE;
-            (void)close_fn(alt_fd);
+            (void)canopus_fw_close(alt_fd);
         }
-#else
-        (void)alt_fd;
-#endif
         g_gps.last_rc = g_gps.fd;
         /* sensor_gps0 unavailable (and gnss_info0 struct layout is not yet verified):
          * record node presence and automatically fall back to Aliyun NTP. */
@@ -792,16 +928,34 @@ static void gps_sync_subsys_tick(const struct canopus_context_v1 *ctx)
             uint8_t ok = g_ntp_res.ok;
             uint64_t sec = g_ntp_res.utc_sec;
             uint32_t nsec = g_ntp_res.utc_nsec;
+            gps_diag_log_ntp_details();
             {
-                char d[144];
-                uint32_t dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "ok=");
+                nb_timespec_t cur_ts;
+                int64_t diff64;
+                int32_t delta32;
+                char d[192];
+                uint32_t dp;
+                cur_ts.tv_sec = 0;
+                cur_ts.tv_nsec = 0;
+                (void)CALL_FW(fn_clock_gettime_t, FW_NUTTX_CLOCK_GETTIME)(0u, &cur_ts);
+                diff64 = (ok && sec > 0ULL) ? ((int64_t)sec - cur_ts.tv_sec) : 0LL;
+                if (diff64 > 2147483647LL) delta32 = 2147483647;
+                else if (diff64 < -2147483647LL) delta32 = -2147483647;
+                else delta32 = (int32_t)diff64;
+                dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "ok=");
                 dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)ok);
                 dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " err_stage=");
                 dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_ntp_res.err_stage);
+                dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " elapsed_ms=");
+                dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_gps.elapsed_ticks * 500u);
                 dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " ip=");
-                dp = gps_diag_append_hex32(d, dp, (uint32_t)sizeof(d), g_ntp_res.used_ip_be);
+                dp = gps_diag_append_ipv4(d, dp, (uint32_t)sizeof(d), g_ntp_res.used_ip_be);
+                dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " before=");
+                dp = nb_append_i64(d, dp, (uint32_t)sizeof(d), cur_ts.tv_sec);
                 dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " utc=");
-                (void)nb_append_i64(d, dp, (uint32_t)sizeof(d), (int64_t)sec);
+                dp = nb_append_i64(d, dp, (uint32_t)sizeof(d), (int64_t)sec);
+                dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " delta=");
+                (void)gps_diag_append_i32(d, dp, (uint32_t)sizeof(d), delta32);
                 gps_diag_log_line("NTP_DONE", d);
             }
             gps_ntp_try_reap(0);
@@ -818,6 +972,7 @@ static void gps_sync_subsys_tick(const struct canopus_context_v1 *ctx)
         }
         if (g_gps.elapsed_ticks >= GPS_NTP_TIMEOUT_TICKS) {
             uint8_t fail_st = g_gps.ntp_from_fallback ? GPS_ST_TIMEOUT : GPS_ST_ERR_NTP;
+            gps_diag_log_ntp_details();
             gps_diag_log_line("NTP_TIMEOUT", g_gps.ntp_from_fallback ? "from_fallback=1" : "from_fallback=0");
             gps_sync_stop(fail_st);
             (void)mvg_show_island("阿里云 NTP 对时超时", "请检查网络连接后重试",
