@@ -1,6 +1,6 @@
 /*
  * core_eph_sync.inc.c — On-Demand & Auto-Renew eSIM / BtNet A-GNSS Ephemeris
- *                       (Airoha AG3335M ELPO) Direct Updater (o65m_core v1.5.11)
+ *                       (Airoha AG3335M ELPO) Direct Updater (o65m_core v1.5.15)
  *
  * Included by o65m_core.c after core_gps_sync.inc.c.
  *
@@ -19,13 +19,14 @@
  *   - ZERO polling when idle: auto-renew checks local ELPO header GPS-hour at most
  *     once every 6 hours (after a 90 s post-boot settle delay) and triggers a
  *     ~95 KB HTTPS refresh ONLY when < 24 h remain (or a constellation is missing).
- *   - Primary endpoint: Cloudflare Pages edge-cached proxy
- *       https://canopus-store-o65m.pages.dev/api/ephemeris/{gps,bds,gal}
- *     Automatic fallback:
+ *   - Primary endpoint: direct upstream CDN (avoids cold-cache relay stalls)
  *       https://download.sxsznb.cn/api/Ephemeris/{gps,bds,gal}
- *   - Strict binary validation (size, 72B alignment, header bitmask, 18-word XOR
- *     checksum, and GPS-hour freshness) before atomic unlink + rename so a bad
- *     or HTML response can never corrupt working ephemeris data.
+ *     Automatic fallback: edge-cached relay proxy
+ *       https://canopus-store-o65m.pages.dev/api/ephemeris/{gps,bds,gal}
+ *   - Strict binary validation (size, 72B alignment, 12-segment structure, BD/GAL
+ *     header bitmask & XOR, first + tail record 18-word XOR & GPS-hour span, and
+ *     freshness) before atomic rename so a bad, truncated, or HTML response can
+ *     never overwrite working ephemeris data.
  */
 
 #define EPH_FW_CURL_MAIN            0x60769255u
@@ -35,12 +36,12 @@ typedef int (*fn_eph_open_t)(const char *path, int oflags, int mode);
 #define EPH_TMP_PATH                "/data/user/gps/.elpo_dl.tmp"
 #define EPH_AUTO_CFG_PATH           "/data/canopus/o65m_core_eph_auto"
 
-#define EPH_PRIMARY_BASE_URL        "https://canopus-store-o65m.pages.dev/api/ephemeris/"
-#define EPH_FALLBACK_BASE_URL       "https://download.sxsznb.cn/api/Ephemeris/"
+#define EPH_PRIMARY_BASE_URL        "https://download.sxsznb.cn/api/Ephemeris/"
+#define EPH_FALLBACK_BASE_URL       "https://canopus-store-o65m.pages.dev/api/ephemeris/"
 
 #define EPH_CURL_TASK_PRIO          60
 #define EPH_CURL_TASK_STACK         16384
-#define EPH_FILE_TIMEOUT_TICKS      72u     /* 72 * 500 ms = 36 s per file hard cap */
+#define EPH_FILE_TIMEOUT_TICKS      48u     /* 48 * 500 ms = 24 s per file hard cap */
 #define EPH_BOOT_SETTLE_TICKS       180u    /* 90 s after activate before auto-check */
 #define EPH_AUTO_CHECK_INTERVAL     43200u  /* 6 h of foreground ticks */
 #define EPH_AUTO_FAIL_COOLDOWN      7200u   /* 1 h cooldown after failed auto-sync */
@@ -149,32 +150,65 @@ static void eph_save_auto_pref(uint8_t enabled)
     }
 }
 
-/* Validate an Airoha AG3335M ELPO binary file.
+static uint32_t eph_popcount32(uint32_t v)
+{
+    uint32_t c = 0u;
+    while (v != 0u) {
+        v &= (v - 1u);
+        c++;
+    }
+    return c;
+}
+
+static uint8_t eph_check_record_xor(const uint32_t *rec)
+{
+    uint32_t xor_sum = 0u;
+    uint32_t i;
+    for (i = 0u; i < 17u; i++) {
+        xor_sum ^= rec[i];
+    }
+    return (xor_sum == rec[17]) ? 1u : 0u;
+}
+
+/* Validate an Airoha AG3335M ELPO binary file (header, size/segment alignment,
+ * first & tail 72-byte records' 18-word XOR checksums, and GPS-hour span/freshness).
  * Returns 1 if structurally valid and not expired, and writes remaining hours (0..72). */
 static uint8_t eph_validate_file(const char *path, uint8_t is_gr, uint32_t cur_gh, uint8_t *out_rem_h)
 {
     int fd;
     int64_t fsz;
+    uint32_t fsz_u;
+    uint32_t total_recs;
+    uint32_t data_recs;
     uint32_t words[36]; /* 144 bytes = 2 x 72B records */
+    uint32_t tail_rec[18];
     uint32_t need_bytes = is_gr ? 72u : 144u;
+    uint32_t tail_off;
     const uint32_t *rec;
-    uint32_t xor_sum = 0u;
     uint32_t gh0;
-    uint32_t i;
+    uint32_t gh_tail;
 
     if (out_rem_h) *out_rem_h = 0u;
     fd = ((fn_eph_open_t)(uintptr_t)EPH_FW_NUTTX_OPEN)(path, EPH_O_RDONLY, 0);
     if (fd < 0) return 0u;
 
     fsz = canopus_fw_lseek(fd, 0, EPH_SEEK_END);
-    if (fsz < (int64_t)EPH_MIN_FILE_BYTES || fsz > (int64_t)EPH_MAX_FILE_BYTES ||
-        (((uint32_t)fsz) % 72u) != 0u) {
+    if (fsz < (int64_t)EPH_MIN_FILE_BYTES || fsz > (int64_t)EPH_MAX_FILE_BYTES) {
         (void)canopus_fw_close(fd);
         return 0u;
     }
+    fsz_u = (uint32_t)fsz;
+    if ((fsz_u % 72u) != 0u) {
+        (void)canopus_fw_close(fd);
+        return 0u;
+    }
+    total_recs = fsz_u / 72u;
+    tail_off = fsz_u - 72u;
 
     if (canopus_fw_lseek(fd, 0, EPH_SEEK_SET) != 0 ||
-        canopus_fw_read(fd, words, need_bytes) != (int)need_bytes) {
+        canopus_fw_read(fd, words, need_bytes) != (int)need_bytes ||
+        canopus_fw_lseek(fd, (int32_t)tail_off, EPH_SEEK_SET) != (int64_t)tail_off ||
+        canopus_fw_read(fd, tail_rec, 72u) != 72) {
         (void)canopus_fw_close(fd);
         return 0u;
     }
@@ -182,19 +216,26 @@ static uint8_t eph_validate_file(const char *path, uint8_t is_gr, uint32_t cur_g
 
     if (!is_gr) {
         /* 72-byte BD/GAL header: satellite bitmasks at +0x04 (words[1]) and +0x10 (words[4]) */
+        uint32_t nsat;
         if ((words[1] | words[4]) == 0u) return 0u;
+        if (!eph_check_record_xor(&words[0])) return 0u;
+        nsat = eph_popcount32(words[1]) + eph_popcount32(words[4]);
+        if (total_recs <= 1u || nsat == 0u) return 0u;
+        data_recs = total_recs - 1u;
+        if (data_recs != (nsat * 12u)) return 0u;
         rec = &words[18];
     } else {
+        if (total_recs < 12u || (total_recs % 12u) != 0u) return 0u;
         rec = &words[0];
     }
 
-    for (i = 0u; i < 17u; i++) {
-        xor_sum ^= rec[i];
-    }
-    if (xor_sum != rec[17]) return 0u;
+    if (!eph_check_record_xor(rec)) return 0u;
+    if (!eph_check_record_xor(tail_rec)) return 0u;
 
     gh0 = rec[0] & 0x00FFFFFFu;
+    gh_tail = tail_rec[0] & 0x00FFFFFFu;
     if (gh0 < EPH_MIN_GPS_HOUR || gh0 > EPH_MAX_GPS_HOUR) return 0u;
+    if (gh_tail < gh0 || gh_tail > gh0 + EPH_VALID_HOURS || (gh_tail - gh0) < 60u) return 0u;
 
     if (cur_gh >= EPH_MIN_GPS_HOUR) {
         if (cur_gh + 12u < gh0) return 0u; /* absurdly far in future */
@@ -255,9 +296,9 @@ static int eph_launch_current_file(void)
     argv_curl[2]  = (char *)(uintptr_t)"-L";
     argv_curl[3]  = (char *)(uintptr_t)"--create-dirs";
     argv_curl[4]  = (char *)(uintptr_t)"--connect-timeout";
-    argv_curl[5]  = (char *)(uintptr_t)"15";
+    argv_curl[5]  = (char *)(uintptr_t)"8";
     argv_curl[6]  = (char *)(uintptr_t)"--max-time";
-    argv_curl[7]  = (char *)(uintptr_t)"30";
+    argv_curl[7]  = (char *)(uintptr_t)"20";
     argv_curl[8]  = (char *)(uintptr_t)"-o";
     argv_curl[9]  = (char *)(uintptr_t)EPH_TMP_PATH;
     argv_curl[10] = g_eph.cur_url;
@@ -489,7 +530,7 @@ static void eph_sync_subsys_tick(const struct canopus_context_v1 *ctx)
             } else {
                 g_eph.file_ticks++;
                 if (g_eph.file_ticks >= EPH_FILE_TIMEOUT_TICKS) {
-                    /* curl has --max-time 30; keep waiting politely until reaped,
+                    /* curl has --max-time 20; keep waiting politely until reaped,
                      * just cap counter to avoid wrap. */
                     g_eph.file_ticks = EPH_FILE_TIMEOUT_TICKS;
                 }
