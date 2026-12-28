@@ -394,16 +394,50 @@ static inline int sleep_rec_extract(const uint8_t *rec,
     return 1;
 }
 
+/* Prefer main sleep independently for each metric. When all main segments
+ * lack the metric, aggregate naps instead. Only round after accumulation. */
+struct sleep_weighted_metric {
+    uint32_t sum;
+    uint32_t minutes;
+    uint8_t main_only;
+};
+
+struct sleep_daily_metrics {
+    struct sleep_weighted_metric hr;
+    struct sleep_weighted_metric spo2;
+};
+
+static inline void sleep_metric_add(struct sleep_weighted_metric *m,
+                                    uint8_t value, uint32_t minutes, int main)
+{
+    if (!value || (!main && m->main_only)) return;
+    if (main && !m->main_only) {
+        m->main_only = 1u;
+        m->sum = m->minutes = 0u;
+    }
+    m->sum += value * minutes;
+    m->minutes += minutes;
+}
+
+static inline uint8_t sleep_metric_mean(const struct sleep_weighted_metric *m)
+{
+    return m->minutes ? (uint8_t)((m->sum + m->minutes / 2u) / m->minutes) : 0u;
+}
+
+static inline void sleep_daily_add(struct sleep_daily_metrics *m, uint8_t hr,
+                                   uint8_t spo2, uint32_t minutes, int main)
+{
+    sleep_metric_add(&m->hr, hr, minutes, main);
+    sleep_metric_add(&m->spo2, spo2, minutes, main);
+}
+
 static inline int sleep_h4_parse_view_file(const uint8_t *buf, uint32_t len,
                                            struct sleep_h4_summary *out)
 {
     uint32_t count;
     uint32_t latest_date = 0u;
     uint32_t i;
-    uint32_t hr_wsum = 0u;
-    uint32_t hr_wden = 0u;
-    uint32_t sp_wsum = 0u;
-    uint32_t sp_wden = 0u;
+    struct sleep_daily_metrics metrics = {0};
 
     if (buf == 0 || out == 0 || len < O65M_SLEEP_REC_SIZE) {
         return -1;
@@ -475,6 +509,7 @@ static inline int sleep_h4_parse_view_file(const uint8_t *buf, uint32_t len,
         s_loc = (uint32_t)((int64_t)start_ts + (int64_t)tz_sec);
         e_loc = (uint32_t)((int64_t)stop_ts + (int64_t)tz_sec);
         out->tz_sec = tz_sec;
+        sleep_daily_add(&metrics, hr, spo2, dur_min, dur_sec >= O65M_SLEEP_LONG_MIN_SEC);
 
         if (dur_sec >= O65M_SLEEP_LONG_MIN_SEC) {
             /* Main long sleep (>= 3h, matching stock is_long_sleep @ 0x608fc224) */
@@ -491,14 +526,6 @@ static inline int sleep_h4_parse_view_file(const uint8_t *buf, uint32_t len,
             if (out->segment_count == 0u || stop_ts > out->end_ts_utc) {
                 out->end_ts_utc = stop_ts;
             }
-            if (hr > 0u) {
-                hr_wsum += (uint32_t)hr * dur_min;
-                hr_wden += dur_min;
-            }
-            if (spo2 > 0u) {
-                sp_wsum += (uint32_t)spo2 * dur_min;
-                sp_wden += dur_min;
-            }
             if (out->segment_count < 255u) {
                 out->segment_count++;
             }
@@ -513,23 +540,11 @@ static inline int sleep_h4_parse_view_file(const uint8_t *buf, uint32_t len,
                 np->avg_spo2 = spo2;
             }
             out->nap_total_min = (uint16_t)(out->nap_total_min + dur_min);
-            if (hr_wden == 0u && hr > 0u) {
-                hr_wsum += (uint32_t)hr * dur_min;
-                hr_wden += dur_min;
-            }
-            if (sp_wden == 0u && spo2 > 0u) {
-                sp_wsum += (uint32_t)spo2 * dur_min;
-                sp_wden += dur_min;
-            }
         }
     }
 
-    if (hr_wden > 0u) {
-        out->avg_hr = (uint8_t)((hr_wsum + hr_wden / 2u) / hr_wden);
-    }
-    if (sp_wden > 0u) {
-        out->avg_spo2 = (uint8_t)((sp_wsum + sp_wden / 2u) / sp_wden);
-    }
+    out->avg_hr = sleep_metric_mean(&metrics.hr);
+    out->avg_spo2 = sleep_metric_mean(&metrics.spo2);
 
     if (out->segment_count > 0u && out->total_min > 0u) {
         out->has_data = 1u;
@@ -1054,6 +1069,7 @@ static inline int sleep_h4_parse_sync_target(const char *txt, uint32_t len,
 static inline int sleep_h4_parse_view_history(const uint8_t *buf, uint32_t len,
                                               struct sleep_h4_history *out)
 {
+    struct sleep_daily_metrics metrics[SLEEP_H4_HISTORY_MAX] = {0};
     uint32_t count;
     uint32_t i;
     uint32_t j;
@@ -1125,18 +1141,15 @@ static inline int sleep_h4_parse_view_history(const uint8_t *buf, uint32_t len,
 
         if (found >= 0) {
             struct sleep_h4_day_item *d = &out->days[found];
+            sleep_daily_add(&metrics[found], hr, spo2, dur_min, is_long);
             if (is_long) {
                 d->total_min += dur_min;
                 if (d->segment_count == 0u || s_loc < d->start_ts_local) d->start_ts_local = s_loc;
                 if (d->segment_count == 0u || e_loc > d->end_ts_local) d->end_ts_local = e_loc;
                 if (d->segment_count < 255u) d->segment_count++;
-                if (hr > 0u) d->avg_hr = hr;
-                if (spo2 > 0u) d->avg_spo2 = spo2;
             } else {
                 d->nap_min = (uint16_t)(d->nap_min + dur_min);
                 if (d->nap_count < 255u) d->nap_count++;
-                if (d->avg_hr == 0u && hr > 0u) d->avg_hr = hr;
-                if (d->avg_spo2 == 0u && spo2 > 0u) d->avg_spo2 = spo2;
             }
             continue;
         }
@@ -1155,14 +1168,15 @@ static inline int sleep_h4_parse_view_history(const uint8_t *buf, uint32_t len,
             }
             for (j = (uint32_t)out->count - 1u; j > ins; j--) {
                 out->days[j] = out->days[j - 1u];
+                metrics[j] = metrics[j - 1u];
             }
             out->days[ins].date_yyyymmdd = date;
             out->days[ins].total_min = is_long ? dur_min : 0u;
             out->days[ins].nap_min = is_long ? 0u : (uint16_t)dur_min;
             out->days[ins].start_ts_local = is_long ? s_loc : 0u;
             out->days[ins].end_ts_local = is_long ? e_loc : 0u;
-            out->days[ins].avg_hr = hr;
-            out->days[ins].avg_spo2 = spo2;
+            metrics[ins] = (struct sleep_daily_metrics){0};
+            sleep_daily_add(&metrics[ins], hr, spo2, dur_min, is_long);
             out->days[ins].score = 0u;
             out->days[ins].animal = SLEEP_ANIMAL_NONE;
             out->days[ins].segment_count = is_long ? 1u : 0u;
@@ -1174,6 +1188,8 @@ static inline int sleep_h4_parse_view_history(const uint8_t *buf, uint32_t len,
         uint32_t main_days = 0u;
         for (i = 0u; i < out->count; i++) {
             struct sleep_h4_day_item *d = &out->days[i];
+            d->avg_hr = sleep_metric_mean(&metrics[i].hr);
+            d->avg_spo2 = sleep_metric_mean(&metrics[i].spo2);
             if (d->total_min > 0u) {
                 struct sleep_h4_summary tmp;
                 tmp.has_data = 1u;
