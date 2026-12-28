@@ -1,5 +1,5 @@
 /*
- * music_player.c (v1.3.3) — Native Speaker Music Player for REDMI Watch 5 eSIM (o65m)
+ * music_player.c (v1.3.4) — Native Speaker Music Player for REDMI Watch 5 eSIM (o65m)
  *
  * Target: miwear.watch.o65m FW 3.110.078 (XRING T1 Cortex-M55 / NuttX FLAT)
  *
@@ -48,7 +48,7 @@
 #include <stdint.h>
 
 #define MP_MODULE_ID       "music_player"
-#define MP_MODULE_VERSION  "1.3.3"
+#define MP_MODULE_VERSION  "1.3.4"
 #define MP_CFG_FILE        "player_cfg.bin"
 #define MP_SYNC_CFG_FILE   "sync_url.txt"
 #define MP_SYNC_TMP_PATH   "/data/canopus/mp_sync.tmp"
@@ -1222,6 +1222,7 @@ static struct {
     volatile int     last_ret;
     volatile uint8_t need_auto_next;
 
+    uint8_t  shutting_down;
     int32_t  poll_timer_id;
     int32_t  fg_timer_id;
     uint32_t last_pos_ms;
@@ -1435,6 +1436,7 @@ static int call_mp_set_volume_bits(void *handle, uint32_t f32_bits)
  */
 static void mp_fs_sync_vol_ui(void);
 static void mp_sync_timers(const struct canopus_context_v1 *ctx);
+static uint32_t mp_now_ms(const struct canopus_context_v1 *ctx);
 
 static const o65m_mvg_api_v1_t *mp_get_mvg_api(const struct canopus_context_v1 *ctx)
 {
@@ -1784,6 +1786,8 @@ static void mp_scan_library(void)
     }
 }
 
+#include "music_sleep.inc.c"
+
 /* ---- mediad persistent handle engine ---- */
 
 static void on_media_event(void *cookie, int event, int ret, const char *extra)
@@ -1802,7 +1806,7 @@ static void on_media_event(void *cookie, int event, int ret, const char *extra)
     }
 }
 
-static void mp_stop_and_close(void)
+static void mp_close_handle(void)
 {
     if (s_pl.mp != 0) {
         fn_mp_simple_t fn_stop = (fn_mp_simple_t)(uintptr_t)FW_MP_STOP;
@@ -1828,6 +1832,12 @@ static void mp_stop_and_close(void)
     mp_sync_timers(s_pl.ctx);
 }
 
+static void mp_stop_and_close(void)
+{
+    mp_cancel_sleep();
+    mp_close_handle();
+}
+
 static int mp_ensure_handle(void)
 {
     fn_mp_open_t fn_open = (fn_mp_open_t)(uintptr_t)FW_MP_OPEN;
@@ -1847,7 +1857,7 @@ static int mp_ensure_handle(void)
             s_pl.ui_last_sec = 0xFFFFFFFFu;
             return 0;
         }
-        mp_stop_and_close();
+        mp_close_handle();
     }
 
     /*
@@ -1902,6 +1912,9 @@ static int mp_play_index(uint32_t idx)
         s_pl.last_rc = -2;
         return -2;
     }
+    /* An idle deadline may expire between two background ticks. */
+    if (!s_pl.playing && !s_pl.paused && !s_pl.need_auto_next && s_pl.sleep_end_ms)
+        (void)mp_sleep_due(mp_now_ms(s_pl.ctx));
     idx = idx % s_pl.track_count;
     s_pl.cur_index = idx;
     s_pl.need_auto_next = 0u;
@@ -1923,7 +1936,7 @@ static int mp_play_index(uint32_t idx)
     s_pl.last_ret = 0;
     rc = fn_prep(s_pl.mp, s_pl.tracks[idx].path, 0);
     if (rc < 0) {
-        mp_stop_and_close();
+        mp_close_handle();
         mp_hold_wakelock();
         rc = mp_ensure_handle();
         if (rc == 0) {
@@ -2057,8 +2070,7 @@ static uint32_t mp_sleep_preset_min(uint8_t idx)
 static void mp_set_sleep_minutes(const struct canopus_context_v1 *ctx, uint32_t mins)
 {
     if (mins == 0u) {
-        s_pl.sleep_preset_idx = 0u;
-        s_pl.sleep_end_ms = 0u;
+        mp_cancel_sleep();
         mp_sync_timers(ctx);
         return;
     }
@@ -3060,10 +3072,7 @@ static void mp_on_poll_tick(const struct canopus_context_v1 *ctx,
     s_pl.last_a2dp_state = cur_a2dp;
 
     /* 2. Sleep timer check */
-    if (s_pl.sleep_end_ms != 0u && (s_pl.playing || s_pl.paused) &&
-        (int32_t)(mp_now_ms(ctx) - s_pl.sleep_end_ms) >= 0) {
-        s_pl.sleep_end_ms = 0u;
-        s_pl.sleep_preset_idx = 0u;
+    if (s_pl.sleep_end_ms && mp_sleep_due(mp_now_ms(ctx))) {
         mp_stop_and_close();
         mp_save_cfg(ctx);
     }
@@ -3094,18 +3103,12 @@ static void mp_on_poll_tick(const struct canopus_context_v1 *ctx,
     mp_sync_timers(ctx);
 }
 
-static int mp_need_bg_timer(void)
-{
-    return (s_pl.playing || s_pl.need_auto_next ||
-            s_pl.sleep_end_ms != 0u || s_pl.sync_active) ? 1 : 0;
-}
-
 static int mp_need_fg_timer(void)
 {
     if (s_pl.ui_open || s_pl.fs_open || s_pl.fs_close_pending || s_pl.sync_need_rescan) {
         return 1;
     }
-    if (s_pl.island_pill_id != 0u || s_pl.island_dirty) {
+    if (s_pl.island_pill_id != 0u || (s_pl.island_dirty && !s_pl.island_dismissed)) {
         return 1;
     }
     if ((s_pl.playing || s_pl.paused) && !s_pl.island_dismissed) {
@@ -3213,6 +3216,7 @@ static void mp_on_fg_tick(const struct canopus_context_v1 *ctx,
 
 static void mp_sync_timers(const struct canopus_context_v1 *ctx)
 {
+    if (s_pl.shutting_down) return;
     int need_bg = mp_need_bg_timer();
     int need_fg = mp_need_fg_timer();
 
@@ -4198,6 +4202,7 @@ static int32_t mod_prepare(const struct canopus_context_v1 *ctx)
 static int32_t mod_activate(const struct canopus_context_v1 *ctx)
 {
     (void)mod_prepare(ctx);
+    s_pl.shutting_down = 0u;
     mp_load_cfg(ctx);
     {
         const o65m_mvg_api_v1_t *mvg = mp_get_mvg_api(ctx);
@@ -4219,6 +4224,7 @@ static int32_t mod_activate(const struct canopus_context_v1 *ctx)
 
 static int32_t mod_deactivate(const struct canopus_context_v1 *ctx)
 {
+    s_pl.shutting_down = 1u;
     mp_stop_poll_timer(ctx);
     if (s_pl.sync_pid > 0) {
         int st = 0;
@@ -4229,9 +4235,9 @@ static int32_t mod_deactivate(const struct canopus_context_v1 *ctx)
     s_pl.sync_active = 0u;
     s_pl.sync_phase = 0u;
     mp_save_cfg(ctx);
+    mp_stop_and_close();
     mp_close_fullscreen(ctx);
     mp_clear_island(ctx);
-    mp_stop_and_close();
     s_pl.mvg_api = 0;
     if (ctx != 0 && ctx->connect != 0 && ctx->connect->listen != 0) {
         (void)ctx->connect->listen(ctx, 0, 0);
