@@ -2,13 +2,13 @@ schema = 1
 
 [module]
 id = "sleep_h4"
-version = "2.1.0"
-version_code = 8
+version = "2.2.0"
+version_code = 9
 kind = "target"
 language = "c"
 lifecycle = "removable"
 canopus_abi = "2"
-description = "HyperOS 4 unified Sleep + 7-day history + Nocturnal HRV slicing + 60s manual HRV + V6 JSONL snapshot & LAN Docker export for REDMI Watch 5 eSIM (o65m)"
+description = "HyperOS 4 native Sleep app: fixed legacy view_sleep_v1 parser (valid_sleep_time/HR/SpO2/naps), OS4 Sleep Score, 60fps LVGL hypnogram panorama animation, 7-day trend, nocturnal HRV & Docker export"
 
 [build]
 sources = ["src/sleep_h4.c"]

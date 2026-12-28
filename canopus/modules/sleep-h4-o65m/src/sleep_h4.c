@@ -26,7 +26,7 @@
 #include "../../motion-vg-o65m/o65m_motion_vg.h"
 
 #define SLEEP_H4_MODULE_ID      "sleep_h4"
-#define SLEEP_H4_MODULE_VERSION "2.1.0"
+#define SLEEP_H4_MODULE_VERSION "2.2.0"
 
 /* Verified NuttX VFS open() flag on o65m (NOT Linux). */
 #define NUTTX_O_RDONLY 0x0001
@@ -38,6 +38,66 @@
 #ifndef FW_LV_TIMER_DEL
 #define FW_LV_TIMER_DEL    0x60a61769u
 #endif
+
+/* Verified LVGL v9 symbols on o65m FW 3.110.078 (Thumb bit set) for OS4 anim overlay */
+#ifndef FW_LV_LAYER_TOP
+#define FW_LV_LAYER_TOP                0x609b91d9u
+#endif
+#ifndef FW_LV_OBJ_CREATE
+#define FW_LV_OBJ_CREATE               0x609ae2b9u
+#endif
+#ifndef FW_LV_OBJ_DELETE
+#define FW_LV_OBJ_DELETE               0x609b6d41u
+#endif
+#ifndef FW_LV_OBJ_REMOVE_STYLE_ALL
+#define FW_LV_OBJ_REMOVE_STYLE_ALL     0x609b50d1u
+#endif
+#ifndef FW_LV_OBJ_SET_SIZE
+#define FW_LV_OBJ_SET_SIZE             0x609af875u
+#endif
+#ifndef FW_LV_OBJ_ALIGN
+#define FW_LV_OBJ_ALIGN                0x609afaadu
+#endif
+#ifndef FW_LV_OBJ_ADD_FLAG
+#define FW_LV_OBJ_ADD_FLAG             0x609ae2d9u
+#endif
+#ifndef FW_LV_OBJ_CLEAR_FLAG
+#define FW_LV_OBJ_CLEAR_FLAG           0x609ae385u
+#endif
+#ifndef FW_LV_OBJ_ADD_EVENT_CB
+#define FW_LV_OBJ_ADD_EVENT_CB         0x609af391u
+#endif
+#ifndef FW_LV_OBJ_SET_LOCAL_STYLE_PROP
+#define FW_LV_OBJ_SET_LOCAL_STYLE_PROP 0x609b53b1u
+#endif
+#ifndef FW_LV_LABEL_CREATE
+#define FW_LV_LABEL_CREATE             0x60aa3509u
+#endif
+#ifndef FW_LV_LABEL_SET_TEXT
+#define FW_LV_LABEL_SET_TEXT           0x60aa40b5u
+#endif
+#ifndef FW_LVX_STYLE_APPLY
+#define FW_LVX_STYLE_APPLY             0x60b4a5bdu
+#endif
+#define OS4_STYLE_CJK_24               0x61ba5290u /* MiSans-Demibold 24px full CJK */
+
+#define OS4_SCR_W            432
+#define OS4_SCR_H            514
+#define OS4_ALIGN_TOP_LEFT   1u
+#define OS4_ALIGN_TOP_MID    2u
+#define OS4_ALIGN_TOP_RIGHT  3u
+#define OS4_ALIGN_BOTTOM_MID 5u
+#define OS4_ALIGN_CENTER     9u
+#define OS4_FLAG_CLICKABLE   (1u << 1)
+#define OS4_FLAG_SCROLLABLE  (1u << 4)
+#define OS4_EVENT_CLICKED    7u
+#define OS4_STYLE_RADIUS     12u
+#define OS4_STYLE_BG_COLOR   28u
+#define OS4_STYLE_BG_OPA     29u
+#define OS4_STYLE_BORDER_W   48u
+#define OS4_STYLE_BORDER_COL 49u
+#define OS4_STYLE_BORDER_OPA 50u
+#define OS4_STYLE_TEXT_COLOR 88u
 
 #define PATH_SLEEP_VIEW "/data/fitness/view/sleep/view_sleep_v1"
 #define DIR_HRV_PRIMARY "/data/hrv"
@@ -57,6 +117,7 @@
 /* Events */
 #define EV_REFRESH         1001u
 #define EV_LIQUID_CARD     1002u
+#define EV_OS4_ANIM        1006u
 #define EV_OPEN_HRV        1003u
 #define EV_OPEN_EXPORT     1004u
 #define EV_OPEN_HISTORY    1005u
@@ -83,6 +144,20 @@
 typedef int (*nuttx_open_fn)(const char *, int, ...);
 typedef void *(*fn_lv_timer_create_t)(void (*)(void *), uint32_t, void *);
 typedef void  (*fn_lv_timer_del_t)(void *);
+typedef void *(*fn_lv_layer_top_t)(void);
+typedef void *(*fn_lv_obj_create_t)(void *);
+typedef void  (*fn_lv_obj_delete_t)(void *);
+typedef void  (*fn_lv_obj_remove_style_all_t)(void *);
+typedef void  (*fn_lv_obj_set_size_t)(void *, int32_t, int32_t);
+typedef void  (*fn_lv_obj_align_t)(void *, uint32_t, int32_t, int32_t);
+typedef void  (*fn_lv_obj_flag_t)(void *, uint32_t);
+typedef void *(*fn_lv_obj_add_event_cb_t)(void *, void *, uint32_t, void *);
+typedef void  (*fn_lv_obj_set_local_style_prop_t)(void *, uint32_t, uint32_t, uint32_t);
+typedef void *(*fn_lv_label_create_t)(void *);
+typedef void  (*fn_lv_label_set_text_t)(void *, const char *);
+typedef void  (*fn_lvx_style_apply_t)(void *, const void *);
+
+#define OS4_CALL_FW(type, addr) ((type)(uintptr_t)(addr))
 
 static uint8_t s_view_buf[4096];
 static uint8_t s_stage_buf[O65M_SLEEP_STAGE_BLK_SIZE];
@@ -484,6 +559,9 @@ static void refresh_sleep_data(const struct canopus_context_v1 *ctx)
     load_sync_files(ctx);
     refresh_hrv_live_only(ctx);
     stream_hrv_history(ctx);
+    if (s_sleep.has_data && s_sleep.total_min > 0u) {
+        s_sleep.sleep_score = sleep_h4_compute_score(&s_sleep, &s_night);
+    }
 }
 
 static void stop_poll_timer(void)
@@ -559,6 +637,502 @@ static const char *animal_label(uint8_t animal)
     case SLEEP_ANIMAL_OWL:     return "猫头鹰 · 晚睡型";
     default:                   return "待生成睡眠节律";
     }
+}
+
+static const char *animal_short(uint8_t animal)
+{
+    switch (animal) {
+    case SLEEP_ANIMAL_KOALA:   return "考拉型";
+    case SLEEP_ANIMAL_SHEEP:   return "绵羊型";
+    case SLEEP_ANIMAL_PENGUIN: return "企鹅型";
+    case SLEEP_ANIMAL_SHARK:   return "鲨鱼型";
+    case SLEEP_ANIMAL_BEAR:    return "棕熊型";
+    case SLEEP_ANIMAL_OWL:     return "猫头鹰";
+    default:                   return "节律生成中";
+    }
+}
+
+static const char *score_grade_label(uint8_t score)
+{
+    if (score >= 85u) return "睡眠极佳";
+    if (score >= 75u) return "睡眠良好";
+    if (score >= 60u) return "睡眠一般";
+    if (score > 0u)   return "睡眠偏弱";
+    return "待评估";
+}
+
+/* ============================================================================
+ * HyperOS 4 Native Sleep Panorama Animation Overlay (LVGL v9 on lv_layer_top)
+ * - 60fps cubic ease-out entrance (45 frames ~720ms)
+ * - Real 4-tier hypnogram timeline sweep from <date>_stage_for_ui
+ * - Animated score count-up + stacked 4-stage proportion bar + physiology pills
+ * - Zero idle power: timer auto-deletes on settle & on any dismiss/close
+ * ========================================================================== */
+#define OS4_HYP_MAX_SEG   24u
+#define OS4_ANIM_FRAMES   45u
+#define OS4_HYP_W         340
+#define OS4_STACK_W       356
+
+static void    *s_os4_root = 0;
+static void    *s_os4_card = 0;
+static void    *s_os4_score_lbl = 0;
+static void    *s_os4_timer = 0;
+static uint8_t  s_os4_frame = 0u;
+static uint8_t  s_os4_target_score = 0u;
+static void    *s_os4_seg_objs[OS4_HYP_MAX_SEG];
+static int16_t  s_os4_seg_x[OS4_HYP_MAX_SEG];
+static int16_t  s_os4_seg_y[OS4_HYP_MAX_SEG];
+static int16_t  s_os4_seg_w[OS4_HYP_MAX_SEG];
+static uint16_t s_os4_seg_sp[OS4_HYP_MAX_SEG];
+static uint8_t  s_os4_seg_cnt = 0u;
+static void    *s_os4_stack_objs[4];
+static int16_t  s_os4_stack_x[4];
+static int16_t  s_os4_stack_w[4];
+
+static void format_hm(char *buf, uint32_t cap, uint32_t mins);
+
+static void os4_style_box(void *obj, uint32_t bg_rgb, uint32_t opa, uint32_t radius)
+{
+    OS4_CALL_FW(fn_lv_obj_remove_style_all_t, FW_LV_OBJ_REMOVE_STYLE_ALL)(obj);
+    OS4_CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(obj, OS4_STYLE_BG_COLOR, bg_rgb, 0u);
+    OS4_CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(obj, OS4_STYLE_BG_OPA, opa, 0u);
+    OS4_CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(obj, OS4_STYLE_RADIUS, radius, 0u);
+    OS4_CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(obj, OS4_FLAG_SCROLLABLE);
+}
+
+static void *os4_make_label(void *parent, const char *txt, uint32_t color_rgb,
+                            uint32_t align, int32_t x, int32_t y)
+{
+    void *lbl = OS4_CALL_FW(fn_lv_label_create_t, FW_LV_LABEL_CREATE)(parent);
+    if (lbl == 0) return 0;
+    OS4_CALL_FW(fn_lvx_style_apply_t, FW_LVX_STYLE_APPLY)(
+        lbl, (const void *)(uintptr_t)OS4_STYLE_CJK_24);
+    OS4_CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+        lbl, OS4_STYLE_TEXT_COLOR, color_rgb, 0u);
+    OS4_CALL_FW(fn_lv_label_set_text_t, FW_LV_LABEL_SET_TEXT)(lbl, txt);
+    OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(lbl, align, x, y);
+    return lbl;
+}
+
+static void stop_os4_anim_timer(void)
+{
+    if (s_os4_timer != 0) {
+        OS4_CALL_FW(fn_lv_timer_del_t, FW_LV_TIMER_DEL)(s_os4_timer);
+        s_os4_timer = 0;
+    }
+}
+
+static void close_os4_anim_overlay(void)
+{
+    uint32_t i;
+    stop_os4_anim_timer();
+    if (s_os4_root != 0) {
+        OS4_CALL_FW(fn_lv_obj_delete_t, FW_LV_OBJ_DELETE)(s_os4_root);
+        s_os4_root = 0;
+    }
+    s_os4_card = 0;
+    s_os4_score_lbl = 0;
+    s_os4_seg_cnt = 0u;
+    for (i = 0u; i < OS4_HYP_MAX_SEG; i++) s_os4_seg_objs[i] = 0;
+    for (i = 0u; i < 4u; i++) s_os4_stack_objs[i] = 0;
+}
+
+static void os4_on_overlay_click(void *e)
+{
+    (void)e;
+    close_os4_anim_overlay();
+}
+
+static uint32_t os4_ease_out_cubic(uint32_t frame, uint32_t total)
+{
+    uint32_t inv;
+    if (frame >= total) return 1000u;
+    inv = ((total - frame) * 1000u) / total;
+    return 1000u - (((inv * inv) / 1000u) * inv) / 1000u;
+}
+
+static void os4_anim_timer_cb(void *timer)
+{
+    uint32_t ease;
+    uint32_t i;
+    char sc_buf[24];
+    uint32_t cur_score;
+    uint32_t pos = 0u;
+
+    (void)timer;
+    if (s_os4_root == 0 || s_os4_card == 0) {
+        stop_os4_anim_timer();
+        return;
+    }
+
+    s_os4_frame++;
+    ease = os4_ease_out_cubic(s_os4_frame, OS4_ANIM_FRAMES);
+
+    /* 1. Backdrop fade-in & card spring slide-up */
+    {
+        uint32_t bg_opa = (244u * ease) / 1000u;
+        int32_t dy = (int32_t)((48u * (1000u - ease)) / 1000u);
+        OS4_CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+            s_os4_root, OS4_STYLE_BG_OPA, bg_opa, 0u);
+        OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(s_os4_card, OS4_ALIGN_CENTER, 0, dy);
+    }
+
+    /* 2. Animated OS4 Sleep Score counter */
+    if (s_os4_score_lbl != 0) {
+        cur_score = ((uint32_t)s_os4_target_score * ease + 500u) / 1000u;
+        if (s_os4_frame >= OS4_ANIM_FRAMES) cur_score = s_os4_target_score;
+        pos = append_u32(sc_buf, 0u, sizeof(sc_buf), cur_score);
+        (void)append_str(sc_buf, pos, sizeof(sc_buf), " 分");
+        OS4_CALL_FW(fn_lv_label_set_text_t, FW_LV_LABEL_SET_TEXT)(s_os4_score_lbl, sc_buf);
+    }
+
+    /* 3. Hypnogram timeline left-to-right sweep reveal */
+    for (i = 0u; i < s_os4_seg_cnt; i++) {
+        void *seg = s_os4_seg_objs[i];
+        int32_t w;
+        uint32_t opa;
+        if (seg == 0) continue;
+        if (ease <= s_os4_seg_sp[i]) {
+            w = 2;
+            opa = 0u;
+        } else {
+            uint32_t local_t = ((ease - s_os4_seg_sp[i]) * 1000u) / (1000u - s_os4_seg_sp[i] + 1u);
+            if (local_t > 1000u) local_t = 1000u;
+            w = (int32_t)(((uint32_t)s_os4_seg_w[i] * local_t) / 1000u);
+            if (w < 3) w = 3;
+            opa = 255u;
+        }
+        OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(seg, w, 16);
+        OS4_CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+            seg, OS4_STYLE_BG_OPA, opa, 0u);
+    }
+
+    /* 4. 4-Stage stacked proportion bar expansion */
+    for (i = 0u; i < 4u; i++) {
+        void *bar = s_os4_stack_objs[i];
+        int32_t w;
+        if (bar == 0) continue;
+        w = (int32_t)(((uint32_t)s_os4_stack_w[i] * ease) / 1000u);
+        if (w < 2 && s_os4_stack_w[i] > 0) w = 2;
+        OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(bar, w, 14);
+        OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(
+            bar, OS4_ALIGN_TOP_LEFT, (int32_t)(((uint32_t)s_os4_stack_x[i] * ease) / 1000u), 0);
+    }
+
+    if (s_os4_frame >= OS4_ANIM_FRAMES) {
+        /* Settle exact final geometry and immediately stop timer (zero idle power) */
+        for (i = 0u; i < s_os4_seg_cnt; i++) {
+            if (s_os4_seg_objs[i] != 0) {
+                OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(
+                    s_os4_seg_objs[i], s_os4_seg_w[i], 16);
+                OS4_CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                    s_os4_seg_objs[i], OS4_STYLE_BG_OPA, 255u, 0u);
+            }
+        }
+        for (i = 0u; i < 4u; i++) {
+            if (s_os4_stack_objs[i] != 0) {
+                OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(
+                    s_os4_stack_objs[i], s_os4_stack_w[i], 14);
+                OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(
+                    s_os4_stack_objs[i], OS4_ALIGN_TOP_LEFT, s_os4_stack_x[i], 0);
+            }
+        }
+        stop_os4_anim_timer();
+    }
+}
+
+static uint32_t os4_stage_color(uint8_t st)
+{
+    switch (st) {
+    case 0u: return H4_RGB_WARN;  /* Awake */
+    case 1u: return H4_RGB_LIGHT; /* Light */
+    case 2u: return H4_RGB_DEEP;  /* Deep */
+    case 3u: return H4_RGB_REM;   /* REM */
+    default: return H4_RGB_LIGHT;
+    }
+}
+
+static int16_t os4_stage_y(uint8_t st)
+{
+    switch (st) {
+    case 0u: return 14;  /* Awake (top) */
+    case 3u: return 42;  /* REM */
+    case 1u: return 70;  /* Light */
+    case 2u: return 98;  /* Deep (bottom) */
+    default: return 70;
+    }
+}
+
+static void open_os4_anim_overlay(void)
+{
+    void *top;
+    void *card;
+    void *well;
+    void *stack_bg;
+    char buf[48];
+    uint32_t pos;
+    uint8_t pcts[4];
+    uint32_t cols[4];
+    uint32_t i;
+
+    close_os4_anim_overlay();
+
+    top = OS4_CALL_FW(fn_lv_layer_top_t, FW_LV_LAYER_TOP)();
+    if (top == 0) return;
+
+    s_os4_root = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(top);
+    if (s_os4_root == 0) return;
+    os4_style_box(s_os4_root, 0x070914u, 0u, 0u);
+    OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(s_os4_root, OS4_SCR_W, OS4_SCR_H);
+    OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(s_os4_root, OS4_ALIGN_CENTER, 0, 0);
+    OS4_CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_ADD_FLAG)(s_os4_root, OS4_FLAG_CLICKABLE);
+    OS4_CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
+        s_os4_root, (void *)os4_on_overlay_click, OS4_EVENT_CLICKED, 0);
+
+    card = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(s_os4_root);
+    if (card == 0) {
+        close_os4_anim_overlay();
+        return;
+    }
+    s_os4_card = card;
+    os4_style_box(card, 0x13162Du, 245u, 32u);
+    OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(card, 396, 464);
+    OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(card, OS4_ALIGN_CENTER, 0, 48);
+    OS4_CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+        card, OS4_STYLE_BORDER_W, 1u, 0u);
+    OS4_CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+        card, OS4_STYLE_BORDER_COL, 0x454488u, 0u);
+    OS4_CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+        card, OS4_STYLE_BORDER_OPA, 140u, 0u);
+    OS4_CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_ADD_FLAG)(card, OS4_FLAG_CLICKABLE);
+    OS4_CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
+        card, (void *)os4_on_overlay_click, OS4_EVENT_CLICKED, 0);
+
+    /* 1. Top title + Animal pill */
+    pos = append_str(buf, 0u, sizeof(buf), "OS4 睡眠全景");
+    if (s_sleep.has_data && s_sleep.date_yyyymmdd > 0u) {
+        uint32_t mm = (s_sleep.date_yyyymmdd / 100u) % 100u;
+        uint32_t dd = s_sleep.date_yyyymmdd % 100u;
+        pos = append_str(buf, pos, sizeof(buf), " ");
+        pos = append_u2(buf, pos, sizeof(buf), mm);
+        pos = append_str(buf, pos, sizeof(buf), "/");
+        (void)append_u2(buf, pos, sizeof(buf), dd);
+    }
+    (void)os4_make_label(card, buf, 0xB8C0E0u, OS4_ALIGN_TOP_LEFT, 20, 16);
+
+    {
+        void *badge = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(card);
+        if (badge != 0) {
+            os4_style_box(badge, 0x2B2560u, 230u, 14u);
+            OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(badge, 108, 32);
+            OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(badge, OS4_ALIGN_TOP_RIGHT, -18, 12);
+            (void)os4_make_label(badge, animal_short(s_sleep.animal), 0xD2C8FFu,
+                                 OS4_ALIGN_CENTER, 0, 0);
+        }
+    }
+
+    /* 2. Animated Score + Duration + Bedtime/Wake */
+    s_os4_target_score = (s_sleep.has_data && s_sleep.sleep_score > 0u)
+        ? s_sleep.sleep_score : 84u;
+    s_os4_score_lbl = os4_make_label(card, "0 分", H4_RGB_ACCENT, OS4_ALIGN_TOP_LEFT, 20, 56);
+    (void)os4_make_label(card, score_grade_label(s_os4_target_score),
+                         0xE2E8F8u, OS4_ALIGN_TOP_LEFT, 20, 92);
+
+    if (s_sleep.has_data && s_sleep.total_min > 0u) {
+        uint32_t sh = (s_sleep.start_ts_local % 86400u) / 3600u;
+        uint32_t sm = (s_sleep.start_ts_local % 3600u) / 60u;
+        uint32_t eh = (s_sleep.end_ts_local % 86400u) / 3600u;
+        uint32_t em = (s_sleep.end_ts_local % 3600u) / 60u;
+        format_hm(buf, sizeof(buf), s_sleep.total_min);
+        (void)os4_make_label(card, buf, 0xFFFFFFu, OS4_ALIGN_TOP_RIGHT, -20, 56);
+        pos = 0u;
+        pos = append_u2(buf, pos, sizeof(buf), sh);
+        pos = append_str(buf, pos, sizeof(buf), ":");
+        pos = append_u2(buf, pos, sizeof(buf), sm);
+        pos = append_str(buf, pos, sizeof(buf), "-");
+        pos = append_u2(buf, pos, sizeof(buf), eh);
+        pos = append_str(buf, pos, sizeof(buf), ":");
+        (void)append_u2(buf, pos, sizeof(buf), em);
+        (void)os4_make_label(card, buf, 0x98A2B3u, OS4_ALIGN_TOP_RIGHT, -20, 92);
+    } else {
+        (void)os4_make_label(card, "7小时30分", 0xFFFFFFu, OS4_ALIGN_TOP_RIGHT, -20, 56);
+        (void)os4_make_label(card, "演示曲线", 0x98A2B3u, OS4_ALIGN_TOP_RIGHT, -20, 92);
+    }
+
+    /* 3. HyperOS 4 4-Tier Hypnogram Timeline Well */
+    well = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(card);
+    if (well != 0) {
+        os4_style_box(well, 0x0B0E1Fu, 255u, 18u);
+        OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(well, 356, 128);
+        OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(well, OS4_ALIGN_TOP_MID, 0, 134);
+
+        /* Subtle 4 horizontal guide lines */
+        for (i = 0u; i < 4u; i++) {
+            void *ln = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(well);
+            if (ln != 0) {
+                os4_style_box(ln, 0x242A48u, 110u, 0u);
+                OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(ln, OS4_HYP_W, 1);
+                OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(
+                    ln, OS4_ALIGN_TOP_LEFT, 8, (int32_t)(22 + i * 28));
+            }
+        }
+
+        /* Populate segments from real stage_for_ui timeline (or realistic OS4 demo) */
+        s_os4_seg_cnt = 0u;
+        if (s_sleep.has_stages && s_sleep.timeline_count > 0u) {
+            uint32_t step = (s_sleep.timeline_count > OS4_HYP_MAX_SEG)
+                ? ((uint32_t)s_sleep.timeline_count + OS4_HYP_MAX_SEG - 1u) / OS4_HYP_MAX_SEG : 1u;
+            for (i = 0u; i < s_sleep.timeline_count && s_os4_seg_cnt < OS4_HYP_MAX_SEG; i += step) {
+                const struct sleep_h4_stage_seg *sg = &s_sleep.timeline[i];
+                int32_t x = 8 + (int32_t)(((uint32_t)sg->start_permille * (uint32_t)OS4_HYP_W) / 1000u);
+                int32_t x2 = 8 + (int32_t)(((uint32_t)sg->end_permille * (uint32_t)OS4_HYP_W) / 1000u);
+                int32_t w = x2 - x;
+                void *bar;
+                if (w < 6) w = 6;
+                if (x + w > 8 + OS4_HYP_W) w = (8 + OS4_HYP_W) - x;
+                if (w < 3) continue;
+                bar = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(well);
+                if (bar == 0) break;
+                os4_style_box(bar, os4_stage_color(sg->stage), 0u, 8u);
+                OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(bar, 2, 16);
+                OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(
+                    bar, OS4_ALIGN_TOP_LEFT, x, os4_stage_y(sg->stage));
+                s_os4_seg_objs[s_os4_seg_cnt] = bar;
+                s_os4_seg_x[s_os4_seg_cnt] = (int16_t)x;
+                s_os4_seg_y[s_os4_seg_cnt] = os4_stage_y(sg->stage);
+                s_os4_seg_w[s_os4_seg_cnt] = (int16_t)w;
+                s_os4_seg_sp[s_os4_seg_cnt] = sg->start_permille;
+                s_os4_seg_cnt++;
+            }
+        } else {
+            static const uint8_t demo_st[10]  = { 1u, 2u, 1u, 3u, 1u, 2u, 1u, 3u, 0u, 1u };
+            static const uint16_t demo_sp[10] = { 0u, 90u, 240u, 370u, 490u, 580u, 710u, 820u, 910u, 940u };
+            static const uint16_t demo_ep[10] = { 90u, 240u, 370u, 490u, 580u, 710u, 820u, 910u, 940u, 1000u };
+            for (i = 0u; i < 10u; i++) {
+                int32_t x = 8 + (int32_t)(((uint32_t)demo_sp[i] * (uint32_t)OS4_HYP_W) / 1000u);
+                int32_t x2 = 8 + (int32_t)(((uint32_t)demo_ep[i] * (uint32_t)OS4_HYP_W) / 1000u);
+                int32_t w = x2 - x;
+                void *bar = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(well);
+                if (bar == 0) break;
+                os4_style_box(bar, os4_stage_color(demo_st[i]), 0u, 8u);
+                OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(bar, 2, 16);
+                OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(
+                    bar, OS4_ALIGN_TOP_LEFT, x, os4_stage_y(demo_st[i]));
+                s_os4_seg_objs[s_os4_seg_cnt] = bar;
+                s_os4_seg_x[s_os4_seg_cnt] = (int16_t)x;
+                s_os4_seg_y[s_os4_seg_cnt] = os4_stage_y(demo_st[i]);
+                s_os4_seg_w[s_os4_seg_cnt] = (int16_t)w;
+                s_os4_seg_sp[s_os4_seg_cnt] = demo_sp[i];
+                s_os4_seg_cnt++;
+            }
+        }
+    }
+
+    /* 4. Stacked 4-Stage Proportion Bar */
+    pcts[0] = s_sleep.has_stages ? s_sleep.deep_pct  : 28u;
+    pcts[1] = s_sleep.has_stages ? s_sleep.light_pct : 48u;
+    pcts[2] = s_sleep.has_stages ? s_sleep.rem_pct   : 20u;
+    {
+        uint32_t sum3 = (uint32_t)pcts[0] + (uint32_t)pcts[1] + (uint32_t)pcts[2];
+        pcts[3] = (sum3 < 100u) ? (uint8_t)(100u - sum3) : 4u;
+    }
+    cols[0] = H4_RGB_DEEP;
+    cols[1] = H4_RGB_LIGHT;
+    cols[2] = H4_RGB_REM;
+    cols[3] = H4_RGB_WARN;
+
+    stack_bg = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(card);
+    if (stack_bg != 0) {
+        int32_t cur_x = 0;
+        os4_style_box(stack_bg, 0x1D223Cu, 255u, 7u);
+        OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(stack_bg, OS4_STACK_W, 14);
+        OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(stack_bg, OS4_ALIGN_TOP_MID, 0, 276);
+        for (i = 0u; i < 4u; i++) {
+            int32_t w = (i == 3u)
+                ? (OS4_STACK_W - cur_x)
+                : (int32_t)(((uint32_t)OS4_STACK_W * (uint32_t)pcts[i]) / 100u);
+            void *b;
+            if (w < 0) w = 0;
+            s_os4_stack_x[i] = (int16_t)cur_x;
+            s_os4_stack_w[i] = (int16_t)w;
+            cur_x += w;
+            if (w == 0) {
+                s_os4_stack_objs[i] = 0;
+                continue;
+            }
+            b = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(stack_bg);
+            if (b != 0) {
+                os4_style_box(b, cols[i], 255u, 6u);
+                OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(b, 2, 14);
+                OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(b, OS4_ALIGN_TOP_LEFT, 0, 0);
+            }
+            s_os4_stack_objs[i] = b;
+        }
+    }
+
+    pos = append_str(buf, 0u, sizeof(buf), "深");
+    pos = append_u32(buf, pos, sizeof(buf), pcts[0]);
+    pos = append_str(buf, pos, sizeof(buf), "%  浅");
+    pos = append_u32(buf, pos, sizeof(buf), pcts[1]);
+    pos = append_str(buf, pos, sizeof(buf), "%  REM");
+    pos = append_u32(buf, pos, sizeof(buf), pcts[2]);
+    (void)append_str(buf, pos, sizeof(buf), "%");
+    (void)os4_make_label(card, buf, 0xB8C0E0u, OS4_ALIGN_TOP_MID, 0, 300);
+
+    /* 5. Physiology Pill Row (HR / SpO2 / HRV or Efficiency) */
+    for (i = 0u; i < 3u; i++) {
+        void *pill = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(card);
+        if (pill == 0) continue;
+        os4_style_box(pill, 0x1B203Eu, 240u, 16u);
+        OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(pill, 112, 62);
+        OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(
+            pill, OS4_ALIGN_TOP_LEFT, (int32_t)(20 + i * 122), 342);
+        if (i == 0u) {
+            uint32_t hr = s_sleep.avg_hr > 0u ? (uint32_t)s_sleep.avg_hr
+                : (s_night.has_night ? s_night.avg_bpm : 0u);
+            if (hr > 0u) (void)append_u32(buf, 0u, sizeof(buf), hr);
+            else (void)append_str(buf, 0u, sizeof(buf), "--");
+            (void)os4_make_label(pill, "均心率", 0x98A2B3u, OS4_ALIGN_TOP_MID, 0, 4);
+            (void)os4_make_label(pill, buf, 0xFF6B81u, OS4_ALIGN_BOTTOM_MID, 0, -4);
+        } else if (i == 1u) {
+            if (s_sleep.avg_spo2 > 0u) {
+                pos = append_u32(buf, 0u, sizeof(buf), s_sleep.avg_spo2);
+                (void)append_str(buf, pos, sizeof(buf), "%");
+            } else {
+                (void)append_str(buf, 0u, sizeof(buf), "--");
+            }
+            (void)os4_make_label(pill, "均血氧", 0x98A2B3u, OS4_ALIGN_TOP_MID, 0, 4);
+            (void)os4_make_label(pill, buf, H4_RGB_LIGHT, OS4_ALIGN_BOTTOM_MID, 0, -4);
+        } else {
+            if (s_night.has_night && s_night.avg_rmssd > 0u) {
+                (void)append_u32(buf, 0u, sizeof(buf), s_night.avg_rmssd);
+                (void)os4_make_label(pill, "HRV ms", 0x98A2B3u, OS4_ALIGN_TOP_MID, 0, 4);
+                (void)os4_make_label(pill, buf, H4_RGB_HRV, OS4_ALIGN_BOTTOM_MID, 0, -4);
+            } else if (s_sleep.efficiency_pct > 0u) {
+                pos = append_u32(buf, 0u, sizeof(buf), s_sleep.efficiency_pct);
+                (void)append_str(buf, pos, sizeof(buf), "%");
+                (void)os4_make_label(pill, "效率", 0x98A2B3u, OS4_ALIGN_TOP_MID, 0, 4);
+                (void)os4_make_label(pill, buf, H4_RGB_HRV, OS4_ALIGN_BOTTOM_MID, 0, -4);
+            } else {
+                (void)os4_make_label(pill, "小睡", 0x98A2B3u, OS4_ALIGN_TOP_MID, 0, 4);
+                if (s_sleep.nap_total_min > 0u) {
+                    pos = append_u32(buf, 0u, sizeof(buf), s_sleep.nap_total_min);
+                    (void)append_str(buf, pos, sizeof(buf), "分");
+                } else {
+                    (void)append_str(buf, 0u, sizeof(buf), "无");
+                }
+                (void)os4_make_label(pill, buf, H4_RGB_REM, OS4_ALIGN_BOTTOM_MID, 0, -4);
+            }
+        }
+    }
+
+    /* 6. Dismiss hint */
+    (void)os4_make_label(card, "轻触任意处返回", 0x7A829Eu, OS4_ALIGN_BOTTOM_MID, 0, -14);
+
+    /* Launch bounded 60fps entrance timer (auto-stops after 45 frames) */
+    s_os4_frame = 0u;
+    s_os4_timer = OS4_CALL_FW(fn_lv_timer_create_t, FW_LV_TIMER_CREATE)(
+        os4_anim_timer_cb, 16u, 0);
 }
 
 static const char *hrv_mode_label(uint32_t mode)
@@ -737,7 +1311,8 @@ static int32_t render_main(const struct canopus_context_v1 *ctx,
         uint32_t eh = (s_sleep.end_ts_local % 86400u) / 3600u;
         uint32_t em = (s_sleep.end_ts_local % 3600u) / 60u;
 
-        format_hm(total_str, sizeof(total_str), s_sleep.total_min);
+        format_hm(total_str, sizeof(total_str),
+                  s_sleep.total_min > 0u ? s_sleep.total_min : (uint32_t)s_sleep.nap_total_min);
         pos = append_u2(window_str, pos, sizeof(window_str), sh);
         pos = append_str(window_str, pos, sizeof(window_str), ":");
         pos = append_u2(window_str, pos, sizeof(window_str), sm);
@@ -768,14 +1343,84 @@ static int32_t render_main(const struct canopus_context_v1 *ctx,
                 (void)ctx->ui->node_set_visual(tree, 4u, &vis);
             }
         }
-        if (rc == CANOPUS_UI_OK) rc = add_status(ctx, tree, 5u, "入睡至醒来", window_str);
-        if (rc == CANOPUS_UI_OK) rc = add_status(ctx, tree, 6u, "睡眠画像", animal_label(s_sleep.animal));
+        if (rc == CANOPUS_UI_OK && s_sleep.sleep_score > 0u) {
+            char sc_str[32];
+            uint32_t sp = append_u32(sc_str, 0u, sizeof(sc_str), s_sleep.sleep_score);
+            sp = append_str(sc_str, sp, sizeof(sc_str), "分 · ");
+            (void)append_str(sc_str, sp, sizeof(sc_str), score_grade_label(s_sleep.sleep_score));
+            rc = add_status(ctx, tree, 28u, "OS4 睡眠评分", sc_str);
+            if (rc == CANOPUS_UI_OK) {
+                rc = add_progress(ctx, tree, 29u, (int32_t)s_sleep.sleep_score, 100, H4_RGB_ACCENT);
+            }
+        }
+        if (rc == CANOPUS_UI_OK && s_sleep.total_min > 0u) {
+            rc = add_status(ctx, tree, 5u, "入睡至醒来", window_str);
+        }
+        if (rc == CANOPUS_UI_OK && s_sleep.animal != SLEEP_ANIMAL_NONE) {
+            rc = add_status(ctx, tree, 6u, "睡眠画像", animal_label(s_sleep.animal));
+        }
         if (rc == CANOPUS_UI_OK && s_sleep.efficiency_pct > 0u) {
             pos = append_u32(eff_str, 0u, sizeof(eff_str), s_sleep.efficiency_pct);
             (void)append_str(eff_str, pos, sizeof(eff_str), "%");
             rc = add_status(ctx, tree, 26u, "睡眠效率", eff_str);
         }
+        if (rc == CANOPUS_UI_OK && (s_sleep.avg_hr > 0u || s_sleep.avg_spo2 > 0u)) {
+            char phy_str[36];
+            uint32_t pp = 0u;
+            if (s_sleep.avg_hr > 0u) {
+                pp = append_str(phy_str, pp, sizeof(phy_str), "心率 ");
+                pp = append_u32(phy_str, pp, sizeof(phy_str), s_sleep.avg_hr);
+                if (s_sleep.avg_spo2 > 0u) pp = append_str(phy_str, pp, sizeof(phy_str), " · ");
+            }
+            if (s_sleep.avg_spo2 > 0u) {
+                pp = append_str(phy_str, pp, sizeof(phy_str), "血氧 ");
+                pp = append_u32(phy_str, pp, sizeof(phy_str), s_sleep.avg_spo2);
+                (void)append_str(phy_str, pp, sizeof(phy_str), "%");
+            }
+            rc = add_status(ctx, tree, 30u, "睡眠生理", phy_str);
+        }
         if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
+
+        /* Daytime Naps Card (零星小睡, from stock view_sleep_v1 <= 10799s) */
+        if (rc == CANOPUS_UI_OK && s_sleep.nap_count > 0u) {
+            uint32_t ni;
+            struct canopus_ui_section_props_v1 nsec = {
+                sizeof(nsec), "零星小睡", str_len("零星小睡")
+            };
+            rc = ctx->ui->section(tree, 31u, &nsec);
+            if (rc == CANOPUS_UI_OK) h4_card(ctx, tree, 31u, 0x1A1830u);
+            if (rc == CANOPUS_UI_OK) {
+                char ntot[24];
+                format_hm(ntot, sizeof(ntot), s_sleep.nap_total_min);
+                rc = add_status(ctx, tree, 32u, "今日小睡总计", ntot);
+            }
+            for (ni = 0u; ni < s_sleep.nap_count && ni < 3u && rc == CANOPUS_UI_OK; ni++) {
+                const struct sleep_h4_nap_item *np = &s_sleep.naps[ni];
+                char nlbl[24];
+                char nval[32];
+                uint32_t nsh = (np->start_ts_local % 86400u) / 3600u;
+                uint32_t nsm = (np->start_ts_local % 3600u) / 60u;
+                uint32_t neh = (np->end_ts_local % 86400u) / 3600u;
+                uint32_t nem = (np->end_ts_local % 3600u) / 60u;
+                uint32_t p1 = 0u;
+                p1 = append_u2(nlbl, p1, sizeof(nlbl), nsh);
+                p1 = append_str(nlbl, p1, sizeof(nlbl), ":");
+                p1 = append_u2(nlbl, p1, sizeof(nlbl), nsm);
+                p1 = append_str(nlbl, p1, sizeof(nlbl), "-");
+                p1 = append_u2(nlbl, p1, sizeof(nlbl), neh);
+                p1 = append_str(nlbl, p1, sizeof(nlbl), ":");
+                (void)append_u2(nlbl, p1, sizeof(nlbl), nem);
+                format_hm(nval, sizeof(nval), np->dur_min);
+                if (np->avg_hr > 0u) {
+                    uint32_t p2 = str_len(nval);
+                    p2 = append_str(nval, p2, sizeof(nval), " · ");
+                    p2 = append_u32(nval, p2, sizeof(nval), np->avg_hr);
+                    (void)append_str(nval, p2, sizeof(nval), "bpm");
+                }
+                rc = add_status(ctx, tree, 33u + ni, nlbl, nval);
+            }
+            if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
+        }
 
         if (s_sleep.has_stages) {
             format_stage_val(deep_str, sizeof(deep_str), s_sleep.deep_min, s_sleep.deep_pct);
@@ -946,10 +1591,21 @@ static int32_t render_main(const struct canopus_context_v1 *ctx,
         }
     }
     if (rc == CANOPUS_UI_OK) {
+        const char *sub = s_sleep.has_stages
+            ? "真实分期曲线扫频 + 评分动效"
+            : "OS4 分期曲线与评分全景动效";
+        struct canopus_ui_action_row_props_v1 pan = {
+            sizeof(pan), "OS4 睡眠全景动效", str_len("OS4 睡眠全景动效"),
+            sub, str_len(sub),
+            EV_OS4_ANIM, 1u
+        };
+        rc = ctx->ui->action_row(tree, 38u, &pan);
+    }
+    if (rc == CANOPUS_UI_OK) {
         int has_viz = o65m_mvg_has_h4_viz(o65m_mvg_discover_api(ctx));
-        const char *sub = has_viz ? "VG-Lite 硬件弹簧分期图" : "需在商店安装 o65m_core";
+        const char *sub = has_viz ? "VG-Lite 硬件弹簧仪表盘" : "需在商店安装 o65m_core";
         struct canopus_ui_action_row_props_v1 viz = {
-            sizeof(viz), "液态睡眠动效卡 (60fps)", str_len("液态睡眠动效卡 (60fps)"),
+            sizeof(viz), "液态仪表动效卡 (60fps)", str_len("液态仪表动效卡 (60fps)"),
             sub, str_len(sub),
             EV_LIQUID_CARD, 1u
         };
@@ -1239,6 +1895,25 @@ static int32_t render_sleep_history(const struct canopus_context_v1 *ctx,
         uint32_t pos = 0u;
         format_hm(avg_str, sizeof(avg_str), s_history.avg_min);
         if (rc == CANOPUS_UI_OK) rc = add_status(ctx, tree, 92u, "平均时长", avg_str);
+        if (rc == CANOPUS_UI_OK && s_history.avg_score > 0u) {
+            pos = append_u32(val, 0u, sizeof(val), s_history.avg_score);
+            (void)append_str(val, pos, sizeof(val), " 分");
+            rc = add_status(ctx, tree, 105u, "平均评分", val);
+        }
+        if (rc == CANOPUS_UI_OK && (s_history.avg_hr > 0u || s_history.avg_spo2 > 0u)) {
+            pos = 0u;
+            if (s_history.avg_hr > 0u) {
+                pos = append_str(val, pos, sizeof(val), "心率");
+                pos = append_u32(val, pos, sizeof(val), s_history.avg_hr);
+                if (s_history.avg_spo2 > 0u) pos = append_str(val, pos, sizeof(val), " · ");
+            }
+            if (s_history.avg_spo2 > 0u) {
+                pos = append_str(val, pos, sizeof(val), "血氧");
+                pos = append_u32(val, pos, sizeof(val), s_history.avg_spo2);
+                (void)append_str(val, pos, sizeof(val), "%");
+            }
+            rc = add_status(ctx, tree, 106u, "7日均值生理", val);
+        }
         if (rc == CANOPUS_UI_OK) {
             uint32_t goal_pct = (s_history.avg_min * 100u) / 480u;
             if (goal_pct > 100u) goal_pct = 100u;
@@ -1262,12 +1937,22 @@ static int32_t render_sleep_history(const struct canopus_context_v1 *ctx,
             pos = append_str(lbl, pos, sizeof(lbl), "-");
             (void)append_u2(lbl, pos, sizeof(lbl), dd);
 
-            format_hm(val, sizeof(val), s_history.days[i].total_min);
-            if (s_history.days[i].segment_count > 1u) {
+            if (s_history.days[i].total_min > 0u) {
+                format_hm(val, sizeof(val), s_history.days[i].total_min);
                 pos = str_len(val);
-                pos = append_str(val, pos, sizeof(val), " (");
-                pos = append_u32(val, pos, sizeof(val), s_history.days[i].segment_count);
-                (void)append_str(val, pos, sizeof(val), "段)");
+                if (s_history.days[i].score > 0u) {
+                    pos = append_str(val, pos, sizeof(val), " · ");
+                    pos = append_u32(val, pos, sizeof(val), s_history.days[i].score);
+                    pos = append_str(val, pos, sizeof(val), "分");
+                }
+                if (s_history.days[i].nap_min > 0u) {
+                    pos = append_str(val, pos, sizeof(val), " +小睡");
+                    pos = append_u32(val, pos, sizeof(val), s_history.days[i].nap_min);
+                    (void)append_str(val, pos, sizeof(val), "m");
+                }
+            } else {
+                pos = append_str(val, 0u, sizeof(val), "小睡 ");
+                format_hm(val + pos, sizeof(val) - pos, s_history.days[i].nap_min);
             }
             rc = add_status(ctx, tree, 95u + i, lbl, val);
         }
@@ -1350,6 +2035,11 @@ static int32_t on_event(const struct canopus_context_v1 *ctx,
     }
 
     switch (event->event_id) {
+    case EV_OS4_ANIM:
+        haptic_click(ctx);
+        open_os4_anim_overlay();
+        return CANOPUS_UI_OK;
+
     case EV_LIQUID_CARD:
         if (o65m_mvg_has_h4_viz(mvg)) {
             uint8_t bars[4];
@@ -1370,7 +2060,9 @@ static int32_t on_event(const struct canopus_context_v1 *ctx,
             cols[1] = H4_RGB_LIGHT;
             cols[2] = H4_RGB_REM;
             cols[3] = H4_RGB_HRV;
-            if (s_night.has_night && s_night.recovery_score > 0u) {
+            if (s_sleep.has_data && s_sleep.sleep_score > 0u) {
+                hero_pct = s_sleep.sleep_score;
+            } else if (s_night.has_night && s_night.recovery_score > 0u) {
                 hero_pct = s_night.recovery_score > 100u ? 100u : s_night.recovery_score;
             } else if (s_hrv.valid && s_hrv.score > 0u) {
                 hero_pct = s_hrv.score > 100u ? 100u : s_hrv.score;
@@ -1555,6 +2247,10 @@ static int32_t on_back(const struct canopus_context_v1 *ctx,
                        struct canopus_ui_context_v1 *ui, void *user_data)
 {
     (void)user_data;
+    if (s_os4_root != 0) {
+        close_os4_anim_overlay();
+        return 0;
+    }
     if (s_view != VIEW_MAIN) {
         s_view = VIEW_MAIN;
         refresh_sleep_data(ctx);
@@ -1571,6 +2267,7 @@ static void on_close(const struct canopus_context_v1 *ctx, void *user_data)
     s_ui_open = 0u;
     s_view = VIEW_MAIN;
     s_ui_ctx = 0;
+    close_os4_anim_overlay();
     stop_poll_timer();
 }
 
@@ -1619,6 +2316,7 @@ static int32_t mod_deactivate(const struct canopus_context_v1 *ctx)
 {
     s_ui_open = 0u;
     s_ui_ctx = 0;
+    close_os4_anim_overlay();
     stop_poll_timer();
     if (ctx != 0 && ctx->ui != 0) {
         (void)ctx->ui->set_entry(ctx, 0);
