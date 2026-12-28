@@ -2084,8 +2084,9 @@ static void fg_make_fullscreen_wrappers_transparent(void *root, void *skip_img)
 static void fg_clear_ancestor_chain(void *obj, void *stop_root)
 {
     void *cur = obj;
+    void *lsub = *(void * volatile *)(uintptr_t)FW_LAUNCHER_SUB_PTR;
     uint32_t hops = 0u;
-    while (fg_ptr_valid(cur) && cur != stop_root && hops < 8u) {
+    while (fg_ptr_valid(cur) && cur != stop_root && cur != lsub && hops < 8u) {
         CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
             cur, FG_STYLE_BG_OPA, 0u, 0u);
         cur = CALL_FW(fn_lv_obj_get_parent_t, FW_LV_OBJ_GET_PARENT)(cur);
@@ -2409,9 +2410,9 @@ static void fg_launcher_bg_detach(void)
         g_fg.launcher_lroot_hooked = (void *)0;
         if (hooked == lroot_now) {
             fg_launcher_fix_grid_labels(hooked, 0);
+            (void)CALL_FW(fn_lv_obj_remove_event_cb_t, FW_LV_OBJ_REMOVE_EVENT_CB)(
+                hooked, (void *)fg_on_launcher_lroot_delete);
         }
-        (void)CALL_FW(fn_lv_obj_remove_event_cb_t, FW_LV_OBJ_REMOVE_EVENT_CB)(
-            hooked, (void *)fg_on_launcher_lroot_delete);
     }
 
     if (g_fg.launcher_bg_img) {
@@ -2594,10 +2595,8 @@ static void fg_launcher_bg_sync(void *home_scr, void *act_scr)
                 }
             }
             if (g_fg.launcher_lroot_hooked != lroot) {
-                if (fg_ptr_valid(g_fg.launcher_lroot_hooked)) {
-                    (void)CALL_FW(fn_lv_obj_remove_event_cb_t, FW_LV_OBJ_REMOVE_EVENT_CB)(
-                        g_fg.launcher_lroot_hooked, (void *)fg_on_launcher_lroot_delete);
-                }
+                /* Do not call remove_event_cb on old launcher_lroot_hooked: it may
+                 * already be destroyed and freed if lroot changed without DELETE firing. */
                 g_fg.launcher_lroot_hooked = lroot;
                 CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
                     lroot, (void *)fg_on_launcher_lroot_delete, FG_EVENT_DELETE, (void *)0);

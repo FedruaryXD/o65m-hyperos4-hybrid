@@ -11,6 +11,7 @@
 | 定位与导航 | GNSS 全套修复（GPS 零值过滤 + 海拔 + EPO） | 已发布 | 实机窗边 14 秒定位成功，修复快应用 `system.geolocation` 静止/无 GST 时丢帧与海拔锁死 |
 | 防变砖与崩溃隔离 | 两级安全模式 + 单模块崩溃面包屑隔离 (`-28`) | 已发布 | +30s 错峰启动、`/data/canopus/load.<id>.dirty` 单模块崩溃隔离（`CANOPUS_SUP_ERR_LOAD_CRASH = -28`），453 项宿主 Supervisor 单测通过，Store 支持可视化隔离提示与恢复；MPU 深睡重载审计完成（`analysis/O65M-MPU-DEEPSLEEP-AUDIT.md`） |
 | 蜂窝与模糊结构诊断一键上报 | `rec_export v1.7.5`（无固件改动） | 已实现 | 在「录音和日志上传」中接入 `/data/honeycomb_diag` 与 `/tmp/fg_diag.txt`，自动映射为 `log_canopus_honeycomb_diag.log` / `log_canopus_fg_diag.log` 随反馈上传 |
+| 启动器稳定性热修（`lsub` 防护与 UAF 修复） | `o65m_core v1.5.22`（无固件改动） | 已实现 | `fg_clear_ancestor_chain()` 增加 `cur != lsub` 硬拦截，收紧 `fg_launcher_bg_detach()` 与 `fg_launcher_bg_sync()` 中旧 `launcher_lroot_hooked` 回调解绑条件，消除启动器销毁/重建窗口风险 |
 | 主屏蜂窝应用视图 MVP（路线 A） | `o65m_core v1.5.20`（无固件改动） | 已实现（实验默认关闭） | `core_honeycomb.inc.c` 完成 30 应用紧凑六边形簇、`432×514` 椭圆衰减、弹簧惯性回弹、`/data/enable_honeycomb` 开关及 `/data/honeycomb_diag` 诊断导出；待从固件补齐原厂「应用视图」第 4 项菜单、图像/变换缩放 API 与表冠编码器符号后接入 Phase 2 |
 | 实时模糊刷新、应用列表修复与卡片玻璃化（反馈 #17 / #18） | `o65m_core v1.5.19`（无固件改动） | 已实现 | 共享双缓冲 `96×112` Q12 模糊底图支持亮屏 `2s`（慢帧自动降频 `6s`）动态刷新与唤醒重采（`/data/no_live_blur`）；修复应用列表祖先容器遮挡与重绘；新增小组件页与通知列表卡片半透明玻璃化（`/data/no_widget_card_blur`、`/data/no_notify_card_blur`）及可选 `/data/fg_diag` 取证导出；不做蜂窝列表 |
 | GNSS 预设默认开启与 NTP 诊断日志 | `o65m_core v1.5.18` + `o65m-pack`（含固件变更） | 已准备补丁 | `ApPatchOptions::preset_all()` 默认开启 `fix_gnss_altitude` 与 `fix_gnss_epo`；`core_gps_sync.inc.c` 新增线程安全 `NTP_DNS`/`NTP_TRY`/`NTP_DONE` 分步诊断日志（含 `errno`、耗时与本地时间差值） |
