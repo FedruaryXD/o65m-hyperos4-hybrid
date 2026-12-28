@@ -931,7 +931,7 @@ static void fg_apply_rounded_corner_mask_ex(uint8_t *bgra, uint16_t w, uint16_t 
     }
 }
 
-static void fg_apply_rounded_corner_mask(uint8_t *bgra, uint16_t w, uint16_t h, uint16_t cr)
+static void __attribute__((unused)) fg_apply_rounded_corner_mask(uint8_t *bgra, uint16_t w, uint16_t h, uint16_t cr)
 {
     fg_apply_rounded_corner_mask_ex(bgra, w, h, cr, cr);
 }
