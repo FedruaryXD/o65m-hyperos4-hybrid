@@ -34,7 +34,7 @@
 #include <stdint.h>
 
 #define REC_MODULE_ID        "rec_export"
-#define REC_MODULE_VERSION   "1.7.4"
+#define REC_MODULE_VERSION   "1.7.5"
 #define REC_FEEDBACK_URL     "https://canopus-store-o65m.pages.dev/api/feedback/upload"
 #define REC_FW_VERSION_PATH   "/quickapp/.fw_version"
 #define REC_FW_ROM_REV_PATH   "/quickapp/.rom_rev"
@@ -63,7 +63,9 @@
 #define LOG_CRASH_DIR        "/data/log"
 #define LOG_POWER_DIR        "/data/log/power"
 #define LOG_CANOPUS_DIR      "/data/canopus"
-#define LOG_AUDIO_PROBE_PATH "/data/audio_probe.log"
+#define LOG_AUDIO_PROBE_PATH    "/data/audio_probe.log"
+#define LOG_HONEYCOMB_DIAG_PATH "/data/honeycomb_diag"
+#define LOG_FG_DIAG_PATH        "/tmp/fg_diag.txt"
 #define LOG_PFX_CRASH        "log_crash_"
 #define LOG_PFX_POWER        "log_power_"
 #define LOG_PFX_CANOPUS      "log_canopus_"
@@ -779,6 +781,14 @@ static int rec_build_path(char *out, uint32_t cap, const char *name)
             pos = rec_append_str(out, pos, cap, LOG_AUDIO_PROBE_PATH);
             return pos + 1u < cap;
         }
+        if (rec_streq(leaf, "honeycomb_diag.log")) {
+            pos = rec_append_str(out, pos, cap, LOG_HONEYCOMB_DIAG_PATH);
+            return pos + 1u < cap;
+        }
+        if (rec_streq(leaf, "fg_diag.log")) {
+            pos = rec_append_str(out, pos, cap, LOG_FG_DIAG_PATH);
+            return pos + 1u < cap;
+        }
         pos = rec_append_str(out, pos, cap, LOG_CANOPUS_DIR);
         pos = rec_append_str(out, pos, cap, "/");
         pos = rec_append_str(out, pos, cap, leaf);
@@ -1010,6 +1020,14 @@ static void rec_enum_logs_masked(uint8_t mask, rec_log_enum_cb_t cb, void *ud)
         probe_sz = rec_file_size(LOG_AUDIO_PROBE_PATH);
         if (probe_sz > 0u) {
             cb("log_canopus_audio_probe.log", probe_sz, ud);
+        }
+        probe_sz = rec_file_size(LOG_HONEYCOMB_DIAG_PATH);
+        if (probe_sz > 0u) {
+            cb("log_canopus_honeycomb_diag.log", probe_sz, ud);
+        }
+        probe_sz = rec_file_size(LOG_FG_DIAG_PATH);
+        if (probe_sz > 0u) {
+            cb("log_canopus_fg_diag.log", probe_sz, ud);
         }
     }
 }
