@@ -6,6 +6,12 @@
 
 `rec_export` 的三个 ELPO 别名仅在用户发起的反馈上传中解析。普通录音操作和失败重试不解析星历路径。附件分类为 `ephemeris`，请将同一批的 `elpo_gps_gr.arh`、`elpo_bds.arh`、`elpo_gal.arh` 保存在独立目录，核对 GPS 起始小时、校验和及用户说明的同步来源。文件名和结构检查都不足以证明来源。不要将反馈附件纳入自动分发。
 
+## 独立更新反馈站
+
+更新 `scripts/build_docs_site.py`、`scripts/stage_store_site.py`、文档或部署工作流后，合并至 `main` 会触发 `Deploy Docs to Cloudflare Pages`。也可在 Actions 选择 `main` 手动重跑。独立文档站和商店正式站分别部署，均无需打标签。
+
+正式站与发版共用发布队列。任务从已发布清单还原各模块对应版本的文件，另从最近的完整固件版本恢复 OTA 清单和本站托管的增量包。部署前核对线上两份清单，部署后再核对反馈页。遇到缺件、哈希或版本冲突时先检查最近一次发版和 Pages 部署结果。不要将仅含文档的目录部署到正式商店。
+
 ## 发布 Canopus 模块更新
 
 常规发布推送稳定标签 `vX.Y.Z` 即可。CI 日志中 `plan` 的 `mode` 有三种取值。

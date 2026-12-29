@@ -8,8 +8,12 @@ on:
       - 'README.md'
       - 'docs/**'
       - 'scripts/build_docs_site.py'
+      - 'scripts/stage_store_site.py'
       - '.github/workflows/deploy-docs.yml'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   deploy-docs:
@@ -46,3 +50,40 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages deploy docs_site_dist --project-name=${{ vars.CLOUDFLARE_DOCS_PROJECT || 'o65m-docs' }} --branch=main
+
+  deploy-store-site:
+    name: Update production feedback and docs without replacing release assets
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    # The same lock as tag and manual releases. Never cancel a pending release.
+    concurrency:
+      group: o65m-build-publish
+      queue: max
+    env:
+      PAGES_BASE_URL: ${{ vars.CANOPUS_PAGES_URL || 'https://canopus-store-o65m.pages.dev' }}
+    steps:
+      # After acquiring the lock, build current main even for a rerun of an older job.
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Test site and restore published module and OTA files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -m unittest scripts.test_build_docs_site scripts.test_stage_store_site
+          python3 -m scripts.stage_store_site --pages pages_dist --url "$PAGES_BASE_URL" --repo "$GITHUB_REPOSITORY"
+          node --input-type=module --check < pages_dist/_worker.js
+      - name: Deploy production store site
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy pages_dist --project-name=${{ vars.CLOUDFLARE_PAGES_PROJECT || 'canopus-store-o65m' }} --branch=main
+      - name: Verify production feedback page and both manifests
+        run: python3 -m scripts.stage_store_site --pages pages_dist --url "$PAGES_BASE_URL" --repo "$GITHUB_REPOSITORY" --verify-deployment

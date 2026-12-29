@@ -27,7 +27,7 @@ AUXILIARY = {
     ".github/workflows/module-regressions.yml", "rec_export_server/test_rec_server.py",
     ".github/workflows/build-companions.yml", ".github/workflows/deploy-docs.yml",
     ".github/workflows/ephemeris-lab.yml",
-    WORKFLOW, "scripts/module_release.py",
+    WORKFLOW, "scripts/module_release.py", "scripts/stage_store_site.py",
     "scripts/release_ota.py", "scripts/generate_release_notes.py", "scripts/build_docs_site.py",
 }
 
