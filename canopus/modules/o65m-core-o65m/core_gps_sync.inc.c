@@ -687,6 +687,13 @@ static void gps_sync_format_detail(char *buf, uint32_t cap)
     }
 }
 
+enum {
+    GPS_FB_NONE     = 0u,
+    GPS_FB_NO_DEV   = 1u,
+    GPS_FB_TIMEOUT  = 2u,
+    GPS_FB_DATA_ERR = 3u,
+};
+
 static int32_t gps_ntp_start(const struct canopus_context_v1 *ctx, uint8_t from_fallback)
 {
     int pid;
@@ -731,11 +738,15 @@ static int32_t gps_ntp_start(const struct canopus_context_v1 *ctx, uint8_t from_
     g_gps.ntp_from_fallback = from_fallback;
 
     if (from_fallback) {
-        const char *sub = g_gps.alt_gnss_present
+        const char *title = (from_fallback == GPS_FB_TIMEOUT)
+            ? "GPS 搜星超时，已切换网络对时"
+            : (from_fallback == GPS_FB_DATA_ERR)
+                ? "GPS 数据异常，已切换网络对时"
+                : "GPS 设备节点不可用，已切换网络对时";
+        const char *sub = (from_fallback == GPS_FB_NO_DEV && g_gps.alt_gnss_present)
             ? "检测到 gnss_info0(暂未解析)"
             : "正在请求 ntp.aliyun.com";
-        (void)mvg_show_island("未发现 sensor_gps0，已转网络对时", sub,
-                              2800u, 0x38BDF8u, -1, 0u,
+        (void)mvg_show_island(title, sub, 2800u, 0x38BDF8u, -1, 0u,
                               (o65m_mvg_pill_cb_t)0, (void *)0);
     } else {
         (void)mvg_show_island("阿里云 NTP 对时中", "正在请求 ntp.aliyun.com",
@@ -753,6 +764,8 @@ static int32_t gps_sync_start(const struct canopus_context_v1 *ctx)
         return 0;
     }
     gps_close_fd();
+    g_gps.alt_gnss_present = 0u;
+    g_gps.ntp_from_fallback = GPS_FB_NONE;
     {
         int *pre_ep = canopus_fw_errno_location();
         if (pre_ep) *pre_ep = 0;
@@ -836,7 +849,8 @@ static void gps_ntp_toggle(const struct canopus_context_v1 *ctx)
                               1800u, 0x94A3B8u, -1, 0u,
                               (o65m_mvg_pill_cb_t)0, (void *)0);
     } else {
-        (void)gps_ntp_start(ctx, 0u);
+        g_gps.alt_gnss_present = 0u;
+        (void)gps_ntp_start(ctx, GPS_FB_NONE);
     }
 }
 
@@ -1065,7 +1079,7 @@ static void gps_sync_subsys_tick(const struct canopus_context_v1 *ctx)
         gps_close_fd();
         g_gps.valid_streak = 0u;
         g_gps.prev_utc_sec = 0ULL;
-        (void)gps_ntp_start(ctx, 1u);
+        (void)gps_ntp_start(ctx, (g_gps.rx_frames > 0u) ? GPS_FB_DATA_ERR : GPS_FB_TIMEOUT);
     }
 }
 
