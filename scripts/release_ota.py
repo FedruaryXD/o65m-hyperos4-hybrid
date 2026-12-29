@@ -42,26 +42,35 @@ def _tag_major(tag: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def published_stable_releases(current: str) -> list[str]:
-    """Return published stable vX.Y.Z tags reachable from HEAD (newest -> oldest), excluding `current`."""
+FULL_IMAGES = {f"3.110.078_o65m_{variant}.zip" for variant in VARIANTS}
+
+
+def published_history(current: str) -> dict[str, set[str]]:
+    """Published, reachable stable tags and their assets, newest version first."""
     tags = subprocess.check_output(
         ["git", "tag", "--merged", "HEAD", "--sort=-version:refname", "--list", "v*"], text=True
     ).splitlines()
+    # Do not let a run of module-only releases push the firmware out of a fixed window.
+    rows = subprocess.check_output([
+        "gh", "api", "--paginate", "repos/{owner}/{repo}/releases?per_page=100",
+        "--jq", ".[] | select(.draft == false and .prerelease == false) | [.tag_name, .assets[].name] | @tsv",
+    ], text=True)
+    assets = {tag: set(names) for tag, *names in (row.split("\t") for row in rows.splitlines() if row)}
+    limit = tuple(map(int, current[1:].split("."))) if STABLE_TAG_RE.fullmatch(current) else None
+    return {
+        tag: assets[tag] for tag in tags
+        if tag != current and tag in assets and STABLE_TAG_RE.fullmatch(tag)
+        and (limit is None or tuple(map(int, tag[1:].split("."))) < limit)
+    }
+
+
+def published_stable_releases(current: str) -> list[str]:
+    """Only actual firmware releases can be OTA bases or supply a signed HRV RPK."""
     try:
-        releases = json.loads(subprocess.check_output(
-            ["gh", "release", "list", "--limit", "100", "--exclude-drafts", "--exclude-pre-releases",
-             "--json", "tagName"], text=True
-        ))
+        return [tag for tag, names in published_history(current).items() if FULL_IMAGES <= names]
     except subprocess.CalledProcessError:
         print("::warning::Release list unavailable, publishing full images only")
         return []
-    published = {r["tagName"] for r in releases}
-    limit = tuple(map(int, current[1:].split("."))) if STABLE_TAG_RE.fullmatch(current) else None
-    return [
-        tag for tag in tags
-        if tag != current and tag in published and STABLE_TAG_RE.fullmatch(tag)
-        and (limit is None or tuple(map(int, tag[1:].split("."))) < limit)
-    ]
 
 
 def previous_release(current: str) -> str | None:

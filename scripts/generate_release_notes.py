@@ -90,6 +90,7 @@ PUBLISHED_MODULE_DIRS: list[tuple[str, str]] = [
     ("breath-h4-o65m", "breath_h4"),
     ("astrolink-o65m", "astrolink"),
     ("audio-probe-o65m", "audio_probe"),
+    ("music-player-o65m", "music_player"),
     ("vib-player-o65m", "vib_player"),
 ]
 
@@ -526,6 +527,7 @@ def render_release_notes(
 - `pressure_h4-{v.get('pressure_h4', '?')}.canopus`：**HyperOS 4 压力（前端测试）**
 - `breath_h4-{v.get('breath_h4', '?')}.canopus`：**HyperOS 4 呼吸训练（前端测试）**
 - `astrolink-{v.get('astrolink', '?')}.canopus`：**Astrolink 蓝牙直连通信（测试）**（BLE 设备发现与双向 L2CAP LE CoC 直连，Rust 原生模块）
+- `music_player-{v.get('music_player', '?')}.canopus`：本地音乐播放器。
 - `vib_player-{v.get('vib_player', '?')}.canopus`：**VibMusic 本地播放器（测试）**（自动扫描 `/data` 音频文件 + `mediad` 扬声器本地曲库/歌单/封面/LRC 歌词，Rust 原生模块）
 - `audio_probe-{v.get('audio_probe', '?')}.canopus`：**纯音频扬声器探针（测试用）**（`mediad` 纯音频 440Hz 测试与硬浮点音量验证）
 
@@ -562,6 +564,7 @@ Both variants include HyperOS 4 hybrid assets (829 zero-decompression hot-UI/wid
 - `pressure_h4-{v.get('pressure_h4', '?')}.canopus` — HyperOS 4 Pressure/Stress frontend (preview)
 - `breath_h4-{v.get('breath_h4', '?')}.canopus` — HyperOS 4 guided Breathing frontend (preview)
 - `astrolink-{v.get('astrolink', '?')}.canopus` — Companion BLE discovery & bidirectional L2CAP LE CoC link (Rust, preview)
+- `music_player-{v.get('music_player', '?')}.canopus` — Local music player.
 - `vib_player-{v.get('vib_player', '?')}.canopus` — Local speaker music player via `mediad` with `/data` extension auto-scan (Rust, preview)
 - `audio_probe-{v.get('audio_probe', '?')}.canopus` — Direct `mediad` speaker audio pipeline probe (preview)
 

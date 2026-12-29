@@ -1522,7 +1522,9 @@ def render_feedback_page(github_repo: str) -> str:
   </script>"""
 
 def render_releases_page(github_repo: str, ver: str) -> str:
-    gh_latest = html.escape(f"https://github.com/{github_repo}/releases/latest", quote=True)
+    # GitHub Latest may contain only Canopus modules.
+    release_path = f"tag/{ver}" if ver.startswith("v") else "latest"
+    gh_latest = html.escape(f"https://github.com/{github_repo}/releases/{release_path}", quote=True)
     gh_dl_base = (
         f"https://github.com/{github_repo}/releases/download/{ver}"
         if ver.startswith("v")
