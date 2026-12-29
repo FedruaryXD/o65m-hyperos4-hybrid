@@ -14,7 +14,7 @@ concurrency:
 jobs:
   orbit:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v5
         with:
@@ -31,7 +31,7 @@ jobs:
           node --test ephemeris_lab/test_worker.mjs
       - name: Compute 24h GPS-time state vectors and evaluate previous prediction
         if: github.event_name != 'pull_request'
-        run: python3 ephemeris_lab/compute.py "$RUNNER_TEMP/orbits.json"
+        run: python3 -m ephemeris_lab.pipeline baseline "$RUNNER_TEMP/orbit-job"
       - name: Store private research JSON only
         if: github.repository == 'xxvinciaxx/o65m-hyperos4-hybrid' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
@@ -42,15 +42,14 @@ jobs:
           test "$URL" = "https://o65m-elpo-lab.kanevincia.workers.dev"
           curl --silent --show-error --fail-with-body --max-time 40 --retry 2 \
             --request PUT --header "Authorization: Bearer $WRITE_KEY" \
-            --header "Content-Type: application/json" --data-binary "@$RUNNER_TEMP/orbits.json" \
+            --header "Content-Type: application/json" --data-binary "@$RUNNER_TEMP/orbit-job/baseline.json" \
             --write-out 'Private lab HTTP %{response_code}\n' "$URL/lab/v1/orbits"
 
       # Keep the v1 baseline available even if the separate WHU feed is down.
       - name: Align BeiDou with the exact GFZ cycle and compare prior prediction
         if: github.event_name != 'pull_request'
         run: |
-          python3 -m ephemeris_lab.beidou "$RUNNER_TEMP/orbits.json" "$RUNNER_TEMP/v2.json"
-          sha256sum "$RUNNER_TEMP/v2.json"
+          python3 -m ephemeris_lab.pipeline bundle "$RUNNER_TEMP/orbit-job"
       - name: Store private four-system research JSON
         if: github.repository == 'xxvinciaxx/o65m-hyperos4-hybrid' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
@@ -61,5 +60,5 @@ jobs:
           test "$URL" = "https://o65m-elpo-lab.kanevincia.workers.dev"
           curl --silent --show-error --fail-with-body --max-time 40 --retry 2 \
             --request PUT --header "Authorization: Bearer $WRITE_KEY" \
-            --header "Content-Type: application/json" --data-binary "@$RUNNER_TEMP/v2.json" \
+            --header "Content-Type: application/json" --data-binary "@$RUNNER_TEMP/orbit-job/bundle.json" \
             --write-out 'Private lab HTTP %{response_code}\n' "$URL/lab/v2/orbits"
