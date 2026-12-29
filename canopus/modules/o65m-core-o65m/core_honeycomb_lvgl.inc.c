@@ -180,6 +180,21 @@ static void hc_on_lsub_event(void *event)
     } else if (code == FG_EVENT_SCROLL_END && g_hc.dragging) {
         hc_on_drag_end(&g_hc, g_hc.drag_vel_x, g_hc.drag_vel_y);
         hc_ensure_anim_timer();
+#if (FW_LV_EVENT_GET_PARAM != 0u) && (FW_LV_INDEV_GET_VECT != 0u)
+    } else if (code == HC_EVENT_CROWN_MOVE) {
+        typedef void *(*fn_ev_param_t)(void *ev);
+        typedef void (*fn_indev_vect_t)(void *indev, int32_t *vect);
+        void *crown_indev = CALL_FW(fn_ev_param_t, FW_LV_EVENT_GET_PARAM)(event);
+        int32_t vect[2] = {0, 0};
+        if (fg_ptr_valid(crown_indev)) {
+            CALL_FW(fn_indev_vect_t, FW_LV_INDEV_GET_VECT)(crown_indev, vect);
+            if (vect[1] != 0) {
+                int32_t step = (vect[1] > 0) ? 1 : -1;
+                hc_on_crown_delta(&g_hc, step);
+                hc_ensure_anim_timer();
+            }
+        }
+#endif
     }
 }
 

@@ -124,3 +124,100 @@ class ELPO(unittest.TestCase):
         bad_header = (elpo.HEADER["bds"], 1, 0, 0, (1 << 22)) + (0,) * 12
         with self.assertRaises(ValueError):
             elpo.slots("bds", bad_header)
+
+    def test_unmask_and_kepler_decode(self):
+        svid = 1
+        mask = elpo.PAYLOAD_MASK_BASE ^ (svid << 12)
+        sqrt_a_raw = int(round(5153.725 * (2 ** 19)))
+        e_raw = int(round(0.0025 * (2 ** 33)))
+        i0_raw = int(round((55.0 / 180.0) * (2 ** 31)))
+        toe_16 = 172800 // 16
+        plain = [
+            (svid << 24) | 411816,
+            (0x0028 << 16) | ((-500) & 0x3FFF),
+            (toe_16 << 16) | ((-65) & 0xFFFF),
+            (400 << 16) | (12000 & 0xFFFF),
+            (300 << 16) | (5000 & 0xFFFF),
+            (toe_16 << 16) | (15 & 0xFFFF),
+            ((-80 & 0xFFFF) << 16) | (5400 & 0xFFFF),
+            0x80000000 | (210000 & 0x3FFFFF),
+            0x00FF0000 | ((-22600) & 0xFFFF),
+            0x10000000,
+            e_raw,
+            sqrt_a_raw,
+            0x20000000,
+            i0_raw,
+            0x05000000,
+            0x2000001C,
+            0x00020015,
+        ]
+        masked = list(plain)
+        for idx in range(2, 14):
+            masked[idx] ^= mask
+        self.assertEqual(elpo.unmask_words(tuple(masked)), tuple(plain))
+        ep = elpo.decode_kepler("gps", tuple(masked))
+        self.assertTrue(ep["healthy"])
+        self.assertEqual(ep["toe_s"], 172800)
+        self.assertAlmostEqual(ep["sqrt_a"], 5153.725, places=3)
+        self.assertAlmostEqual(ep["e"], 0.0025, places=6)
+        self.assertAlmostEqual(math.degrees(ep["i0"]), 55.0, places=3)
+        pos = elpo.eval_kepler_ecef(ep, 0.0, "gps")
+        r = math.hypot(*pos)
+        self.assertTrue(26.0e6 < r < 27.2e6)
+
+    def test_bds_decode_and_fit_comparison(self):
+        svid = 206
+        mask = elpo.PAYLOAD_MASK_BASE ^ (svid << 12)
+        sqrt_a_raw = int(round(6493.153 * (2 ** 19)))
+        e_raw = int(round(0.0029 * (2 ** 33)))
+        i0_raw = int(round((55.0 / 180.0) * (2 ** 31)))
+        toe_32 = 172800 // 32
+        dn_raw = 3352
+        cuc_raw, cus_raw, crs_raw = 14925, 2948, 13561
+        cic_raw, cis_raw, crc_raw = 676, 378, 13637
+        af0_raw, af1_raw = 2796394, 2017
+        plain = [
+            (svid << 24) | 411816,
+            0x0A000000 | ((dn_raw & 0xFFFF) << 4) | ((cuc_raw >> 14) & 0xF),
+            ((cuc_raw & 0x3FFF) << 18) | (cus_raw & 0x3FFFF),
+            ((af0_raw & 0xFFFFFF) << 8) | ((af1_raw >> 14) & 0xFF),
+            ((af1_raw & 0x3FFF) << 18) | (crs_raw & 0x3FFFF),
+            ((cic_raw & 0x3FFFF) << 4) | ((cis_raw >> 14) & 0xF),
+            ((cis_raw & 0x3FFF) << 18) | (crc_raw & 0x3FFFF),
+            0x80000000 | (toe_32 << 16) | (1449 & 0x3FFF),
+            0x00FF0000 | ((-6727) & 0xFFFF),
+            0x10000000,
+            e_raw,
+            sqrt_a_raw,
+            0x20000000,
+            i0_raw,
+            0x05000000,
+            0x00135C1C,
+            (toe_32 << 16),
+        ]
+        masked = list(plain)
+        for idx in range(2, 14):
+            masked[idx] ^= mask
+        ep = elpo.decode_kepler("bds", tuple(masked))
+        self.assertTrue(ep["healthy"])
+        self.assertEqual(ep["toe_s"], 172800)
+        self.assertAlmostEqual(ep["cuc"], cuc_raw * (2 ** -31), places=12)
+        self.assertAlmostEqual(ep["crc"], crc_raw * (2 ** -6), places=6)
+        self.assertAlmostEqual(ep["af1"], af1_raw * (2 ** -50), places=18)
+        header = (elpo.HEADER["bds"], 1 << 5, 0, 0, 0) + (0,) * 12
+        rows = []
+        for seg in range(12):
+            r = list(masked)
+            r[0] = (svid << 24) | (411816 + 6 * seg)
+            rows.append(tuple(r))
+        container = elpo.Container("bds", header, 411816, tuple(rows))
+        series = [(*elpo.eval_kepler_ecef(ep, i * 300.0, "bds"), 0.0) for i in range(73)]
+        fit_data = {
+            "schema": "o65m.fit.lab.v1",
+            "start_gps_s": 411816 * 3600,
+            "interval_s": 21600,
+            "fits": {"C06": [fit.segment(series)]},
+        }
+        cmp_res = elpo.audit_against_fit(container, fit_data)
+        self.assertEqual(cmp_res["matched_svs"], 1)
+        self.assertLess(cmp_res["max_m"], 0.05)

@@ -86,11 +86,37 @@
 /* --------------------------------------------------------------------------
  * Optional Unverified Firmware Symbol Placeholders (0u = disabled until found)
  * -------------------------------------------------------------------------- */
+#ifndef O65M_HC_HOST_TEST
+/* Verified from o65m 3.110.078 vela_ap.bin (base 0x605c0000, Thumb) */
+#ifndef FW_LV_OBJ_SET_POS
+#define FW_LV_OBJ_SET_POS                  0x609af7a9u
+#endif
+#ifndef FW_LV_IMAGE_SET_SCALE
+#define FW_LV_IMAGE_SET_SCALE              0x60aa2f19u
+#endif
+#ifndef FW_LV_EVENT_GET_PARAM
+#define FW_LV_EVENT_GET_PARAM              0x60a5d945u
+#endif
+#ifndef FW_LV_INDEV_GET_VECT
+#define FW_LV_INDEV_GET_VECT               0x60a0a9b5u
+#endif
+#else
 #ifndef FW_LV_OBJ_SET_POS
 #define FW_LV_OBJ_SET_POS                  0u
 #endif
 #ifndef FW_LV_IMAGE_SET_SCALE
 #define FW_LV_IMAGE_SET_SCALE              0u
+#endif
+#ifndef FW_LV_EVENT_GET_PARAM
+#define FW_LV_EVENT_GET_PARAM              0u
+#endif
+#ifndef FW_LV_INDEV_GET_VECT
+#define FW_LV_INDEV_GET_VECT               0u
+#endif
+#endif
+/* Xiaomi LVGL v9 custom crown rotary move event (0x3c = 60, param = crown lv_indev_t *, vect.y = delta) */
+#ifndef HC_EVENT_CROWN_MOVE
+#define HC_EVENT_CROWN_MOVE                60u
 #endif
 #ifndef FW_LV_OBJ_SET_STYLE_TRANSFORM_SCALE
 #define FW_LV_OBJ_SET_STYLE_TRANSFORM_SCALE 0u
@@ -198,6 +224,7 @@ typedef struct {
     uint32_t       rearrange_count;
     uint32_t       cmd_poll_ticks;
     uint8_t        haptic_cb_enabled;
+    uint8_t        auto_diag_done;
     uintptr_t      generation;
     hc_orig_rect_t orig_rects[HC_MAX_ITEMS];
 } hc_state_t;
@@ -626,11 +653,17 @@ static void hc_dump_diag(const struct canopus_context_v1 *ctx, const char *reaso
     pos = fg_append_str(out, pos, sizeof(out), " xform_scale=");
     pos = fg_append_u32(out, pos, sizeof(out), (FW_LV_OBJ_SET_STYLE_TRANSFORM_SCALE != 0u) ? 1u : 0u);
     pos = fg_append_str(out, pos, sizeof(out), " encoder=");
-    pos = fg_append_u32(out, pos, sizeof(out), (FW_LV_INDEV_ENCODER_GET_DIFF != 0u) ? 1u : 0u);
+    pos = fg_append_u32(out, pos, sizeof(out), ((FW_LV_INDEV_ENCODER_GET_DIFF != 0u) || (FW_LV_EVENT_GET_PARAM != 0u && FW_LV_INDEV_GET_VECT != 0u)) ? 1u : 0u);
     pos = fg_append_str(out, pos, sizeof(out), " settings_menu=");
     pos = fg_append_u32(out, pos, sizeof(out), (FW_SETTINGS_LAUNCHER_VIEW_MENU != 0u) ? 1u : 0u);
     pos = fg_append_str(out, pos, sizeof(out), "\n");
 
+    if (fg_ptr_valid(lroot)) {
+        uint32_t rn = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lroot);
+        pos = fg_append_str(out, pos, sizeof(out), "lroot_child_count=");
+        pos = fg_append_u32(out, pos, sizeof(out), rn);
+        pos = fg_append_str(out, pos, sizeof(out), "\n");
+    }
     if (fg_ptr_valid(lsub)) {
         uint32_t n = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
         uint32_t i;
@@ -682,6 +715,7 @@ static void hc_toggle_enabled(const struct canopus_context_v1 *ctx)
         hc_detach_lsub();
     } else {
         g_hc.enabled = 1u;
+        g_hc.auto_diag_done = 0u;
         hc_set_flag_file(ctx, 1u);
     }
 }
@@ -700,6 +734,7 @@ static void hc_poll_cmd_file(const struct canopus_context_v1 *ctx)
     }
     if (hc_str_eq(buf, "on") || hc_str_eq(buf, "honeycomb on")) {
         g_hc.enabled = 1u;
+        g_hc.auto_diag_done = 0u;
         hc_set_flag_file(ctx, 1u);
     } else if (hc_str_eq(buf, "off") || hc_str_eq(buf, "honeycomb off")) {
         g_hc.enabled = 0u;
@@ -725,6 +760,7 @@ static void hc_subsys_ensure_init(const struct canopus_context_v1 *ctx)
     g_hc.anim_timer = (void *)0;
     g_hc.rearrange_count = 0u;
     g_hc.cmd_poll_ticks = 0u;
+    g_hc.auto_diag_done = 0u;
 }
 
 static void hc_subsys_activate(const struct canopus_context_v1 *ctx)
@@ -765,6 +801,10 @@ static void hc_subsys_tick(const struct canopus_context_v1 *ctx)
 
     if (!g_hc.attached || g_hc.attached_lsub != lsub) {
         hc_attach_lsub(lsub);
+        if (g_hc.attached && !g_hc.auto_diag_done) {
+            g_hc.auto_diag_done = 1u;
+            hc_dump_diag(ctx, "auto_attach");
+        }
     }
 }
 
