@@ -5,7 +5,7 @@
 #include "canopus_services.h"
 #include "canopus_ui.h"
 
-#define O65M_CORE_MODULE_VERSION "1.5.26"
+#define O65M_CORE_MODULE_VERSION "1.5.27"
 #define fg_strlen strlen
 #define fg_append_str(b, o, c, v) (snprintf((b) + (o), (c) - (o), "%s", (v)) + (o))
 #define fg_append_u32(b, o, c, v) (snprintf((b) + (o), (c) - (o), "%u", (unsigned)(v)) + (o))
@@ -16,8 +16,8 @@
 #define nb_count_active_tasks(a) 0
 #define core_fw_ver_format(b, c) strcpy(b, "3.110.078")
 #define gps_sync_format_detail(b, c) strcpy(b, "等待 GPS 定位")
-#define eph_sync_format_detail(b, c) strcpy(b, "星历已过期 · 点此经 eSIM/BtNet 更新")
-enum { GPS_ST_SEARCHING = 1, GPS_ST_NTP_SYNCING = 2, EPH_ST_RUNNING = 1, EPH_ST_CANCEL = 4 };
+#define eph_sync_format_detail(b, c) strcpy(b, "3/3 · 最短 72h · 米健同步")
+enum { GPS_ST_SEARCHING = 1, GPS_ST_NTP_SYNCING = 2 };
 static unsigned g_gps_diag_last_size;
 static struct {
     unsigned conflict_fg, conflict_mvg, tools_open, glass_opts_open;
@@ -25,9 +25,6 @@ static struct {
 static struct {
     unsigned disabled_by_flag, has_record, latest_rmssd, record_count;
 } g_core_hrv;
-static struct {
-    unsigned auto_enabled, state;
-} g_eph;
 static struct {
     unsigned cc_blur_enabled, fg_diag_enabled, hook_installed, last_cost_ms, launcher_blur_enabled,
         live_blur_enabled, notify_blur_enabled, notify_card_blur_enabled, radius, sys_hook_enabled,
@@ -89,6 +86,8 @@ int main(void)
         g_hc.enabled = i / 2;
         g_gps_diag_last_size = i / 2 * 4096;
         assert(core_render_ui(&ctx, &ui) == CANOPUS_UI_OK);
+        assert(has_key(&ui.committed, 37) == !g_core.tools_open);
+        assert(has_key(&ui.committed, 38) == !g_core.tools_open);
         assert(has_key(&ui.committed, 28) == !g_core.tools_open);
         assert(has_key(&ui.committed, 43) == !g_core.tools_open);
         assert(has_key(&ui.committed, 42) == !!g_core.tools_open);

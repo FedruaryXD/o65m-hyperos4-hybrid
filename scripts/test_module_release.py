@@ -12,6 +12,12 @@ from scripts import module_release as release
 
 
 class Routing(unittest.TestCase):
+    def test_private_lab_does_not_trigger_firmware(self):
+        files = ["ephemeris_lab/worker.mjs", ".github/workflows/ephemeris-lab.yml"]
+        self.assertEqual(release.changed_modules(files), [])
+        self.assertEqual(release.changed_modules(files + [
+            "canopus/modules/o65m-core-o65m/core_eph_local.h"]), ["o65m-core-o65m"])
+
     def test_module_update_with_tests_and_docs(self):
         files = [
             "canopus/modules/o65m-core-o65m/Canopus.toml",
