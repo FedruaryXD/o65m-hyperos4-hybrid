@@ -35,10 +35,10 @@ export class WatchGestureEngine {
     this.screenW = opts.screenW || SCREEN_W
     this.screenH = opts.screenH || SCREEN_H
     this.reset()
-    this._lastTapTs = 0
   }
 
   reset() {
+    this._lastTapTs = 0
     this.active = false
     this.mode = 'none' // 'none' | 'native_back' | 'brightness' | 'volume' | 'channel_pending'
     this.startX = 0

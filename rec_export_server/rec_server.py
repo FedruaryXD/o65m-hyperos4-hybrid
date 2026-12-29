@@ -92,7 +92,7 @@ MUSIC_SYNC_CONTENT_TYPES = {
 TRANSCODE_SOURCE_EXTS = {".flac", ".wav", ".ogg", ".m4a"}
 MAX_MUSIC_UPLOAD_BYTES = 128 * 1024 * 1024
 MAX_VIDEO_UPLOAD_BYTES = 256 * 1024 * 1024
-RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$", re.ASCII | re.IGNORECASE)
 PROXY_FWD_REQ_HEADERS = ("Range", "Referer", "User-Agent", "Cookie", "Accept")
 PROXY_FWD_RESP_HEADERS = (
     "Content-Type",
@@ -319,18 +319,14 @@ def parse_byte_range(range_header: str, file_size: int) -> tuple[int, int] | Non
     start_s, end_s = m.group(1), m.group(2)
     if not start_s and not end_s:
         return None
-    if not start_s:
-        suffix = int(end_s)
-        if suffix <= 0:
-            return None
-        start = max(0, file_size - suffix)
-        end = file_size - 1
-    else:
+    try:
+        if not start_s:
+            suffix = int(end_s)
+            return (max(0, file_size - suffix), file_size - 1) if suffix else None
         start = int(start_s)
-        end = int(end_s) if end_s else file_size - 1
-        if start >= file_size:
-            return None
-        end = min(end, file_size - 1)
+        end = min(int(end_s), file_size - 1) if end_s else file_size - 1
+    except ValueError:  # Python may limit the number of decimal digits.
+        return None
     if start > end:
         return None
     return start, end
@@ -391,7 +387,8 @@ def make_handler(
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(raw)
+            if self.command != "HEAD":
+                self.wfile.write(raw)
 
         def _serve_video(self, raw_name: str, head_only: bool = False) -> None:
             if not is_safe_video_name(raw_name):
@@ -468,8 +465,12 @@ def make_handler(
 
             qs = parse_qs(urlparse(self.path).query)
             target_url = (qs.get("url") or [""])[0].strip()
-            parsed = urlparse(target_url)
-            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            try:
+                parsed = urlparse(target_url)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                    raise ValueError("invalid proxy URL")
+                _ = parsed.port  # urlparse defers port validation until access.
+            except ValueError:
                 self._send_text(HTTPStatus.BAD_REQUEST, "ERR INVALID_PROXY_URL\n")
                 return
 
@@ -484,6 +485,7 @@ def make_handler(
                 headers=req_headers,
                 method="HEAD" if head_only else "GET",
             )
+            started = False
             try:
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     self.send_response(resp.status)
@@ -492,6 +494,7 @@ def make_handler(
                         if val is not None:
                             self.send_header(hdr, val)
                     self.send_header("Connection", "close")
+                    started = True
                     self.end_headers()
                     if head_only:
                         return
@@ -501,11 +504,15 @@ def make_handler(
                             break
                         self.wfile.write(chunk)
             except urllib.error.HTTPError as exc:
-                self._send_text(exc.code, f"ERR UPSTREAM_HTTP_{exc.code}\n")
+                exc.close()
+                if not started:
+                    self._send_text(exc.code, f"ERR UPSTREAM_HTTP_{exc.code}\n")
             except (BrokenPipeError, ConnectionResetError):
                 return
             except Exception as exc:
-                self._send_text(HTTPStatus.BAD_GATEWAY, f"ERR PROXY_FAILED: {exc}\n")
+                # After headers the only valid failure signal is a truncated stream.
+                if not started:
+                    self._send_text(HTTPStatus.BAD_GATEWAY, f"ERR PROXY_FAILED: {exc}\n")
 
         def _handle_upload_status(self) -> None:
             parsed = urlparse(self.path)
@@ -566,13 +573,22 @@ def make_handler(
 
             length_hdr = self.headers.get("Content-Length")
             transfer_enc = (self.headers.get("Transfer-Encoding") or "").lower()
-            expect_hdr = (self.headers.get("Expect") or "").lower()
             content_range_hdr = self.headers.get("Content-Range")
             cr: tuple[int, int, int] | None = None
             if content_range_hdr is not None:
                 cr = parse_content_range(content_range_hdr)
                 if cr is None:
                     self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_CONTENT_RANGE\n")
+                    return
+
+            length = None
+            if length_hdr is not None:
+                try:
+                    length = int(length_hdr)
+                except ValueError:
+                    length = -1
+                if length < 0 or (cr is not None and length != cr[1] - cr[0] + 1):
+                    self._send_text(HTTPStatus.BAD_REQUEST, "ERR BAD_LENGTH\n")
                     return
 
             final_path.parent.mkdir(parents=True, exist_ok=True)
@@ -589,10 +605,6 @@ def make_handler(
                     return
                 resume_start = start
 
-            if "100-continue" in expect_hdr:
-                self.send_response_only(HTTPStatus.CONTINUE)
-                self.end_headers()
-
             t0 = time.monotonic()
             received = 0
             try:
@@ -600,8 +612,9 @@ def make_handler(
                 with part_path.open(open_mode) as f:
                     if resume_start > 0:
                         f.seek(resume_start)
-                    if length_hdr is not None:
-                        remaining = int(length_hdr)
+                        f.truncate()  # A retry can supersede a longer partial upload.
+                    if length is not None:
+                        remaining = length
                         while remaining > 0:
                             chunk = self.rfile.read(min(65536, remaining))
                             if not chunk:

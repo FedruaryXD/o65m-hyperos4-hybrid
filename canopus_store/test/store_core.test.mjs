@@ -367,3 +367,18 @@ test('diagnostics distinguish duplicate, rollback, crash and pending switch', ()
   assert.match(describeBridgeResult({ last_msg: 'module_status', module_state: 13 }), /已激活/)
   assert.match(describeBridgeResult({ last_msg: 'cpc_activate_err', supervisor_error: -20, activation_error: 4105 }), /4105.*-20/)
 })
+
+test('OTA matching checks every package for the variant and skips fractional byte counts', () => {
+  const pkg = { name: 'one.zip', sha256: 'a'.repeat(64), variant: 'os4', size: 1024 }
+  const manifest = parseOtaManifest({
+    release_tag: 'new',
+    packages: [
+      { ...pkg, compatible_from_tags: ['other'] },
+      { ...pkg, name: 'bad.zip', size: 2.5, compatible_from_tags: ['old'] },
+      { ...pkg, name: 'two.zip', compatible_from_tags: ['old'] }
+    ]
+  })
+  const match = findMatchingOtaPackage(manifest, 'old', 'os4')
+  assert.equal(match.status, 'available')
+  assert.equal(match.pkg.name, 'two.zip')
+})

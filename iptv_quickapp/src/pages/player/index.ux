@@ -70,26 +70,45 @@ export default {
   },
 
   onInit() {
+    this._startPlayer()
+  },
+
+  onShow() {
+    if (this._destroyed) this._startPlayer()
+  },
+
+  _startPlayer() {
+    this._toastTimer = null
     this.vp = new VideoCapability()
     this.gesture = new WatchGestureEngine()
     this._lastBriTs = 0
     this._lastVolTs = 0
     this._destroyed = false
-    this._initPlayer()
+    this._initPlayer(this.vp)
   },
 
-  async _initPlayer() {
+  async _initPlayer(vp) {
     const [url, prefs] = await Promise.all([
       this.m3uUrl ? Promise.resolve(this.m3uUrl) : getM3uUrl(),
       getPrefs()
     ])
+    if (this._destroyed || this.vp !== vp) return
     this.volume = prefs.volume
     this.brightnessVal = prefs.brightness
+
+    const cached = await loadCachedPlaylist(url)
+    if (this._destroyed || this.vp !== vp) return
+    this.channels = cached.channels || []
+    if (this.channels.length === 0) {
+      this.channelTitle = '无可用频道'
+      this.statusLine = '请返回刷新 M3U 订阅'
+      return
+    }
 
     try {
       brightness.getValue({
         success: (res) => {
-          if (res && typeof res.value === 'number' && res.value >= 1) {
+          if (!this._destroyed && this.vp === vp && res && typeof res.value === 'number' && res.value >= 1) {
             this.brightnessVal = res.value
           }
         },
@@ -101,14 +120,6 @@ export default {
       })
     } catch (e) {}
 
-    const cached = await loadCachedPlaylist(url)
-    this.channels = cached.channels || []
-    if (this.channels.length === 0) {
-      this.channelTitle = '无可用频道'
-      this.statusLine = '请返回刷新 M3U 订阅'
-      return
-    }
-
     const reqIdx = parseInt(this.index, 10)
     this.currentIndex =
       !isNaN(reqIdx) && reqIdx >= 0 && reqIdx < this.channels.length
@@ -116,7 +127,7 @@ export default {
         : Math.min(prefs.lastIndex, this.channels.length - 1)
 
     this.vp.startPolling((st) => {
-      if (!st) return
+      if (this._destroyed || this.vp !== vp || !st) return
       if (st.state === 'playing') {
         this.statusLine = '硬解播放中'
         this.isPaused = false
@@ -144,7 +155,8 @@ export default {
     this.statusLine = '连接码流...'
     saveLastIndex(target)
 
-    this.vp
+    const vp = this.vp
+    vp
       .play({
         path: ch.url,
         x: 0,
@@ -158,14 +170,15 @@ export default {
         ttlSec: 20
       })
       .then(() => {
-        setTimeout(() => {
-          if (!this._destroyed) {
-            this.vp.toast(this.channelTitle, 2000).catch(() => {})
-          }
+        if (this._destroyed || this.vp !== vp || target !== this.currentIndex) return
+        if (this._toastTimer !== null) clearTimeout(this._toastTimer)
+        this._toastTimer = setTimeout(() => {
+          this._toastTimer = null
+          vp.toast(this.channelTitle, 2000).catch(() => {})
         }, 350)
       })
       .catch(() => {
-        this.statusLine = 'IPC 写入失败'
+        if (!this._destroyed && this.vp === vp && target === this.currentIndex) this.statusLine = 'IPC 写入失败'
       })
   },
 
@@ -249,6 +262,10 @@ export default {
   _cleanup() {
     if (this._destroyed) return
     this._destroyed = true
+    if (this._toastTimer !== null) {
+      clearTimeout(this._toastTimer)
+      this._toastTimer = null
+    }
     try {
       brightness.setKeepScreenOn({ keepScreenOn: false, fail: () => {} })
     } catch (e) {}

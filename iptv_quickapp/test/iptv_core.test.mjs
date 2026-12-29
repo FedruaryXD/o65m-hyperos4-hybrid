@@ -138,3 +138,25 @@ test('WatchGestureEngine detects single tap and double tap', () => {
   g.onStart(216, 257, 1200, {})
   assert.equal(g.onEnd(217, 257, 1260).type, 'double_tap')
 })
+
+test('EXTINF keeps title commas and ignores commas inside quoted metadata', () => {
+  const playlist = [
+    '#EXTINF:-1 group-title="News, TV",News, Local',
+    'local.m3u8',
+    "#EXTINF:-1 group-title='Sports, HD',Sports, Live",
+    'live.m3u8'
+  ].join('\n')
+  const { channels, groups } = parseM3U(playlist)
+  assert.deepEqual(channels.map(c => c.name), ['News, Local', 'Sports, Live'])
+  assert.deepEqual(groups, ['News, TV', 'Sports, HD'])
+})
+
+test('a cancelled gesture breaks the double-tap sequence', () => {
+  const g = new WatchGestureEngine()
+  g.onStart(200, 200, 1000)
+  g.onEnd(200, 200, 1050)
+  g.onStart(200, 200, 1100)
+  g.reset()
+  g.onStart(200, 200, 1150)
+  assert.equal(g.onEnd(200, 200, 1200).type, 'tap')
+})

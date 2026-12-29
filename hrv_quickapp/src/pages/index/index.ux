@@ -415,7 +415,7 @@ export default {
     const next = SCHED_CYCLE[(idx + 1) % SCHED_CYCLE.length]
     const cmd = SCHED_CMD[next] || 'mode:smart'
     ctrl.sendCmd(cmd, (ok) => {
-      if (ok) {
+      if (ok && this.pageVisible) {
         this.schedMode = next
         this.modeLabel = formatModeLabel(next, this.isSleeping)
         this.scheduleFastPoll()
@@ -430,7 +430,7 @@ export default {
     const idx = CH_CYCLE.indexOf(this.chMode)
     const next = CH_CYCLE[(idx + 1) % CH_CYCLE.length]
     ctrl.sendCmd(`ch:${next}`, (ok) => {
-      if (ok) {
+      if (ok && this.pageVisible) {
         this.chMode = next
         this.scheduleFastPoll()
       }

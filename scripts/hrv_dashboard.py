@@ -31,13 +31,23 @@ def _to_float(val) -> float | None:
     try:
         v = float(val)
         return v if math.isfinite(v) else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
 def _to_int(val) -> int | None:
     v = _to_float(val)
     return int(round(v)) if v is not None else None
+
+
+def _valid_ts_ms(ts: int | None, tz: tzinfo | None = None) -> bool:
+    if ts is None or ts <= 0:
+        return False
+    try:
+        datetime.fromtimestamp(ts / 1000.0, tz=tz)
+    except (ValueError, OverflowError, OSError):
+        return False
+    return True
 
 
 def _median(vals: list[float]) -> float | None:
@@ -96,7 +106,7 @@ class ExportsStore:
             reader = csv.DictReader(f)
             for row in reader:
                 ts = _to_int(row.get("timestamp_ms"))
-                if not ts:
+                if not _valid_ts_ms(ts):
                     continue
                 dt_str = (row.get("datetime_local") or "").strip()
                 if not dt_str:
@@ -133,21 +143,23 @@ class ExportsStore:
         """Extract the same metadata for directory and standalone raw exports."""
         entries: list[tuple[int, int, dict]] = []
         for idx, sess in enumerate(payload.get("sessions") or []):
-            ts = _to_int(sess.get("ts"))
-            if not ts:
+            if not isinstance(sess, dict) or isinstance(sess.get("ts"), bool):
                 continue
-            metrics = sess.get("metrics") or {}
-            rr_ms = sess.get("rrMs") or []
-            ppg = sess.get("ppg") or []
+            ts = _to_int(sess.get("ts"))
+            if not _valid_ts_ms(ts):
+                continue
+            metrics = sess.get("metrics") if isinstance(sess.get("metrics"), dict) else {}
+            rr_ms = sess.get("rrMs") if isinstance(sess.get("rrMs"), list) else []
+            ppg = sess.get("ppg") if isinstance(sess.get("ppg"), list) else []
             has_raw = bool(sess.get("hasRaw") and (len(rr_ms) > 0 or len(ppg) > 0))
-            dt_str = (sess.get("datetimeLocal") or "").strip()
+            dt_str = str(sess.get("datetimeLocal") or "").strip()
             if not dt_str:
                 dt_str = datetime.fromtimestamp(ts / 1000.0).strftime("%Y-%m-%d %H:%M:%S")
             meta = {
                 "ts": ts,
                 "datetimeLocal": dt_str,
-                "mode": (sess.get("mode") or "").strip(),
-                "sleepState": (sess.get("sleepState") or "").strip(),
+                "mode": str(sess.get("mode") or "").strip(),
+                "sleepState": str(sess.get("sleepState") or "").strip(),
                 "rmssd": _to_float(metrics.get("rmssd")),
                 "sdnn": _to_float(metrics.get("sdnn")),
                 "pnn50": _to_float(metrics.get("pnn50")),
@@ -262,7 +274,7 @@ class ExportsStore:
 
         json_path, idx = loc
         try:
-            with open(json_path, "r", encoding="utf-8") as f:
+            with open(json_path, "r", encoding="utf-8-sig") as f:
                 payload = json.load(f)
             sess = (payload.get("sessions") or [])[idx]
         except Exception:

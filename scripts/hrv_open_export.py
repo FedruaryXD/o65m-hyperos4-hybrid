@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from collections.abc import Iterator
 import csv
 from datetime import datetime, timedelta, timezone
 import glob
@@ -131,14 +132,16 @@ def _fmt_apple_dt(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:%S ") + _tz_compact(dt.tzinfo if isinstance(dt.tzinfo, timezone) else timezone.utc)
 
 
-def _normalize_ts_ms(raw_ts) -> int | None:
+def _normalize_ts_ms(raw_ts, tz: timezone) -> int | None:
+    if isinstance(raw_ts, bool):
+        return None
     val = _dash._to_int(raw_ts)
     if val is None or val <= 0:
         return None
     # Watch hrv_history.jsonl stores Unix seconds (~1.7e9); convert to ms
     if val < 10_000_000_000:
-        return val * 1000
-    return val
+        val *= 1000
+    return val if _dash._valid_ts_ms(val, tz) else None
 
 
 def _format_yyyymmdd(raw_date) -> tuple[int | None, str | None]:
@@ -163,8 +166,8 @@ def _is_sleep_v6_record(obj: dict) -> bool:
 def _parse_sleep_v6_obj(obj: dict, tz: timezone) -> dict | None:
     """Convert a `sleep_h4_format_export_jsonl()` V6 snapshot object into export/dashboard schema."""
     date_int, date_str = _format_yyyymmdd(obj.get("date"))
-    start_ts_ms = _normalize_ts_ms(obj.get("start"))
-    end_ts_ms = _normalize_ts_ms(obj.get("end"))
+    start_ts_ms = _normalize_ts_ms(obj.get("start"), tz)
+    end_ts_ms = _normalize_ts_ms(obj.get("end"), tz)
 
     # Choose canonical timestamp: prefer sleep end (wake-up time), then start, then date
     ts_ms = end_ts_ms or start_ts_ms
@@ -254,24 +257,28 @@ def _parse_sleep_v6_obj(obj: dict, tz: timezone) -> dict | None:
     return rec
 
 
+def _jsonl_objects(path: str) -> Iterator[dict]:
+    # Decode each line independently so an interrupted write cannot hide other records.
+    with open(path, "rb") as f:
+        for line in f:
+            try:
+                obj = json.loads(line.decode("utf-8-sig"))
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(obj, dict):
+                yield obj
+
+
 def parse_sleep_v6_jsonl(path: str, tz: timezone | None = None) -> list[dict]:
     """Parse watch-side `/data/canopus/m.sleep_h4/sleep_hrv_v6_snapshot.jsonl`."""
     use_tz = tz or _parse_tz_offset(None)
     records: list[dict] = []
-    with open(path, "r", encoding="utf-8-sig") as f:
-        for line in f:
-            line = line.strip()
-            if not line or not line.startswith("{"):
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, dict) or not _is_sleep_v6_record(obj):
-                continue
-            rec = _parse_sleep_v6_obj(obj, use_tz)
-            if rec is not None:
-                records.append(rec)
+    for obj in _jsonl_objects(path):
+        if not _is_sleep_v6_record(obj):
+            continue
+        rec = _parse_sleep_v6_obj(obj, use_tz)
+        if rec is not None:
+            records.append(rec)
     return records
 
 
@@ -279,49 +286,39 @@ def parse_hrv_jsonl(path: str, tz: timezone | None = None) -> list[dict]:
     """Parse watch-side `hrv_history.jsonl` and `sleep_hrv_v6_snapshot.jsonl`."""
     use_tz = tz or _parse_tz_offset(None)
     records: list[dict] = []
-    with open(path, "r", encoding="utf-8-sig") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            if _is_sleep_v6_record(obj):
-                rec_v6 = _parse_sleep_v6_obj(obj, use_tz)
-                if rec_v6 is not None:
-                    records.append(rec_v6)
-                continue
-            ts_ms = _normalize_ts_ms(obj.get("ts") or obj.get("timestamp_ms"))
-            if not ts_ms:
-                continue
-            dt = _dt_from_ms(ts_ms, use_tz)
-            is_manual = bool(obj.get("man")) or (str(obj.get("mode") or "").lower() == "manual")
-            is_sleep = bool(obj.get("slp")) or (str(obj.get("sleepState") or "").lower() == "sleep")
-            rec = {
-                "ts": ts_ms,
-                "datetimeLocal": dt.strftime("%Y-%m-%d %H:%M:%S"),
-                "date": dt.strftime("%Y-%m-%d"),
-                "hour": dt.hour,
-                "mode": "manual" if is_manual else "auto",
-                "sleepState": "sleep" if is_sleep else "awake",
-                "rmssd": _dash._to_float(obj.get("rmssd")),
-                "sdnn": _dash._to_float(obj.get("sdnn")),
-                "pnn50": _dash._to_float(obj.get("pnn50")),
-                "bpm": _dash._to_float(obj.get("bpm")),
-                "validBeats": _dash._to_int(obj.get("beats") if "beats" in obj else obj.get("validBeats")),
-                "hz": _dash._to_float(obj.get("hz")),
-                "rrCount": _dash._to_int(obj.get("pairs") if "pairs" in obj else obj.get("rrCount")),
-                "ppgSamples": _dash._to_int(obj.get("ppgSamples")),
-                "hasRaw": False,
-            }
-            if "temp" in obj:
-                rec["tempC"] = _dash._to_float(obj.get("temp"))
-            rec["isClean"] = _dash._is_clean_record(rec)
-            records.append(rec)
+    for obj in _jsonl_objects(path):
+        if _is_sleep_v6_record(obj):
+            rec_v6 = _parse_sleep_v6_obj(obj, use_tz)
+            if rec_v6 is not None:
+                records.append(rec_v6)
+            continue
+        ts_ms = _normalize_ts_ms(obj.get("ts") or obj.get("timestamp_ms"), use_tz)
+        if not ts_ms:
+            continue
+        dt = _dt_from_ms(ts_ms, use_tz)
+        is_manual = bool(obj.get("man")) or (str(obj.get("mode") or "").lower() == "manual")
+        is_sleep = bool(obj.get("slp")) or (str(obj.get("sleepState") or "").lower() == "sleep")
+        rec = {
+            "ts": ts_ms,
+            "datetimeLocal": dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "date": dt.strftime("%Y-%m-%d"),
+            "hour": dt.hour,
+            "mode": "manual" if is_manual else "auto",
+            "sleepState": "sleep" if is_sleep else "awake",
+            "rmssd": _dash._to_float(obj.get("rmssd")),
+            "sdnn": _dash._to_float(obj.get("sdnn")),
+            "pnn50": _dash._to_float(obj.get("pnn50")),
+            "bpm": _dash._to_float(obj.get("bpm")),
+            "validBeats": _dash._to_int(obj.get("beats") if "beats" in obj else obj.get("validBeats")),
+            "hz": _dash._to_float(obj.get("hz")),
+            "rrCount": _dash._to_int(obj.get("pairs") if "pairs" in obj else obj.get("rrCount")),
+            "ppgSamples": _dash._to_int(obj.get("ppgSamples")),
+            "hasRaw": False,
+        }
+        if "temp" in obj:
+            rec["tempC"] = _dash._to_float(obj.get("temp"))
+        rec["isClean"] = _dash._is_clean_record(rec)
+        records.append(rec)
     return records
 
 
@@ -338,7 +335,7 @@ def _parse_single_json_file(path: str, tz: timezone | None = None) -> list[dict]
         for item in data["records"]:
             if not isinstance(item, dict):
                 continue
-            ts_ms = _normalize_ts_ms(item.get("ts") or item.get("timestamp_ms"))
+            ts_ms = _normalize_ts_ms(item.get("ts") or item.get("timestamp_ms"), use_tz)
             if not ts_ms:
                 continue
             dt = _dt_from_ms(ts_ms, use_tz)

@@ -212,6 +212,23 @@ DAEMON_CSV_HEADERS = [
 ]
 
 
+def _valid_records(records: object, *, daemon: bool) -> bool:
+    """Check the whole batch before starting an export or appending CSV rows."""
+    if not isinstance(records, list):
+        return False
+    for rec in records:
+        if not isinstance(rec, dict) or isinstance(rec.get("ts"), bool):
+            return False
+        try:
+            ts = int(rec.get("ts"))
+            if ts <= 0:
+                return False
+            fmt_local_dt(ts * 1000 if daemon and ts < 100_000_000_000 else ts)
+        except (TypeError, ValueError, OverflowError, OSError):
+            return False
+    return True
+
+
 def append_daemon_sync_csv(records: list[dict], out_dir: str) -> dict:
     os.makedirs(out_dir, exist_ok=True)
     csv_path = os.path.join(out_dir, "hrv_summary_daemon.csv")
@@ -346,6 +363,10 @@ def make_handler(out_dir: str, auth_token: str = ""):
 
         def _handle_post(self, payload: dict) -> None:
             if self.path == "/hrv-export/start":
+                history = payload.get("history", [])
+                if not _valid_records(history, daemon=False):
+                    self._send_json(400, {"error": "history must be a list of timestamped records"})
+                    return
                 export_id = str(payload.get("exportId") or datetime.now().timestamp())
                 now_ts = time.time()
                 with lock:
@@ -359,14 +380,14 @@ def make_handler(out_dir: str, auth_token: str = ""):
                         "_created": now_ts,
                         "device": payload.get("device", "o65m"),
                         "appVersion": payload.get("appVersion", ""),
-                        "history": payload.get("history") or [],
+                        "history": history,
                         "rawSessions": {},
                     }
                     if isinstance(payload.get("sleepSnapshots"), list) and payload["sleepSnapshots"]:
                         batches[export_id]["sleepSnapshots"] = payload["sleepSnapshots"]
                 mode_label = "增量" if payload.get("incremental") else "全量"
                 print(
-                    f"[+] 开始接收导出 {export_id} ({mode_label}): 历史 {len(batches[export_id]['history'])} 条, "
+                    f"[+] 开始接收导出 {export_id} ({mode_label}): 历史 {len(history)} 条, "
                     f"待传原始波形 {payload.get('rawCount', 0)} 组"
                 )
                 self._send_json(200, {"ok": True, "exportId": export_id})
@@ -411,9 +432,9 @@ def make_handler(out_dir: str, auth_token: str = ""):
                 return
 
             if self.path == "/hrv-export/daemon-sync":
-                records = payload.get("records") or []
-                if not isinstance(records, list):
-                    self._send_json(400, {"error": "records must be a list"})
+                records = payload.get("records", [])
+                if not _valid_records(records, daemon=True):
+                    self._send_json(400, {"error": "records must be a list of timestamped records"})
                     return
                 with lock:
                     res = append_daemon_sync_csv(records, out_dir)

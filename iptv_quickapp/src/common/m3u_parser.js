@@ -118,13 +118,19 @@ export function parseM3U(text, baseUrl = '') {
 
     if (line.startsWith('#EXTINF:')) {
       const body = line.slice('#EXTINF:'.length)
-      // Split on the last unquoted comma so attributes containing commas don't break parsing
-      let inQuote = false
+      // The first unquoted comma separates metadata from the entire display title.
+      let quote = ''
       let commaIdx = -1
       for (let j = 0; j < body.length; j++) {
         const ch = body[j]
-        if (ch === '"') inQuote = !inQuote
-        else if (ch === ',' && !inQuote) commaIdx = j
+        if (quote) {
+          if (ch === quote) quote = ''
+        } else if (ch === '"' || ch === "'") {
+          quote = ch
+        } else if (ch === ',') {
+          commaIdx = j
+          break
+        }
       }
       const metaPart = commaIdx >= 0 ? body.slice(0, commaIdx) : body
       const titlePart = commaIdx >= 0 ? body.slice(commaIdx + 1).trim() : ''

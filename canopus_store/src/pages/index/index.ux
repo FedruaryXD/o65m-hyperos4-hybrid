@@ -472,7 +472,8 @@ export default {
         this.statusMsg = `${item.title}: ${msg}`
       },
       (res) => {
-        if (!this.pageVisible || this.busyRequest !== reqId) return
+        // Complete the request even while hidden. waitForBridgeResult defers polling until show.
+        if (this.busyRequest !== reqId) return
         if (res && res.ok) {
           this.stagedIds = Object.assign({}, this.stagedIds, { [item.id]: true })
           if (!res.cmdWritten) {
@@ -484,6 +485,7 @@ export default {
           } else {
             this.busyId = ''
             this.statusMsg = `${item.title} 校验通过 (${res.source}, ${formatBytes(res.size)})`
+            if (!this.pageVisible) return
             try {
               vibrator.vibrate({ mode: 'short' })
             } catch (e) {}

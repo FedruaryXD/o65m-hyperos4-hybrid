@@ -227,7 +227,8 @@ export default {
     this.syncTargetToDaemon()
     const baseUrl = `http://192.168.${this.oct3}.${this.oct4}:${EXPORT_PORT}`
     const exportId = `exp_${Date.now()}`
-    const payloadHistory = this.historyList.map((r) => ({
+    const records = resendAll ? this.historyList : this.historyList.filter((r) => toMsTs(r.ts) > this.lastExportTs)
+    const payloadHistory = records.map((r) => ({
       ts: toMsTs(r.ts),
       mode: r.man ? 'manual' : 'auto',
       sleep: r.slp ? 1 : 0,

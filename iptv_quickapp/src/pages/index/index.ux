@@ -95,7 +95,7 @@ export default {
   },
 
   probeService() {
-    this.vp.probe(1200).then((st) => {
+    return this.vp.probe(1200).catch(() => null).then((st) => {
       if (st && st.service === 'video_player') {
         this.svcReady = true
         this.svcText = '硬解就绪'

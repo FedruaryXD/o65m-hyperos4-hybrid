@@ -131,6 +131,7 @@ export default {
     otaActiveSource: null,
     otaReleaseTag: '',
     otaPollTimer: null,
+    otaPendingRequest: '',
     otaClearTimer: null,
     actionPollTimer: null,
   },
@@ -173,6 +174,7 @@ export default {
   onShow() {
     this.pageVisible = true
     this.refreshBridgeOtaState()
+    if (this.otaPendingRequest) this.pollBridgeOtaStageResult(this.otaPendingRequest)
     o65mCore.consumePendingAction(null, { currentUri: 'pages/settings', routes: ['pages/index', 'pages/settings'] }).then((act) => {
       if (this.pageVisible && act && act.uri === 'pages/index') router.back()
     })
@@ -209,6 +211,7 @@ export default {
     if (this.otaClearTimer) {
       clearTimeout(this.otaClearTimer)
       this.otaClearTimer = null
+      this.otaBusy = false
     }
   },
 
@@ -217,7 +220,7 @@ export default {
       if (!this.pageVisible || !st || typeof st !== 'object') return
       this.fwTag = String(st.fw_tag || '').trim()
       this.fwVariant = String(st.fw_variant || '').trim()
-      this.otaStaged = Boolean(st.ota_staged)
+      if (typeof st.ota_staged === 'boolean') this.otaStaged = st.ota_staged
       if (this.fwTag && this.fwVariant) {
         this.fwLabel = `当前固件: ${this.fwTag} (${this.fwVariant})`
       } else if (this.fwTag) {
@@ -261,8 +264,8 @@ export default {
 
   onDownloadOta() {
     if (this.otaBusy || !this.otaPkg) return
+    this.otaBusy = true
     const startDownload = () => {
-      this.otaBusy = true
       const reqId = `ota${Date.now() % 100000000}`
       this.otaStatusText = '正在下载增量包...'
       downloadAndStageOta(
@@ -276,13 +279,7 @@ export default {
         (res) => {
           if (!res || !res.ok) {
             this.otaBusy = false
-            if (this.pageVisible) {
-              this.otaStatusText = `下载失败: ${(res && res.error) || '未知错误'}`
-            }
-            return
-          }
-          if (!this.pageVisible) {
-            this.otaBusy = false
+            this.otaStatusText = `下载失败: ${(res && res.error) || '未知错误'}`
             return
           }
           this.otaStatusText = '下载完成，桥接正在流式校验 SHA-256...'
@@ -291,39 +288,41 @@ export default {
       )
     }
 
-    if (battery && typeof battery.getStatus === 'function') {
+    const batteryFailed = () => {
+      this.otaBusy = false
+      this.otaStatusText = '无法读取电量，请连接充电器后再更新'
+    }
+    try {
       battery.getStatus({
         success: (b) => {
-          if (!this.pageVisible) return
+          if (!this.pageVisible) {
+            this.otaBusy = false
+            return
+          }
           const raw = (b && b.level !== undefined && b.level !== null) ? Number(b.level) : NaN
           const pct = Number.isFinite(raw) ? (raw > 0 && raw < 1 ? Math.round(raw * 100) : Math.round(raw)) : -1
           const charging = Boolean(b && b.charging)
           if (!charging && pct < 30) {
+            this.otaBusy = false
             this.otaStatusText = pct < 0 ? '无法读取电量，请连接充电器后再更新' : `电量不足 (${pct}%)，请充电至 ≥30% 再更新`
             return
           }
           startDownload()
         },
-        fail: () => {
-          if (this.pageVisible) {
-            this.otaStatusText = '无法读取电量，请连接充电器后再更新'
-          }
-        },
+        fail: batteryFailed,
       })
-    } else {
-      this.otaStatusText = '无法读取电量，请连接充电器后再更新'
+    } catch (e) {
+      batteryFailed()
     }
   },
 
   pollBridgeOtaStageResult(reqId) {
     this.stopOtaPoll()
+    this.otaPendingRequest = reqId
     if (!this.pageVisible) return
     let ticks = 0
     const timer = setInterval(() => {
-      if (!this.pageVisible || timer !== this.otaPollTimer) {
-        this.stopOtaPoll()
-        return
-      }
+      if (!this.pageVisible || timer !== this.otaPollTimer) return
       ticks += 1
       readStoreStatus((st) => {
         if (!this.pageVisible || timer !== this.otaPollTimer) return
@@ -331,6 +330,7 @@ export default {
         const ver = String((st && st.last_ver) || '')
         if (st && st.last_id === 'fw_ota' && ver === reqId && msg && msg !== 'ota_verifying') {
           this.stopOtaPoll()
+          this.otaPendingRequest = ''
           this.otaBusy = false
           this.otaStaged = Boolean(st.ota_staged)
           if (st.last_ok && msg === 'ota_staged_reboot') {
@@ -355,6 +355,7 @@ export default {
         }
         if (ticks >= 180) {
           this.stopOtaPoll()
+          this.otaPendingRequest = ''
           this.otaBusy = false
           this.otaStatusText = '等待桥接校验超时，请重试'
         } else {
@@ -370,22 +371,22 @@ export default {
     this.otaBusy = true
     this.otaStatusText = '正在清除待刷 OTA 包...'
     sendOtaClear((ok) => {
-      if (!this.pageVisible) {
+      this.otaStatusText = ok ? '清除指令已发送，请确认待刷状态' : '发送清除命令失败'
+      if (!ok || !this.pageVisible) {
         this.otaBusy = false
-        return
-      }
-      if (!ok) {
-        this.otaBusy = false
-        this.otaStatusText = '发送清除命令失败'
         return
       }
       this.otaClearTimer = setTimeout(() => {
         this.otaClearTimer = null
-        this.otaBusy = false
-        if (!this.pageVisible) return
-        this.otaStaged = false
-        this.otaStatusText = '已取消待刷更新，重启将正常开机'
-        this.refreshBridgeOtaState()
+        readStoreStatus((st) => {
+          this.otaBusy = false
+          if (st && st.last_msg === 'ota_cleared' && st.ota_staged === false) {
+            this.otaStaged = false
+            this.otaStatusText = '已取消待刷更新，重启将正常开机'
+          } else {
+            this.otaStatusText = '未确认清除结果，请稍后重试'
+          }
+        })
       }, 1500)
     })
   },

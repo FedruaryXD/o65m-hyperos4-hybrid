@@ -125,9 +125,10 @@ export async function getPrefs() {
     storageGet(KEY_VOLUME, '75'),
     storageGet(KEY_BRIGHTNESS, '150')
   ])
+  const volume = parseInt(volStr, 10)
   return {
     lastIndex: Math.max(0, parseInt(idxStr, 10) || 0),
-    volume: Math.max(0, Math.min(100, parseInt(volStr, 10) || 75)),
+    volume: Math.max(0, Math.min(100, isNaN(volume) ? 75 : volume)),
     brightness: Math.max(1, Math.min(255, parseInt(briStr, 10) || 150))
   }
 }

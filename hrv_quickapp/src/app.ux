@@ -71,9 +71,9 @@ export default {
             if (!line) continue
             try {
               const obj = JSON.parse(line)
-              if (obj && typeof obj === 'object') {
-                list.push(obj)
-              }
+              if (!obj || (typeof obj.ts !== 'number' && typeof obj.ts !== 'string')) continue
+              const ts = Number(obj.ts)
+              if (Number.isInteger(ts) && ts > 0 && Number.isFinite(new Date(ts).getTime())) list.push(obj)
             } catch (e) {}
           }
           onDone(list)

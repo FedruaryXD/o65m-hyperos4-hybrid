@@ -22,7 +22,7 @@
         <text class="rec-sub">{{ $item.subText }}</text>
       </list-item>
       <list-item type="footer" class="footer-item" onclick="handleClearTap">
-        <text class="clear-footer-text {{ confirmClear ? 'clear-confirm' : '' }}">{{ confirmClear ? '再次点击确认清空历史' : '清空历史记录' }}</text>
+        <text class="clear-footer-text {{ confirmClear ? 'clear-confirm' : '' }}">{{ confirmClear ? '再次点击确认清空历史' : (clearFailed ? '清空失败，点击重试' : '清空历史记录') }}</text>
       </list-item>
     </list>
 
@@ -53,6 +53,7 @@ export default {
   private: {
     records: [],
     confirmClear: false,
+    clearFailed: false,
   },
 
   clearConfirmTimer: null,
@@ -72,6 +73,10 @@ export default {
       clearTimeout(this.clearConfirmTimer)
       this.clearConfirmTimer = null
     }
+  },
+
+  onDestroy() {
+    this.onHide()
   },
 
   loadHistory() {
@@ -106,6 +111,7 @@ export default {
   },
 
   handleClearTap() {
+    this.clearFailed = false
     if (!this.confirmClear) {
       this.confirmClear = true
       if (this.clearConfirmTimer) clearTimeout(this.clearConfirmTimer)
@@ -127,11 +133,11 @@ export default {
           this.records = []
         },
         fail: () => {
-          this.records = []
+          this.clearFailed = true
         },
       })
     } catch (e) {
-      this.records = []
+      this.clearFailed = true
     }
   },
 

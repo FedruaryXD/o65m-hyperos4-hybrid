@@ -423,6 +423,7 @@ export default {
   },
 
   scheduleCmdAckCheck() {
+    if (!this.pageVisible) return
     if (this.cmdCheckTimer !== null) {
       clearTimeout(this.cmdCheckTimer)
       this.cmdCheckTimer = null
@@ -430,7 +431,7 @@ export default {
     this.cmdCheckTimer = setTimeout(async () => {
       this.cmdCheckTimer = null
       const pending = await readTextFileAsync(CMD_URI)
-      if (pending !== null && pending.trim().length > 0) {
+      if (this.pageVisible && pending !== null && pending.trim().length > 0) {
         this.statusMsg = '后台 debug_agent 未响应：请重启手表，或确认刷入含 boot-hook 固件'
       }
     }, 3000)

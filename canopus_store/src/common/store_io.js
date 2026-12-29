@@ -49,22 +49,21 @@ export function defaultPrefs() {
   }
 }
 
+// Keep consumer callbacks outside parser error handling so a thrown callback runs only once.
+function parseObject(text) {
+  try {
+    const parsed = JSON.parse(text)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch (e) {
+    return {}
+  }
+}
+
 export function loadPrefs(cb) {
   storage.get({
     key: PREFS_KEY,
     default: '',
-    success: (val) => {
-      if (!val) {
-        cb(defaultPrefs())
-        return
-      }
-      try {
-        const parsed = JSON.parse(val)
-        cb(Object.assign(defaultPrefs(), parsed || {}))
-      } catch (e) {
-        cb(defaultPrefs())
-      }
-    },
+    success: (val) => cb(Object.assign(defaultPrefs(), parseObject(val))),
     fail: () => cb(defaultPrefs()),
   })
 }
@@ -83,18 +82,7 @@ export function loadInstalledCache(cb) {
   storage.get({
     key: INSTALLED_CACHE_KEY,
     default: '',
-    success: (val) => {
-      if (!val) {
-        cb({})
-        return
-      }
-      try {
-        const parsed = JSON.parse(val)
-        cb(parsed && typeof parsed === 'object' ? parsed : {})
-      } catch (e) {
-        cb({})
-      }
-    },
+    success: (val) => cb(parseObject(val)),
     fail: () => cb({}),
   })
 }
@@ -161,14 +149,7 @@ export function sendMassInstall(filename, requestId, cb) {
 export function readStoreStatus(cb) {
   file.readText({
     uri: STATUS_URI,
-    success: (res) => {
-      try {
-        const obj = JSON.parse((res && res.text) || '{}')
-        cb(obj && typeof obj === 'object' ? obj : {})
-      } catch (e) {
-        cb({})
-      }
-    },
+    success: (res) => cb(parseObject(res && res.text)),
     fail: () => cb({}),
   })
 }
@@ -177,12 +158,11 @@ export function readCachedManifest(cb) {
   file.readText({
     uri: CACHE_MANIFEST_URI,
     success: (res) => {
+      let parsed = null
       try {
-        const parsed = parseManifest(res.text)
-        cb(parsed)
-      } catch (e) {
-        cb(null)
-      }
+        parsed = parseManifest(res.text)
+      } catch (e) {}
+      cb(parsed)
     },
     fail: () => cb(null),
   })
@@ -288,15 +268,17 @@ export function fetchManifestWithFallback(prefs, cb) {
           tryNext()
           return
         }
+        let manifest
         try {
           const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data)
-          const manifest = parseManifest(text)
+          manifest = parseManifest(text)
           writeTextOverwrite(CACHE_MANIFEST_URI, text)
-          cb({ ok: true, manifest, activeSource: cand })
         } catch (e) {
           errors.push(`${cand.label}: 解析失败`)
           tryNext()
+          return
         }
+        cb({ ok: true, manifest, activeSource: cand })
       },
       fail: (data, code) => {
         if (Number(code) === 204 && attempt === 0) {
@@ -378,7 +360,7 @@ export function downloadAndStageModule(mod, activeCandidate, prefs, requestId, o
           position: 0,
           length: fileLen,
           success: (readRes) => {
-            const rawBuf = readRes && readRes.buffer ? readRes.buffer : readRes
+            const rawBuf = readRes && readRes.buffer && !ArrayBuffer.isView(readRes) ? readRes.buffer : readRes
             const check = verifyModulePayload(rawBuf, mod)
             if (!check.ok) {
               safeDelete(tempUri, () => {
@@ -518,14 +500,16 @@ export function fetchOtaManifestWithFallback(prefs, cb) {
           tryNext()
           return
         }
+        let manifest
         try {
           const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data)
-          const manifest = parseOtaManifest(text)
-          cb({ ok: true, manifest, activeSource: cand })
+          manifest = parseOtaManifest(text)
         } catch (e) {
           errors.push(`${cand.label}: OTA 清单解析失败`)
           tryNext()
+          return
         }
+        cb({ ok: true, manifest, activeSource: cand })
       },
       fail: (data, code) => {
         if (Number(code) === 204 && attempt === 0) {

@@ -156,7 +156,7 @@ pub struct RomfsSummary {
 }
 
 fn read_u32_be(buf: &[u8], off: usize) -> Result<u32> {
-    if off + 4 > buf.len() {
+    if off > buf.len() || buf.len() - off < 4 {
         bail!("Unexpected EOF reading u32 at 0x{off:x}");
     }
     Ok(u32::from_be_bytes([
@@ -189,6 +189,8 @@ pub fn parse_romfs(buf: &[u8], verify_checksums: bool) -> Result<(String, RomfsD
         );
     }
 
+    // Bytes after full_size are partition padding, not part of the filesystem.
+    let buf = &buf[..full_size];
     if verify_checksums {
         let sb_len = 512.min(full_size);
         if romfs_word_sum(&buf[..sb_len])? != 0 {
@@ -211,12 +213,15 @@ pub fn parse_romfs(buf: &[u8], verify_checksums: bool) -> Result<(String, RomfsD
         dir_name: &str,
         verify_checksums: bool,
         stats: &mut RomfsStats,
+        seen: &mut HashSet<usize>,
     ) -> Result<RomfsDir> {
         let mut d = RomfsDir::new(dir_name);
-        let mut seen = HashSet::new();
         while pos != 0 {
+            if pos > buf.len() - 16 {
+                bail!("Truncated ROMFS header at 0x{pos:x}");
+            }
             if !seen.insert(pos) {
-                bail!("Cycle detected in ROMFS directory at 0x{pos:x}");
+                bail!("Repeated ROMFS header at 0x{pos:x}");
             }
             let next_hdr = read_u32_be(buf, pos)?;
             let spec = read_u32_be(buf, pos + 4)? as usize;
@@ -228,6 +233,9 @@ pub fn parse_romfs(buf: &[u8], verify_checksums: bool) -> Result<(String, RomfsD
             let name = std::str::from_utf8(&buf[pos + 16..name_end])?.to_string();
             let data_off = align_up(name_end + 1, 16);
 
+            if data_off > buf.len() {
+                bail!("Truncated ROMFS name padding at 0x{pos:x}");
+            }
             if verify_checksums && romfs_word_sum(&buf[pos..data_off])? != 0 {
                 bail!("ROMFS header checksum failed for {name:?} at 0x{pos:x}");
             }
@@ -236,7 +244,7 @@ pub fn parse_romfs(buf: &[u8], verify_checksums: bool) -> Result<(String, RomfsD
                 match ftype {
                     1 => {
                         stats.dirs += 1;
-                        let mut sub = read_dir(buf, spec, &name, verify_checksums, stats)?;
+                        let mut sub = read_dir(buf, spec, &name, verify_checksums, stats, seen)?;
                         sub.executable = fexec;
                         d.entries.push(RomfsEntry::Dir(sub));
                     }
@@ -245,7 +253,7 @@ pub fn parse_romfs(buf: &[u8], verify_checksums: bool) -> Result<(String, RomfsD
                         if data_off % DATA_ALIGN != 0 {
                             stats.unaligned_files += 1;
                         }
-                        if data_off + size > buf.len() {
+                        if size > buf.len() - data_off {
                             bail!("ROMFS file {name:?} extends past end of buffer");
                         }
                         d.entries.push(RomfsEntry::File(RomfsFile {
@@ -262,7 +270,8 @@ pub fn parse_romfs(buf: &[u8], verify_checksums: bool) -> Result<(String, RomfsD
         Ok(d)
     }
 
-    let root = read_dir(buf, root_off, "", verify_checksums, &mut stats)?;
+    let mut seen = HashSet::new();
+    let root = read_dir(buf, root_off, "", verify_checksums, &mut stats, &mut seen)?;
     Ok((vol_name, root, stats))
 }
 
@@ -901,8 +910,8 @@ pub fn transform_quickapp_romfs(
     let mut app_list: Vec<Value> = info
         .get("appList")
         .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .ok_or_else(|| anyhow!("rpk_info.json missing 'appList' array"))?
+        .clone();
     let mut notes = Vec::new();
 
     let mut remove_set: HashSet<String> = opts.remove_targets.iter().cloned().collect();
@@ -1362,6 +1371,56 @@ mod tests {
             parsed.get_file("rpk_info.json").unwrap().data,
             b"{\"appList\": []}\n"
         );
+    }
+
+    #[test]
+    fn file_data_must_fit_declared_size_even_with_partition_padding() {
+        let mut root = RomfsDir::new("");
+        root.set_file("rpk_info.json", br#"{"appList":[]}"#.to_vec(), false);
+        let mut img = build_romfs("quickapp", &root, DATA_ALIGN, IMAGE_PAD_ALIGN).unwrap();
+        assert!(verify_quickapp_romfs(&img, img.len()).is_ok());
+        assert!(verify_quickapp_romfs(&img, img.len() - 1).is_err());
+
+        // The file starts at 512. Its bytes are still in the padded image.
+        img[8..12].copy_from_slice(&512u32.to_be_bytes());
+        img[12..16].fill(0);
+        let sum = romfs_compute_checksum(&img[..512]).unwrap();
+        img[12..16].copy_from_slice(&sum.to_be_bytes());
+        assert!(parse_romfs(&img, true).is_err());
+    }
+
+    #[test]
+    fn truncated_directory_header_returns_error() {
+        let root = RomfsDir::new("");
+        let mut img = build_romfs("quickapp", &root, DATA_ALIGN, IMAGE_PAD_ALIGN).unwrap();
+        assert!(read_u32_be(&img, usize::MAX).is_err());
+        // The first node starts at 32 and needs a 16-byte fixed header.
+        for size in [44u32, 48, 52] {
+            img[8..12].copy_from_slice(&size.to_be_bytes());
+            assert!(parse_romfs(&img[..size as usize], false).is_err());
+        }
+    }
+
+    #[test]
+    fn directory_entry_lists_cannot_overlap() {
+        let mut root = RomfsDir::new("");
+        root.entries.push(RomfsEntry::Dir(RomfsDir::new("first")));
+        root.entries.push(RomfsEntry::Dir(RomfsDir::new("second")));
+        let mut img = build_romfs("quickapp", &root, DATA_ALIGN, IMAGE_PAD_ALIGN).unwrap();
+        let first = 32 + header_size(".") + header_size("..");
+        let second = (read_u32_be(&img, first).unwrap() & !15) as usize;
+        img.copy_within(first + 4..first + 8, second + 4);
+        assert!(parse_romfs(&img, false).is_err());
+    }
+
+    #[test]
+    fn transform_does_not_replace_a_broken_app_list_with_an_empty_one() {
+        for metadata in [r#"{}"#, r#"{"appList":{}}"#] {
+            let mut root = RomfsDir::new("");
+            root.set_file("rpk_info.json", metadata.as_bytes().to_vec(), false);
+            let img = build_romfs("quickapp", &root, DATA_ALIGN, IMAGE_PAD_ALIGN).unwrap();
+            assert!(transform_quickapp_romfs(&img, &RomfsTransformOptions::default()).is_err());
+        }
     }
 
     #[test]

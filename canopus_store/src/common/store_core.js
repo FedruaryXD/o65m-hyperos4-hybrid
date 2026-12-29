@@ -431,7 +431,7 @@ export function parseOtaManifest(rawTextOrObj) {
     const sha256 = String(pkg.sha256 || '').trim().toLowerCase()
     const size = Number(pkg.size || 0)
     const variant = String(pkg.variant || '').trim()
-    if (!name || !name.endsWith('.zip') || !SHA256_RE.test(sha256) || !Number.isFinite(size) || size <= 0) {
+    if (!name || !name.endsWith('.zip') || !SHA256_RE.test(sha256) || !Number.isInteger(size) || size <= 0) {
       continue
     }
     const compat = Array.isArray(pkg.compatible_from_tags)
@@ -471,19 +471,20 @@ export function findMatchingOtaPackage(otaManifest, fwTag, fwVariant) {
     return { status: 'up_to_date', releaseTag: otaManifest.release_tag }
   }
   const pkgs = Array.isArray(otaManifest.packages) ? otaManifest.packages : []
-  const variantPkg = pkgs.find((p) => p.variant === variant && p.size > 0 && p.size < MAX_OTA_BYTES)
-  if (!variantPkg) {
+  const variants = pkgs.filter((p) => p.variant === variant && p.size > 0 && p.size < MAX_OTA_BYTES)
+  if (!variants.length) {
     return {
       status: 'no_package',
       releaseTag: otaManifest.release_tag,
       reason: `云端暂无 ${variant} 增量包（可能超 25 MB，请用全量包）`,
     }
   }
-  if (!variantPkg.compatible_from_tags.includes(tag)) {
+  const variantPkg = variants.find((p) => p.compatible_from_tags.includes(tag))
+  if (!variantPkg) {
     return {
       status: 'incompatible',
       releaseTag: otaManifest.release_tag,
-      pkg: variantPkg,
+      pkg: variants[0],
       reason: `当前 ${tag} 不在增量基线内，请用全量包升级至 ${otaManifest.release_tag}`,
     }
   }
