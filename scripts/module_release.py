@@ -26,6 +26,7 @@ OTA_SNAPSHOT = "firmware_ota.json"
 AUXILIARY = {
     ".github/workflows/module-regressions.yml", "rec_export_server/test_rec_server.py",
     ".github/workflows/build-companions.yml", ".github/workflows/deploy-docs.yml",
+    ".github/workflows/ephemeris-lab.yml",
     WORKFLOW, "scripts/module_release.py",
     "scripts/release_ota.py", "scripts/generate_release_notes.py", "scripts/build_docs_site.py",
 }
@@ -36,7 +37,7 @@ def changed_modules(paths: list[str]) -> list[str] | None:
     consumers = module_consumers(Path("."))
     folders = set()
     for path in paths:
-        if (path in AUXILIARY or path.startswith(("docs/", "scripts/test_")) or path.endswith(".md")
+        if (path in AUXILIARY or path.startswith(("docs/", "scripts/test_", "ephemeris_lab/")) or path.endswith(".md")
                 or re.fullmatch(r"(?:canopus_store|debug_quickapp|hrv_quickapp|iptv_quickapp)/test/[^/]+\.test\.mjs", path)):
             continue
         if path in consumers:

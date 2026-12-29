@@ -7,7 +7,7 @@ from ephemeris_lab import compute as c
 
 
 def fixture(start, n=576, prediction_error=0):
-    rows = ["#cP test GFZ", "%c M cc GPS "]
+    rows = ["#cP test GFZ", "+    1   G02", "%c M cc GPS "]
     for i in range(n):
         t = start + timedelta(minutes=5*i)
         rows.extend([t.strftime("* %Y %m %d %H %M 0.00000000"),
@@ -41,6 +41,7 @@ class TestCompute(unittest.TestCase):
         for data in [fixture(self.now, 575), fixture(self.now-c.SLOT),
                      gzip.compress(bad.replace(p, p+b"\n"+p, 1)),
                      gzip.compress(bad.replace(p, b"PG02           nan"+p[18:], 1)),
+                     gzip.compress(bad.replace(p+b"\n", b"", 1)),
                      gzip.compress(bad.replace(b" GPS ", b" UTC "))]:
             with self.assertRaises(ValueError):
                 c.parse(data, self.now)

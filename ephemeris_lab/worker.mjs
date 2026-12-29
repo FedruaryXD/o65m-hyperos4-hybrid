@@ -38,7 +38,10 @@ async function authorized(request, secret) {
     if (!auth || auth.length !== secret.length + 7) return false;
     const hash = s => crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
     const [a, b] = await Promise.all([hash(auth), hash("Bearer " + secret)]);
-    return new Uint8Array(a).every((x, i) => x === new Uint8Array(b)[i]);
+    const expected = new Uint8Array(b);
+    let mismatch = 0;
+    new Uint8Array(a).forEach((byte, i) => { mismatch |= byte ^ expected[i]; });
+    return mismatch === 0;
 }
 
 export default {

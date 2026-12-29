@@ -43,6 +43,7 @@ def parse(data, start):
     if (not rows or not rows[0].startswith(("#cP", "#dP")) or not rows[0].endswith("GFZ")
             or rows[-1].strip() != "EOF" or not any(r.startswith("%c ") and " GPS " in r for r in rows)):
         raise ValueError("unexpected SP3 header, time system or trailer")
+    declared = next((int(r[3:6]) for r in rows if r.startswith("+ ") and r[3:6].strip()), 0)
     grid = []
     for line in rows:
         if line.startswith("*"):
@@ -66,6 +67,8 @@ def parse(data, start):
             if not 19000 < math.hypot(x, y, z) < 45000:
                 raise ValueError("invalid orbital radius")
             grid[-1][sv] = (x*1000, y*1000, z*1000, None if abs(clk) >= 999999 else clk)
+    if not declared or any(len(row) != declared or row.keys() != grid[0].keys() for row in grid):
+        raise ValueError("incomplete satellite roster")
     if len(grid) != 576:
         raise ValueError("expected 48 h of 5 min samples")
     return grid
@@ -130,6 +133,7 @@ def compute(now, fetch=download):
         try:
             raw = fetch(start)
         except urllib.error.HTTPError as exc:
+            exc.close()
             if exc.code == 404:
                 continue
             raise
