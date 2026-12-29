@@ -45,13 +45,16 @@ jobs:
             --header "Content-Type: application/json" --data-binary "@$RUNNER_TEMP/orbit-job/baseline.json" \
             --write-out 'Private lab HTTP %{response_code}\n' "$URL/lab/v1/orbits"
 
-      # Keep the v1 baseline available even if the separate WHU feed is down.
+      # Keep the v1 baseline available and green even if the separate WHU anonymous FTP is delayed or down.
       - name: Align BeiDou with the exact GFZ cycle and compare prior prediction
+        id: v2_bundle
         if: github.event_name != 'pull_request'
+        continue-on-error: true
         run: |
           python3 -m ephemeris_lab.pipeline bundle "$RUNNER_TEMP/orbit-job"
       - name: Store private four-system research JSON
-        if: github.repository == 'xxvinciaxx/o65m-hyperos4-hybrid' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.repository == 'xxvinciaxx/o65m-hyperos4-hybrid' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.v2_bundle.outcome == 'success'
+        continue-on-error: true
         env:
           URL: ${{ vars.ELPO_LAB_URL }}
           WRITE_KEY: ${{ secrets.ELPO_LAB_WRITE }}

@@ -67,7 +67,8 @@ class Container:
                     if len({r[9:15] for r in self.rows[i::len(ids)]}) == 1]
         return {"kind":self.kind, "sha256":hashlib.sha256(raw).hexdigest(),
                 "first_hour":self.first_hour, "end_exclusive":self.first_hour+72,
-                "svid":ids, "unchanged_words_9_14":repeated, "size":len(raw),
+                "header":list(self.header), "svid":ids,
+                "unchanged_words_9_14":repeated, "size":len(raw),
                 "payload_verified":False}
 
 

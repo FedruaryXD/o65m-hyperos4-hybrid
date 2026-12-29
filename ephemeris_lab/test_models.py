@@ -40,6 +40,17 @@ class OrbitModel(unittest.TestCase):
         self.assertEqual(a["xyz_m"],b["xyz_m"])
         self.assertAlmostEqual(b["holdout_m"],5)
 
+    def test_eccentric_orbit_uses_degree_22(self):
+        # Eccentric orbit (> 1000 km radial variation across 6 h) triggers degree 22.
+        series = []
+        for i in range(72):
+            ang = i / 20.0
+            r = 26e6 + 1.6e6 * math.sin(ang)
+            series.append((r * math.cos(ang), r * math.sin(ang), 1.5e6 * math.cos(ang), 1.0 + i * 0.005))
+        block = fit.segment(series)
+        self.assertEqual(len(block["xyz_m"][0]), 23)
+        self.assertLess(block["holdout_m"], 0.1)
+
 
 def fixture(kind, hour=411822):
     header = ()
@@ -57,6 +68,7 @@ class ELPO(unittest.TestCase):
             obj = elpo.inspect(original,name)
             self.assertEqual(obj.encode(),original)
             self.assertFalse(obj.summary()["payload_verified"])
+            self.assertEqual(obj.summary()["header"], list(obj.header))
             self.assertEqual(sum(elpo.compare(obj,obj)["word_mismatches"]),0)
             later = elpo.inspect(fixture(name,411828),name)
             with self.assertRaises(ValueError):
@@ -84,3 +96,15 @@ class ELPO(unittest.TestCase):
         data["start_gps_s"] -= 18*3600
         with self.assertRaises(ValueError):
             elpo.audit_coverage(obj,data)
+
+    def test_bds_bitmap_upper_bound(self):
+        # Max valid BDS SVID in 8-bit W[0] high byte is 254 (bit 53 -> C54; 0xFF is header marker).
+        header = (elpo.HEADER["bds"], 1, 0, 0, (1 << 21)) + (0,) * 12  # C01 + C54
+        ids = elpo.slots("bds", header)
+        self.assertEqual(ids, (201, 254))
+        records = tuple(((s << 24) | (411822 + 6 * i),) + (i,) * 16 for i in range(12) for s in ids)
+        raw = elpo.Container("bds", header, 411822, records).encode()
+        self.assertEqual(elpo.inspect(raw, "bds").encode(), raw)
+        bad_header = (elpo.HEADER["bds"], 1, 0, 0, (1 << 22)) + (0,) * 12
+        with self.assertRaises(ValueError):
+            elpo.slots("bds", bad_header)

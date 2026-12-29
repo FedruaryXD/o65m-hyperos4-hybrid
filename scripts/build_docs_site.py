@@ -386,11 +386,11 @@ CREATE TABLE IF NOT EXISTS feedback_attachments (
 );`;
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MiB single-file hard cap
-const ALLOWED_CATEGORIES = new Set(["crash", "power", "canopus", "image", "log", "other"]);
+const ALLOWED_CATEGORIES = new Set(["crash", "power", "canopus", "ephemeris", "image", "log", "other"]);
 const ALLOWED_EXTS = new Set([
   ".png", ".jpg", ".jpeg", ".webp", ".gif",
   ".log", ".txt", ".json", ".csv", ".gz", ".zip", ".tar", ".tgz",
-  ".bin", ".dmp", ".dirty", ".out", ".err", ".cfg", ".ini", ".md",
+  ".bin", ".arh", ".dmp", ".dirty", ".out", ".err", ".cfg", ".ini", ".md",
 ]);
 const SAFE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 
@@ -437,6 +437,7 @@ function inferCategory(rawCat, filename, contentType) {
   if (SAFE_IMAGE_TYPES.has(contentType) || /\.(png|jpe?g|webp|gif)$/.test(low)) return "image";
   if (low.startsWith("log_crash_") || low.includes("crash")) return "crash";
   if (low.startsWith("log_power_") || low.includes("tdp") || low.includes("power")) return "power";
+  if (low.startsWith("elpo_") || low.endsWith(".arh")) return "ephemeris";
   if (low.startsWith("log_canopus_") || low.includes("boot.log") || low.endsWith(".dirty")) return "canopus";
   return "log";
 }
@@ -738,8 +739,11 @@ export default {
             const fwText = coreVersion ? `${baseFw} / core ${coreVersion}`.slice(0, 64) : baseFw.slice(0, 64);
             const verLine = `系统版本：${baseFw}` + (coreVersion ? `｜o65m_core：${coreVersion}` : "");
             const nickText = nickname || "手表一键上传";
-            const autoTitle = `[手表日志] 批次 ${batchId}`;
-            const autoBody = `通过手表 BleNet 一键上传的诊断日志（批次号：${batchId}｜${verLine}）。点击下方附件可直接下载排查；如需补充问题描述，可在上方表单填入批次号关联。`;
+            const isElpoOnly = category === "ephemeris";
+            const autoTitle = isElpoOnly ? `[原厂星历] 批次 ${batchId}` : `[手表日志] 批次 ${batchId}`;
+            const autoBody = isElpoOnly
+              ? `通过手表 BleNet 一键收集上传的原厂 ELPO 星历样本（批次号：${batchId}｜${verLine}）。点击下方附件可直接下载用于同历元比对研究。`
+              : `通过手表 BleNet 一键上传的诊断日志（批次号：${batchId}｜${verLine}）。点击下方附件可直接下载排查；如需补充问题描述，可在上方表单填入批次号关联。`;
             const ins = await db
               .prepare(
                 "INSERT INTO feedback_items (kind, title, body, firmware, nickname, client_hash) VALUES ('bug', ?, ?, ?, ?, ?)"
