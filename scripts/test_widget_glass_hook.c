@@ -36,6 +36,8 @@ struct canopus_context_v1 {
     const struct stub_time_ops *time;
 };
 
+#define canopus_fw_lv_obj_has_flag(obj, flag) 0u
+#define core_path_exists(ctx, path) 0u
 #define O65M_FG_IMPLEMENTATION
 #include "../canopus/modules/o65m-core-o65m/o65m_frosted_glass.h"
 #include "../canopus/modules/o65m-core-o65m/core_frosted_glass.inc.c"
@@ -181,6 +183,7 @@ static void test_rounded_corner_mask(void)
 
 int main(void)
 {
+    (void)fg_read_scene;
     (void)fg_open_preview;
     (void)fg_subsys_activate;
     (void)fg_subsys_deactivate;

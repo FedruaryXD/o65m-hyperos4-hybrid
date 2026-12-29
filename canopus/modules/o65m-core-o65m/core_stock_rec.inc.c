@@ -135,7 +135,7 @@ static void stock_rec_subsys_tick(const struct canopus_context_v1 *ctx)
         if (!g_stock_rec.wl_held) {
             stock_rec_hold_wakelock();
             g_stock_rec.guard_count++;
-            if (!g_core.conflict_mvg && g_mvg.status_island_enabled &&
+            if (!g_core.sleeping && !g_core.conflict_mvg && g_mvg.status_island_enabled &&
                 g_mvg.screen_on && !g_mvg.overlay_root) {
                 (void)mvg_show_island(
                     "原厂录音息屏保活中",

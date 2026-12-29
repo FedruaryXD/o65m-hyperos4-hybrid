@@ -156,7 +156,7 @@ static int32_t core_build_glass_opts(const struct canopus_context_v1 *ctx,
     if (rc == CANOPUS_UI_OK) rc = ctx->ui->section(tree, 48u, &sec);
     if (rc == CANOPUS_UI_OK) {
         rc = core_add_switch(ctx, tree, 49u,
-                             "实时动态模糊", "切换 /data/no_live_blur",
+                             "实时动态模糊", "默认关闭，开启后每 8–16 秒刷新",
                              CORE_EV_TOGGLE_LIVE_BLUR, g_fg.live_blur_enabled);
     }
     if (rc == CANOPUS_UI_OK) {

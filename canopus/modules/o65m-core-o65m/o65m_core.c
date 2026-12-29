@@ -48,6 +48,7 @@
 #define O65M_CORE_MODULE_VERSION  "1.5.31"
 #define O65M_CORE_VER_TMP_PATH    "/tmp/o65m_core_ver.txt"
 #define O65M_CORE_TICK_MS         500u
+#define CORE_IDLE_DIV             (2000u / O65M_CORE_TICK_MS)
 
 #ifndef CANOPUS_TARGET_ID
 #define CANOPUS_TARGET_ID "redmi-watch-5-esim-3.110.078"
@@ -61,7 +62,16 @@ typedef struct {
     struct canopus_ui_context_v1    *ui_ctx;
     void                            *ui_scr;
     int32_t  shared_timer_id;
-    uint8_t  initialized;
+    uint32_t base_ticks;
+    uint32_t last_work_tick;
+    uint32_t last_command_tick;
+    uint32_t last_nb_tick;
+    uint32_t last_clock_ms;
+    uint32_t remainder_ms;
+    uint8_t  clock_valid;
+    uint8_t  ticking;
+    uint8_t  sleeping;
+    uint8_t  activated;
     uint8_t  ui_open;
     uint8_t  tools_open;
     uint8_t  glass_opts_open;
@@ -81,7 +91,7 @@ static uint8_t core_path_exists(const struct canopus_context_v1 *ctx, const char
     return 0u;
 }
 
-static o65m_core_state_t g_core;
+static o65m_core_state_t g_core = { .shared_timer_id = -1 };
 
 /* Embedded subsystems (single translation unit, zero duplicate descriptors/timers) */
 #include "core_frosted_glass.inc.c"
@@ -100,27 +110,103 @@ static o65m_core_state_t g_core;
 static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
                               struct canopus_ui_context_v1 *ui);
 
-static void core_on_shared_tick(const struct canopus_context_v1 *ctx,
-                                int32_t timer_id, void *user_data)
+/* One time sample for both maintenance jobs. Keep fractional seconds across
+ * cadence changes. On failure advance the anchor too, so recovery cannot
+ * count fallback ticks twice. Unsigned subtraction tolerates ms wrap. */
+static uint32_t core_elapsed_seconds(uint32_t ticks)
+{
+    nb_timespec_t ts = {0};
+    uint32_t elapsed = ticks * O65M_CORE_TICK_MS;
+    if (canopus_fw_clock_gettime(1u, &ts) == 0 && ts.tv_sec >= 0 &&
+        ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000) {
+        uint32_t now = (uint32_t)ts.tv_sec * 1000u + (uint32_t)ts.tv_nsec / 1000000u;
+        uint32_t delta = now - g_core.last_clock_ms;
+        if (g_core.clock_valid && delta <= INT32_MAX) elapsed = delta;
+        g_core.last_clock_ms = now;
+        g_core.clock_valid = 1u;
+    } else {
+        g_core.last_clock_ms += elapsed;
+    }
+    /* Foreground timers coalesce missed callbacks while LVGL sleeps. */
+    if (elapsed > ticks * O65M_CORE_TICK_MS + 1500u) g_fg.cc_refresh_pending = 1u;
+    elapsed += g_core.remainder_ms;
+    g_core.remainder_ms = elapsed % 1000u;
+    return elapsed / 1000u;
+}
+
+static void core_dispatch_tick(const struct canopus_context_v1 *ctx)
 {
     uint8_t prev_gps_st = g_gps.state;
     uint8_t prev_eph_st = g_eph.state;
     uint8_t prev_eph_idx = g_eph.cur_idx;
     uint8_t prev_eph_fb = g_eph.using_fallback;
     uint8_t prev_srec_wl = g_stock_rec.wl_held;
-    (void)timer_id;
-    (void)user_data;
-    if (!g_core.conflict_fg) fg_subsys_tick(ctx);
+    uint32_t tick = ++g_core.base_ticks;
+    uint32_t ticks = tick - g_core.last_work_tick;
+    int gps = g_gps.state == GPS_ST_SEARCHING || g_gps.state == GPS_ST_NTP_SYNCING || g_gps.ntp_pid > 0;
+    int eph = g_eph.state == EPH_ST_RUNNING || g_eph.state == EPH_ST_CANCEL;
+    int rec = g_stock_rec.wl_held || (g_stock_rec.enabled && stock_rec_is_capturing());
+    int display = -1;
+    if (canopus_services_has(ctx, CANOPUS_SVC_DISPLAY, 1) && ctx->display && ctx->display->is_screen_on)
+        display = ctx->display->is_screen_on(ctx);
+    fg_scene_t scene = {0};
+    if (display != 0) scene = fg_read_scene();
+    int foreground = fg_ptr_valid(scene.act_scr) && scene.act_scr != scene.home_scr;
+    /* A paused watchface under a foreground app is normal. The display
+     * service (when supported) can also report OFF/AOD away from Home. */
+    int asleep = display == 0 || (scene.paused && !foreground);
+    int idle = !foreground && !nb_count_active_tasks(0);
+    int island = g_mvg.pill_root || g_mvg.overlay_root || g_mvg.pill_timer || g_mvg.anim_timer;
+    int active = !idle || scene.obscured || g_core.ui_open || gps || eph || rec || island ||
+        g_nb.pill_timeout_ms || g_shot.delay_ticks || g_shot.burst_remaining || g_shot.tap_enabled ||
+        g_hc.enabled || g_fg.preview_root || g_core.sleeping;
+    if (!asleep) {
+        if (!active && ticks < CORE_IDLE_DIV) return;
+        if (display >= 0) g_mvg.screen_on = (uint32_t)display;
+        else if (!g_core.conflict_mvg) mvg_sample_screen();
+        asleep = !g_mvg.screen_on;
+    }
+    if (asleep) {
+        g_core.sleeping = 1u;
+        g_fg.cc_refresh_pending = 1u;
+        if (g_shot.fd_accel >= 0) {
+            shot_accel_close();
+            shot_tap_reset(&g_shot.tap);
+        }
+        if (gps) gps_sync_subsys_tick(ctx);
+        if (eph) {
+            /* Charge sleep time before a download can start a new cooldown.
+             * Advance GC's wait without ever sweeping while asleep. */
+            uint32_t elapsed_s = core_elapsed_seconds(ticks);
+            g_core.last_work_tick = tick;
+            mass_gc_advance(elapsed_s);
+            eph_sync_subsys_tick(ctx, elapsed_s);
+        }
+        if (rec) stock_rec_subsys_tick(ctx);
+        return;
+    }
+
+    g_core.sleeping = 0u;
+    g_core.last_work_tick = tick;
+    uint32_t elapsed_s = core_elapsed_seconds(ticks);
+    int poll_commands = foreground || tick - g_core.last_command_tick >= CORE_IDLE_DIV;
+    if (poll_commands) g_core.last_command_tick = tick;
+    scene.obscured |= island || g_core.ui_open;
+    if (!g_core.conflict_fg) fg_subsys_tick(ctx, &scene, poll_commands);
     if (!g_core.conflict_mvg) mvg_subsys_tick(ctx);
-    nb_subsys_tick(ctx);
-    mass_gc_subsys_tick(ctx);
-    shot_subsys_tick(ctx);
+    uint32_t nb_ticks = tick - g_core.last_nb_tick;
+    if (!idle || g_nb.pill_timeout_ms || nb_ticks >= CORE_IDLE_DIV) {
+        nb_on_poll_tick(ctx, idle, nb_ticks);
+        g_core.last_nb_tick = tick;
+    }
+    mass_gc_subsys_tick(ctx, elapsed_s);
+    shot_subsys_tick(ctx, poll_commands);
     gps_sync_subsys_tick(ctx);
-    eph_sync_subsys_tick(ctx);
+    eph_sync_subsys_tick(ctx, elapsed_s);
     stock_rec_subsys_tick(ctx);
     hc_subsys_tick(ctx);
     if (g_core.ui_open) {
-        void *act_scr = CALL_FW(fn_lv_screen_active_t, FW_LV_SCREEN_ACTIVE)((void *)0);
+        void *act_scr = scene.act_scr;
         if (!fg_ptr_valid(g_core.ui_scr) || act_scr != g_core.ui_scr) {
             g_core.ui_open = 0u;
             g_core.ui_ctx  = (struct canopus_ui_context_v1 *)0;
@@ -138,6 +224,16 @@ static void core_on_shared_tick(const struct canopus_context_v1 *ctx,
             (void)core_render_ui(ctx, g_core.ui_ctx);
         }
     }
+}
+
+static void core_on_shared_tick(const struct canopus_context_v1 *ctx,
+                                int32_t timer_id, void *user_data)
+{
+    (void)user_data;
+    if (timer_id < 0 || timer_id != g_core.shared_timer_id || g_core.ticking) return;
+    g_core.ticking = 1u;
+    core_dispatch_tick(ctx);
+    g_core.ticking = 0u;
 }
 
 /* --------------------------------------------------------------------------
@@ -203,6 +299,7 @@ static int32_t core_ui_on_event(const struct canopus_context_v1 *ctx,
         g_core.tools_open = 0u;
     } else if (event->event_id == CORE_EV_TOGGLE_LIVE_BLUR) {
         g_fg.live_blur_enabled = g_fg.live_blur_enabled ? 0u : 1u;
+        fg_set_flag_file(ctx, FG_ENABLE_LIVE_BLUR_PATH, g_fg.live_blur_enabled);
         fg_set_flag_file(ctx, FG_NO_LIVE_BLUR_PATH, g_fg.live_blur_enabled ? 0u : 1u);
         g_fg.cc_bg_last_ms = 0u;
         g_fg.last_capture_ms = 0u;
@@ -389,11 +486,6 @@ static const struct canopus_ui_entry_v1 s_core_ui_entry = {
  * -------------------------------------------------------------------------- */
 static void core_ensure_init(const struct canopus_context_v1 *ctx)
 {
-    if (!g_core.initialized) {
-        g_core.shared_timer_id = -1;
-        g_core.ui_open = 0u;
-        g_core.initialized = 1u;
-    }
     g_core.ctx = ctx;
     fg_subsys_ensure_init(ctx);
     mvg_subsys_ensure_init(ctx);
@@ -425,8 +517,37 @@ static void core_publish_version_file(const struct canopus_context_v1 *ctx)
     }
 }
 
+static int32_t core_deactivate(const struct canopus_context_v1 *ctx);
+
+static int32_t core_start_timer(const struct canopus_context_v1 *ctx)
+{
+    if (!ctx || !ctx->time || !ctx->time->timer_create || !ctx->time->timer_start ||
+        !ctx->time->timer_stop || !ctx->time->timer_destroy) return -1;
+    if (g_core.shared_timer_id >= 0) return 0;
+    int32_t id = ctx->time->timer_create(ctx, O65M_CORE_TICK_MS, 1, core_on_shared_tick, NULL);
+    if (id < 0) return id;
+    int32_t rc = ctx->time->timer_start(ctx, id);
+    if (rc != CANOPUS_SVC_OK) {
+        (void)ctx->time->timer_destroy(ctx, id);
+        return rc;
+    }
+    g_core.shared_timer_id = id;
+    return 0;
+}
+
+static void core_stop_timer(const struct canopus_context_v1 *ctx)
+{
+    int32_t id = g_core.shared_timer_id;
+    if (id < 0) return;
+    g_core.shared_timer_id = -1;
+    (void)ctx->time->timer_stop(ctx, id);
+    (void)ctx->time->timer_destroy(ctx, id);
+}
+
 static int32_t core_activate(const struct canopus_context_v1 *ctx)
 {
+    if (g_core.activated) return 0;
+    g_core.activated = 1u;
     core_ensure_init(ctx);
     if (ctx && ctx->ui && ctx->ui->set_entry) {
         (void)ctx->ui->set_entry(ctx, &s_core_ui_entry);
@@ -449,26 +570,22 @@ static int32_t core_activate(const struct canopus_context_v1 *ctx)
     stock_rec_subsys_activate(ctx);
     hc_subsys_activate(ctx);
 
-    /* Single shared 500 ms foreground timer for all three subsystems */
-    if (ctx && ctx->time && ctx->time->timer_create && ctx->time->timer_start) {
-        if (g_core.shared_timer_id < 0) {
-            g_core.shared_timer_id = ctx->time->timer_create(
-                ctx, O65M_CORE_TICK_MS, 1, core_on_shared_tick, (void *)0);
-            if (g_core.shared_timer_id >= 0) {
-                (void)ctx->time->timer_start(ctx, g_core.shared_timer_id);
-            }
-        }
-    }
-    return 0;
+    g_core.base_ticks = g_core.last_work_tick = g_core.last_command_tick = g_core.last_nb_tick = 0u;
+    g_core.sleeping = g_core.clock_valid = 0u;
+    g_core.remainder_ms = 0u;
+    (void)core_elapsed_seconds(0u);
+    int32_t rc = core_start_timer(ctx);
+    if (rc != 0) (void)core_deactivate(ctx);
+    return rc;
 }
 
 static int32_t core_deactivate(const struct canopus_context_v1 *ctx)
 {
-    if (g_core.shared_timer_id >= 0 && ctx && ctx->time) {
-        if (ctx->time->timer_stop) (void)ctx->time->timer_stop(ctx, g_core.shared_timer_id);
-        if (ctx->time->timer_destroy) (void)ctx->time->timer_destroy(ctx, g_core.shared_timer_id);
-        g_core.shared_timer_id = -1;
-    }
+    if (g_core.ticking) return CANOPUS_SVC_ERR_BUSY;
+    if (!g_core.activated) return 0;
+    g_core.activated = 0u;
+    if (!ctx) ctx = g_core.ctx;
+    core_stop_timer(ctx);
     hc_subsys_deactivate(ctx);
     stock_rec_subsys_deactivate(ctx);
     eph_sync_subsys_deactivate(ctx);
@@ -533,11 +650,13 @@ static int core_register_self(const struct canopus_context_v1 *ctx)
     return canopus_module_register(ctx, &s_core_descriptor);
 }
 
+#ifndef CANOPUS_HOST
 __attribute__((constructor)) static void canopus_module_entry(
     const struct canopus_context_v1 *ctx)
 {
     (void)core_register_self(ctx);
 }
+#endif
 
 #ifdef CANOPUS_SUP_ET_REL_ENTRY
 int module_initialize(void *modinfo);

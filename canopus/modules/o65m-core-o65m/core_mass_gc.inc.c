@@ -18,15 +18,15 @@
 
 #define MASS_GC_MIN_VALID_EPOCH_S   1767225600u       /* 2026-01-01 00:00:00 UTC */
 #define MASS_GC_TTL_MS              21600000ull       /* 6 hours */
-#define MASS_GC_BOOT_DELAY_TICKS    120u              /* 60s @ 500ms tick */
-#define MASS_GC_RETRY_TICKS         600u              /* 5m retry if RTC not synced */
-#define MASS_GC_COOLDOWN_TICKS      43200u            /* 6h foreground-tick cooldown */
+#define MASS_GC_BOOT_DELAY_S        60u
+#define MASS_GC_RETRY_S             300u              /* RTC not synced */
+#define MASS_GC_COOLDOWN_S          21600u
 #define MASS_GC_MAX_SCAN_ENTRIES    64u
 #define MASS_GC_MAX_BATCH_DELETE    16u
 #define MASS_GC_KILL_SWITCH         "/data/no_mass_gc"
 
 typedef struct {
-    uint32_t ticks_until_run;
+    uint32_t seconds_until_run;
     uint32_t removed_count;
     uint32_t freed_bytes;
     uint32_t runs_completed;
@@ -214,29 +214,33 @@ static void mass_gc_subsys_activate(const struct canopus_context_v1 *ctx)
     (void)ctx;
     g_mass_gc.next_dir = 0u;
     g_mass_gc.active = 1u;
-    g_mass_gc.ticks_until_run = MASS_GC_BOOT_DELAY_TICKS;
+    g_mass_gc.seconds_until_run = MASS_GC_BOOT_DELAY_S;
 }
 
 static void mass_gc_subsys_deactivate(const struct canopus_context_v1 *ctx)
 {
     (void)ctx;
     g_mass_gc.active = 0u;
-    g_mass_gc.ticks_until_run = 0u;
+    g_mass_gc.seconds_until_run = 0u;
 }
 
-static void mass_gc_subsys_tick(const struct canopus_context_v1 *ctx)
+static void mass_gc_advance(uint32_t elapsed_s)
+{
+    g_mass_gc.seconds_until_run = elapsed_s < g_mass_gc.seconds_until_run
+        ? g_mass_gc.seconds_until_run - elapsed_s : 0u;
+}
+
+static void mass_gc_subsys_tick(const struct canopus_context_v1 *ctx, uint32_t elapsed_s)
 {
     if (!g_mass_gc.active) return;
-    if (g_mass_gc.ticks_until_run > 0u) {
-        g_mass_gc.ticks_until_run--;
-        return;
-    }
+    mass_gc_advance(elapsed_s);
+    if (g_mass_gc.seconds_until_run) return;
     if (g_mvg.pill_timer || g_mvg.anim_timer) return;
     int rc = mass_gc_run_once(ctx);
     if (rc == 2) return;
     if (rc == 1) {
-        g_mass_gc.ticks_until_run = MASS_GC_COOLDOWN_TICKS;
+        g_mass_gc.seconds_until_run = MASS_GC_COOLDOWN_S;
     } else {
-        g_mass_gc.ticks_until_run = MASS_GC_RETRY_TICKS;
+        g_mass_gc.seconds_until_run = MASS_GC_RETRY_S;
     }
 }

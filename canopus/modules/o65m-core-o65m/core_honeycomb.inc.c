@@ -14,7 +14,7 @@
  *       * Inertia/rebound: O65M_SPRING_LIQUID
  *       * Zoom detents:   O65M_SPRING_SMOOTH + CANOPUS_HAPTIC_TICK
  *   - Runtime toggle: /data/enable_honeycomb (default OFF -> zero overhead, zero
- *     intervention). Also supports file-based control commands at
+ *     intervention). While enabled, accepts file-based control commands at
  *     /tmp/honeycomb_cmd.txt ("on", "off", "diag", "zoom <val>") and diagnostic
  *     dump at /data/honeycomb_diag.
  *
@@ -778,17 +778,17 @@ static void hc_subsys_deactivate(const struct canopus_context_v1 *ctx)
 static void hc_subsys_tick(const struct canopus_context_v1 *ctx)
 {
     void *lsub;
-    g_hc.cmd_poll_ticks++;
-    if ((g_hc.cmd_poll_ticks & 1u) == 1u) {
-        hc_poll_cmd_file(ctx);
-    }
-
     /* Fast path when disabled: zero overhead, zero intervention */
     if (!g_hc.enabled) {
         if (g_hc.attached) hc_detach_lsub();
         return;
     }
 
+    if (++g_hc.cmd_poll_ticks >= 8u) { /* 4 s while enabled */
+        g_hc.cmd_poll_ticks = 0u;
+        hc_poll_cmd_file(ctx);
+        if (!g_hc.enabled) return; /* off detached the launcher */
+    }
     lsub = *(void * volatile *)(uintptr_t)FW_LAUNCHER_SUB_PTR;
     if (!fg_ptr_valid(lsub)) {
         if (g_hc.attached) {

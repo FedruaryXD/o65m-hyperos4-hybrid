@@ -24,9 +24,9 @@ typedef int (*fn_eph_open_t)(const char *path, int oflags, int mode);
 #define EPH_CURL_TASK_PRIO          60
 #define EPH_CURL_TASK_STACK         16384
 #define EPH_FILE_TIMEOUT_TICKS      48u     /* 48 * 500 ms = 24 s per file hard cap */
-#define EPH_BOOT_SETTLE_TICKS       180u    /* 90 s after activate before auto-check */
-#define EPH_AUTO_CHECK_INTERVAL     43200u  /* 6 h of foreground ticks */
-#define EPH_AUTO_FAIL_COOLDOWN      7200u   /* 1 h cooldown after failed auto-sync */
+#define EPH_BOOT_SETTLE_S           90u     /* 90 s after activate before auto-check */
+#define EPH_AUTO_CHECK_INTERVAL_S   21600u  /* 6 h */
+#define EPH_AUTO_FAIL_COOLDOWN_S    3600u   /* 1 h cooldown after failed auto-sync */
 #define EPH_RENEW_THRESHOLD_HOURS   24u     /* auto-renew when < 24 h remain */
 #define EPH_MANUAL_SKIP_HOURS       66u     /* manual tap skips only if already latest cycle */
 #define EPH_LAUNCH_ALL_SKIPPED      1
@@ -72,9 +72,8 @@ static struct {
     uint8_t  clock_ok;
     int      curl_pid;
     uint32_t file_ticks;
-    uint32_t boot_ticks;
-    uint32_t auto_check_ticks;
-    uint32_t fail_cooldown_ticks;
+    uint32_t check_in_s;
+    uint32_t fail_cooldown_s;
     char     cur_url[128];
 } g_eph;
 
@@ -316,7 +315,7 @@ static void eph_sync_finish(uint8_t final_state)
     }
 
     if (final_state == EPH_ST_DONE && outcome == EPH_RES_ALL_OK) {
-        g_eph.fail_cooldown_ticks = 0u;
+        g_eph.fail_cooldown_s = 0u;
         if (!g_eph.is_auto_run) {
             char sub[64];
             uint32_t p = fg_append_str(sub, 0u, (uint32_t)sizeof(sub), "已校验落盘 · 有效 ");
@@ -326,7 +325,7 @@ static void eph_sync_finish(uint8_t final_state)
                                   (o65m_mvg_pill_cb_t)0, (void *)0);
         }
     } else if (final_state == EPH_ST_DONE && outcome == EPH_RES_ALL_SKIP) {
-        g_eph.fail_cooldown_ticks = 0u;
+        g_eph.fail_cooldown_s = 0u;
         if (!g_eph.is_auto_run) {
             char sub[64];
             uint32_t p = fg_append_str(sub, 0u, (uint32_t)sizeof(sub), "已是最新 · 剩余 ");
@@ -336,7 +335,7 @@ static void eph_sync_finish(uint8_t final_state)
                                   (o65m_mvg_pill_cb_t)0, (void *)0);
         }
     } else if (final_state == EPH_ST_DONE && outcome == EPH_RES_PARTIAL) {
-        if (g_eph.fail_count > 0u) g_eph.fail_cooldown_ticks = EPH_AUTO_FAIL_COOLDOWN;
+        if (g_eph.fail_count > 0u) g_eph.fail_cooldown_s = EPH_AUTO_FAIL_COOLDOWN_S;
         if (!g_eph.is_auto_run) {
             char sub[64];
             uint32_t p = fg_append_str(sub, 0u, (uint32_t)sizeof(sub), "更新 ");
@@ -350,7 +349,7 @@ static void eph_sync_finish(uint8_t final_state)
         }
     } else if (final_state == EPH_ST_ERROR || outcome == EPH_RES_FAIL) {
         g_eph.state = EPH_ST_ERROR;
-        g_eph.fail_cooldown_ticks = EPH_AUTO_FAIL_COOLDOWN;
+        g_eph.fail_cooldown_s = EPH_AUTO_FAIL_COOLDOWN_S;
         if (!g_eph.is_auto_run) {
             (void)mvg_show_island("星历更新失败", "请检查 eSIM 或蓝牙网络",
                                   3000u, 0xFBBF24u, -1, 0u,
@@ -429,13 +428,23 @@ static void eph_sync_toggle_auto(void)
     (void)eph_save_auto_pref(g_eph.auto_enabled);
 }
 
-static void eph_sync_subsys_tick(const struct canopus_context_v1 *ctx)
+/* The boot/renew interval and the failure guard elapse concurrently.
+ * Active download timeouts still run on the 500 ms foreground tick. */
+static int eph_auto_due(uint32_t elapsed_s)
 {
-    (void)ctx;
-    if (g_eph.fail_cooldown_ticks > 0u) {
-        g_eph.fail_cooldown_ticks--;
-    }
+    g_eph.fail_cooldown_s = elapsed_s < g_eph.fail_cooldown_s
+        ? g_eph.fail_cooldown_s - elapsed_s : 0u;
+    g_eph.check_in_s = elapsed_s < g_eph.check_in_s ? g_eph.check_in_s - elapsed_s : 0u;
+    if (!g_eph.auto_enabled || g_eph.state == EPH_ST_RUNNING || g_eph.state == EPH_ST_CANCEL ||
+        g_eph.fail_cooldown_s || g_eph.check_in_s) return 0;
+    g_eph.check_in_s = EPH_AUTO_CHECK_INTERVAL_S;
+    return 1;
+}
 
+static void eph_sync_subsys_tick(const struct canopus_context_v1 *ctx, uint32_t elapsed_s)
+{
+    int auto_due = eph_auto_due(elapsed_s);
+    (void)ctx;
     if (g_eph.state == EPH_ST_RUNNING || g_eph.state == EPH_ST_CANCEL) {
         if (g_eph.curl_pid > 0) {
             int status = 0;
@@ -569,19 +578,7 @@ static void eph_sync_subsys_tick(const struct canopus_context_v1 *ctx)
         return;
     }
 
-    /* Idle: background auto-renew check (zero I/O until boot settle + 6h interval) */
-    if (!g_eph.auto_enabled || g_eph.fail_cooldown_ticks > 0u) return;
-
-    if (g_eph.boot_ticks < EPH_BOOT_SETTLE_TICKS) {
-        g_eph.boot_ticks++;
-        if (g_eph.boot_ticks < EPH_BOOT_SETTLE_TICKS) return;
-        g_eph.auto_check_ticks = 0u;
-    } else {
-        g_eph.auto_check_ticks++;
-        if (g_eph.auto_check_ticks < EPH_AUTO_CHECK_INTERVAL) return;
-        g_eph.auto_check_ticks = 0u;
-    }
-
+    if (!auto_due) return;
     eph_scan_local_status(0u);
     if (g_eph.clock_ok &&
         (g_eph.local_valid_count < 3u || g_eph.local_min_rem_h < EPH_RENEW_THRESHOLD_HOURS)) {
@@ -643,9 +640,8 @@ static void eph_sync_subsys_activate(const struct canopus_context_v1 *ctx)
     (void)canopus_fw_mkdir("/data/canopus", 0755u);
     g_eph.state = EPH_ST_IDLE;
     g_eph.curl_pid = -1;
-    g_eph.boot_ticks = 0u;
-    g_eph.auto_check_ticks = 0u;
-    g_eph.fail_cooldown_ticks = 0u;
+    g_eph.check_in_s = EPH_BOOT_SETTLE_S;
+    g_eph.fail_cooldown_s = 0u;
     for (i = 0u; i < 3u; i++) {
         (void)eph_recover(s_eph_targets[i].live, s_eph_targets[i].backup);
     }

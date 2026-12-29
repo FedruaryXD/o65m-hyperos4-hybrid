@@ -476,7 +476,9 @@ typedef struct {
     int32_t                          ipc_timer_id;
 } mvg_state_t;
 
-typedef char mvg_assert_path_size_t[(sizeof(vg_lite_path_t) == 0x48u) ? 1 : -1];
+#ifndef CANOPUS_HOST
+_Static_assert(sizeof(vg_lite_path_t) == 0x48u, "VG-Lite firmware ABI");
+#endif
 static mvg_state_t g_mvg;
 
 /* --------------------------------------------------------------------------
@@ -3837,10 +3839,23 @@ static void mvg_uorb_close_all(void)
 #endif
 }
 
-static void mvg_poll_sys_events(void)
+/* Read the optional nonblocking screen subscription before other work.
+ * The shared timer skips this entirely while Home or the display sleeps. */
+static void mvg_sample_screen(void)
 {
 #ifdef CANOPUS_SUP_NUTTX_OPEN
     uint8_t sbuf[16];
+    if (!g_mvg.sys_events_enabled || g_mvg.fd_screen < 0) return;
+    for (int iter = 0; iter < 4; iter++) {
+        if (canopus_fw_read(g_mvg.fd_screen, sbuf, sizeof(sbuf)) < 12) break;
+        g_mvg.screen_on = mvg_read_u32le(sbuf + 8) != 0u;
+    }
+#endif
+}
+
+static void mvg_poll_sys_events(void)
+{
+#ifdef CANOPUS_SUP_NUTTX_OPEN
     uint8_t bbuf[32];
     uint8_t hbuf[16];
     int n, iter;
@@ -3852,15 +3867,6 @@ static void mvg_poll_sys_events(void)
             mvg_uorb_open_all();
         }
         g_mvg.uorb_retry_ticks++;
-    }
-
-    /* 1. Screen status (gate HR alerts when screen is off) */
-    if (g_mvg.fd_screen >= 0) {
-        for (iter = 0; iter < 4; iter++) {
-            n = canopus_fw_read(g_mvg.fd_screen, sbuf, sizeof(sbuf));
-            if (n < 12) break;
-            g_mvg.screen_on = (mvg_read_u32le(sbuf + 8) != 0u) ? 1u : 0u;
-        }
     }
 
     /* 2. Charging state edge detection */
@@ -4105,6 +4111,7 @@ static void mvg_set_sys_events_enabled(uint8_t enable)
             (void)g_mvg.ctx->fs->remove(g_mvg.ctx, MVG_ENABLE_EVENTS_PATH);
         }
         mvg_uorb_close_all();
+        g_mvg.screen_on = 1u;
     }
 }
 

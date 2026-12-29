@@ -56,6 +56,7 @@ static struct {
 static int apply(void *cookie, const struct canopus_ui_snapshot_v1 *s)
 {
     (void)cookie;
+    assert(s->node_count <= 32u);
     printf("settings nodes=%u bytes=%u\n", s->node_count, s->string_used);
     return 0;
 }
@@ -98,5 +99,12 @@ int main(void)
         assert(has_key(&ui.committed, 40) == !!g_core.tools_open);
         assert(has_key(&ui.committed, 55) == !!g_core.tools_open);
         assert(has_key(&ui.committed, 56) == !!g_core.tools_open);
+    }
+    g_core.tools_open = 0;
+    g_core.glass_opts_open = 1;
+    for (unsigned i = 0; i < 2; ++i) {
+        g_fg.live_blur_enabled = i;
+        assert(core_render_ui(&ctx, &ui) == CANOPUS_UI_OK);
+        assert(has_key(&ui.committed, 49) && has_key(&ui.committed, 54));
     }
 }

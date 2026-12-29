@@ -168,9 +168,9 @@ static void test_gc(context ctx) {
     assert(removed == 1);
     pending = 0;
     mass_gc_subsys_activate(ctx);
-    g_mass_gc.ticks_until_run = 0;
+    g_mass_gc.seconds_until_run = 0;
     g_mvg.pill_timer = &g_mvg;
-    mass_gc_subsys_tick(ctx);
+    mass_gc_subsys_tick(ctx, 0u);
     assert(g_mass_gc.next_dir == 0 && removed == 1);
     g_mvg.pill_timer = NULL;
     sweep(ctx);
@@ -271,9 +271,9 @@ static void test_island(context ctx) {
     command(9, "\"op\":\"live_end\",\"id\":\"x\"", 0);
     assert(dismissed == next_pill && !nb_count_active_tasks(NULL));
     command(10, "\"op\":\"mini_window\",\"id\":\"x\",\"persistent\":false,\"durationMs\":1000", 0);
-    nb_subsys_tick(ctx);
+    nb_on_poll_tick(ctx, 0, 1u);
     assert(dismissed != next_pill);
-    nb_subsys_tick(ctx);
+    nb_on_poll_tick(ctx, 0, 1u);
     assert(dismissed == next_pill);
     command(11, "\"op\":\"bg_lease\",\"id\":\"x\",\"mode\":\"tombstone\",\"ttlSec\":60", 0);
     assert(g_nb.pill_timeout_ms == 60000u);

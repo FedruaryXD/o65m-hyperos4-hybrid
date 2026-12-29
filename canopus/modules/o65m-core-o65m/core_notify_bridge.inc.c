@@ -52,8 +52,9 @@ typedef struct {
 #define NB_MVG_ABI_PATH         "/tmp/motion_vg.abi"
 
 #define NB_POLL_MS              500u
-#define NB_SCAN_DIV             8u      /* Check QA root stat every ~4.0s */
-#define NB_SCAN_SAFETY_DIV      60u     /* Unconditional fallback full scan every ~30.0s */
+#define NB_PERSIST_DIV          8u
+#define NB_IDLE_SCAN_MS         16000u
+#define NB_SCAN_SAFETY_MS       30000u
 #define NB_LIVE_REFRESH_DIV     2u      /* Live pill countdown tick ~1.0s */
 #define NB_SEND_COOLDOWN_MS     1500u
 #define NB_DT_DIR               4u
@@ -126,6 +127,8 @@ typedef struct {
     uint8_t        prepared;
     int32_t        poll_timer_id;
     uint32_t       tick_count;
+    uint32_t       last_scan_ms;
+    uint8_t        was_idle;
     uint32_t       qa_root_mtime;
     uint8_t        qa_root_stat_valid;
     uint32_t       action_seq;
@@ -1350,26 +1353,25 @@ static int nb_consume_dir(const char *dir, const char *pkg)
 /* --------------------------------------------------------------------------
  * Periodic tick: scan IPC + evaluate CLOCK_REALTIME schedules & live pills
  * -------------------------------------------------------------------------- */
-static void nb_on_poll_tick(const struct canopus_context_v1 *ctx,
-                            int32_t timer_id, void *user_data)
+static void nb_on_poll_tick(const struct canopus_context_v1 *ctx, int idle, uint32_t ticks)
 {
     uint32_t i;
     int64_t now_sec;
     uint8_t dirty = 0u;
-    (void)ctx;
-    (void)timer_id;
-    (void)user_data;
-
-    g_nb.tick_count++;
+    uint32_t now_ms;
+    int scanned = 0;
+    g_nb.tick_count += ticks;
+    now_ms = nb_mono_ms();
     /* Expanded cards stop the frame timer. Bound their lifetime on the shared tick. */
-    if (g_nb.pill_timeout_ms && nb_mono_ms() - g_nb.pill_open_ms >= g_nb.pill_timeout_ms)
+    if (g_nb.pill_timeout_ms && now_ms - g_nb.pill_open_ms >= g_nb.pill_timeout_ms)
         nb_dismiss_active();
 
-    /* 1) Poll global IPC dir + fast-path direct open() for tracked/built-in QuickApps (500ms, no opendir) */
+    /* Discover on foreground entry, then use direct IPC for known packages
+     * even on ticks where the root mtime suppresses directory traversal. */
     (void)nb_consume_dir(NB_GLOBAL_IPC_DIR, "global");
-    if ((g_nb.tick_count % NB_SCAN_DIV) == 0u) {
+    if (!idle || now_ms - g_nb.last_scan_ms >= NB_IDLE_SCAN_MS) {
         uint8_t do_full_scan = 1u;
-        if (ctx && ctx->fs && ctx->fs->stat) {
+        if (!idle && ctx && ctx->fs && ctx->fs->stat) {
             struct canopus_fs_stat st;
             st.size = 0u;
             st.is_dir = 1u;
@@ -1378,7 +1380,7 @@ static void nb_on_poll_tick(const struct canopus_context_v1 *ctx,
                 st.mtime != 0u) {
                 if (g_nb.qa_root_stat_valid &&
                     st.mtime == g_nb.qa_root_mtime &&
-                    (g_nb.tick_count % NB_SCAN_SAFETY_DIV) != 0u) {
+                    !g_nb.was_idle && now_ms - g_nb.last_scan_ms < NB_SCAN_SAFETY_MS) {
                     do_full_scan = 0u;
                 }
                 g_nb.qa_root_mtime = st.mtime;
@@ -1387,6 +1389,7 @@ static void nb_on_poll_tick(const struct canopus_context_v1 *ctx,
         }
         /* Full directory discovery for newly installed third-party QuickApps */
         if (do_full_scan) {
+            g_nb.last_scan_ms = now_ms;
             void *d = CALL_FW(fn_opendir_t, FW_NUTTX_OPENDIR)(NB_QA_FILES_ROOT);
             if (d) {
                 const uint8_t *ent;
@@ -1407,9 +1410,12 @@ static void nb_on_poll_tick(const struct canopus_context_v1 *ctx,
                     }
                 }
                 (void)CALL_FW(fn_closedir_t, FW_NUTTX_CLOSEDIR)(d);
+                scanned = guard < 64u;
             }
         }
-    } else {
+    }
+    g_nb.was_idle = idle;
+    if (!scanned) {
         static const char *const k_builtin_pkgs[] = {
             "com.canopus.store",
             "com.hrv.o65m",
@@ -1447,7 +1453,7 @@ static void nb_on_poll_tick(const struct canopus_context_v1 *ctx,
     }
 
     /* 2) Evaluate CLOCK_REALTIME schedules & refresh live countdown pill */
-    now_sec = nb_realtime_sec();
+    now_sec = nb_count_active_tasks(0) ? nb_realtime_sec() : 0;
     for (i = 0u; i < NB_MAX_TASKS; i++) {
         nb_task_t *t = &g_nb.tasks[i];
         if (!t->in_use) continue;
@@ -1481,7 +1487,7 @@ static void nb_on_poll_tick(const struct canopus_context_v1 *ctx,
             }
         }
     }
-    if (dirty || (g_nb.persist_dirty && g_nb.tick_count % NB_SCAN_DIV == 0u))
+    if (dirty || (g_nb.persist_dirty && g_nb.tick_count % NB_PERSIST_DIV < ticks))
         g_nb.persist_dirty = (nb_persist_save() != NB_ERR_OK);
 }
 
@@ -1500,6 +1506,8 @@ static void nb_subsys_ensure_init(const struct canopus_context_v1 *ctx)
 static void nb_subsys_activate(const struct canopus_context_v1 *ctx)
 {
     nb_subsys_ensure_init(ctx);
+    g_nb.last_scan_ms = nb_mono_ms();
+    g_nb.was_idle = 1u;
     nb_persist_load();
 }
 
@@ -1509,11 +1517,6 @@ static void nb_subsys_deactivate(const struct canopus_context_v1 *ctx)
     nb_forget_pill();
     nb_persist_save();
     for (uint32_t i = 0u; i < NB_MAX_TASKS; i++) g_nb.tasks[i].in_use = 0u;
-}
-
-static void nb_subsys_tick(const struct canopus_context_v1 *ctx)
-{
-    nb_on_poll_tick(ctx, 0, (void *)0);
 }
 
 static void nb_subsys_clear_all(void)

@@ -366,8 +366,9 @@ static void shot_subsys_activate(const struct canopus_context_v1 *ctx)
     shot_check_tap_enable_flag(ctx);
 }
 
-static void shot_subsys_tick(const struct canopus_context_v1 *ctx)
+static void shot_subsys_tick(const struct canopus_context_v1 *ctx, int poll_commands)
 {
+    if (!g_mvg.screen_on) return;
     if (g_shot.delay_ticks > 0u) {
         g_shot.delay_ticks--;
         if (g_shot.delay_ticks == 0u) {
@@ -385,7 +386,7 @@ static void shot_subsys_tick(const struct canopus_context_v1 *ctx)
         return;
     }
 
-    shot_poll_cmd_file(ctx);
+    if (poll_commands) shot_poll_cmd_file(ctx);
     shot_poll_accel_tap(ctx);
 }
 
