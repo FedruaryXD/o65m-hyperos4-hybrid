@@ -119,3 +119,92 @@ test("v2 is isolated from v1 and requires both BeiDou cycles", async () => {
     v2.sources[3] = v2.sources[2];
     assert.equal((await send(write,v2,url2)).status,422);
 });
+
+function buildElpoFixture(kind, firstHour, tweak = 0) {
+    const nsat = kind === "gps" ? 56 : 1;
+    const hasHeader = kind !== "gps";
+    const totalRecs = (hasHeader ? 1 : 0) + 12 * nsat;
+    const buf = new ArrayBuffer(totalRecs * 72);
+    const dv = new DataView(buf);
+    const writeRec = (idx, words) => {
+        let x = 0;
+        for (let i = 0; i < 17; i++) {
+            dv.setUint32(idx * 72 + i * 4, words[i] >>> 0, true);
+            x ^= words[i] >>> 0;
+        }
+        dv.setUint32(idx * 72 + 68, x >>> 0, true);
+    };
+    let recIdx = 0;
+    if (hasHeader) {
+        const h = new Uint32Array(17);
+        h[0] = kind === "bds" ? 0xff000003 : 0xfe000000;
+        h[1] = 1;
+        writeRec(recIdx++, h);
+    }
+    const sv0 = kind === "gps" ? 1 : (kind === "bds" ? 201 : 101);
+    for (let seg = 0; seg < 12; seg++) {
+        for (let s = 0; s < nsat; s++) {
+            const w = new Uint32Array(17);
+            const sv = kind === "gps" ? (s < 32 ? s + 1 : s + 33) : sv0;
+            w[0] = ((sv & 0xff) << 24) | ((firstHour + 6 * seg) & 0xffffff);
+            w[15] = tweak;
+            writeRec(recIdx++, w);
+        }
+    }
+    return new Uint8Array(buf);
+}
+
+test("private /lab/v2/elpo endpoints validate binaries, roles, rollback and expiry", async () => {
+    const store = new Map();
+    const elpoEnv = {
+        LAB_READ: read, LAB_WRITE: write,
+        LAB: {
+            async head(k) { return store.get(k) || null; },
+            async get(k) { return store.get(k) || null; },
+            async put(k, body, opts) {
+                const obj = {k, ...opts, body, size: body.byteLength, etag: "e1",
+                             checksums: {sha256: opts.sha256}, httpEtag: '"e1"'};
+                store.set(k, obj);
+                return obj;
+            },
+        },
+    };
+    const sendBin = (key, bytes, path) => {
+        const hdrs = {Authorization: "Bearer " + key};
+        if (bytes) {
+            hdrs["Content-Type"] = "application/octet-stream";
+            hdrs["Content-Length"] = String(bytes.byteLength);
+        }
+        return worker.fetch(new Request("https://private.invalid" + path, {
+            headers: hdrs, method: bytes ? "PUT" : "GET", body: bytes,
+        }), elpoEnv);
+    };
+    const ghNow = Math.floor(now / 3600);
+    const gpsOk = buildElpoFixture("gps", ghNow);
+    const galOk = buildElpoFixture("gal", ghNow);
+    const badCsum = new Uint8Array(gpsOk);
+    badCsum[68] ^= 1;
+
+    // Auth & path isolation.
+    assert.equal((await sendBin("", undefined, "/lab/v2/elpo/gps")).status, 404);
+    assert.equal((await sendBin(read, gpsOk, "/lab/v2/elpo/gps")).status, 404);
+    assert.equal((await sendBin(write, gpsOk, "/lab/v2/elpo/unknown")).status, 404);
+    // Reject corrupt checksum and out-of-window epoch.
+    assert.equal((await sendBin(write, badCsum, "/lab/v2/elpo/gps")).status, 422);
+    assert.equal((await sendBin(write, buildElpoFixture("gps", ghNow + 6), "/lab/v2/elpo/gps")).status, 422);
+    // Accept valid GPS and Galileo binaries, idempotent replay -> 204, conflict -> 409.
+    assert.equal((await sendBin(write, gpsOk, "/lab/v2/elpo/gps")).status, 201);
+    assert.equal((await sendBin(write, gpsOk, "/lab/v2/elpo/gps")).status, 204);
+    assert.equal((await sendBin(write, buildElpoFixture("gps", ghNow, 1), "/lab/v2/elpo/gps")).status, 409);
+    assert.equal((await sendBin(write, galOk, "/lab/v2/elpo/gal")).status, 201);
+
+    const got = await sendBin(read, undefined, "/lab/v2/elpo/gps");
+    assert.equal(got.status, 200);
+    assert.equal(got.headers.get("Content-Type"), "application/octet-stream");
+    assert.equal(got.headers.get("X-ELPO-First-Hour"), String(ghNow));
+    assert.deepEqual(new Uint8Array(await got.arrayBuffer()), gpsOk);
+
+    // Expired (>72h) returns 410.
+    store.get("lab/v2/elpo/gps.arh").customMetadata.epoch = String(now - 72 * 3600);
+    assert.equal((await sendBin(read, undefined, "/lab/v2/elpo/gps")).status, 410);
+});

@@ -7,7 +7,9 @@ import math
 import statistics
 from pathlib import Path
 
-from . import beidou, compute, fit
+from . import beidou, compute, elpo, elpo_encode, fit
+
+WATCH_FILENAMES = {"gps": "elpo_G&R.arh", "bds": "elpo_BD.arh", "gal": "elpo_GAL.arh"}
 
 
 def cached(folder, provider, get):
@@ -126,12 +128,74 @@ def bundle(folder, first):
     return orbits
 
 
+def build_elpo(folder, base):
+    """Synthesize 72-hour ELPO .arh files from cached GFZ (+ optional WHU) SP3 files."""
+    start_gps_s = int(base["start_gps_s"])
+    if start_gps_s % 21600 != 0:
+        raise ValueError("start_gps_s must lie on a 6-hour boundary")
+    first_hour = start_gps_s // 3600
+    sp3_start = compute.EPOCH + timedelta(seconds=start_gps_s) - compute.DAY
+    gfz_path = folder / f"gfz_{sp3_start:%Y%j%H}.gz"
+    if not gfz_path.is_file():
+        raise ValueError(f"missing cached GFZ SP3: {gfz_path.name}")
+    if hashlib.sha256(gfz_path.read_bytes()).hexdigest() != base["sources"][0]["sha256"]:
+        raise ValueError("cached GFZ SP3 sha256 mismatch")
+
+    merged = elpo.parse_sp3(gfz_path)
+    kinds = ["gps", "gal"]
+    sources = {"gfz": base["sources"][0]["sha256"]}
+
+    whu_path = folder / f"whu_{sp3_start:%Y%j%H}.gz"
+    if whu_path.is_file():
+        whu_sp3 = elpo.parse_sp3(whu_path)
+        for key, vals in whu_sp3.items():
+            if key.startswith("C"):
+                merged[key] = vals
+        if any(k.startswith("C") for k in merged):
+            kinds.append("bds")
+            sources["whu"] = hashlib.sha256(whu_path.read_bytes()).hexdigest()
+
+    out_dir = folder / "elpo"
+    out_dir.mkdir(exist_ok=True, parents=True)
+    files = {}
+    for kind in kinds:
+        container, stats = elpo_encode.build_container_from_sp3(
+            merged, kind, first_hour, propagate_72h=True
+        )
+        raw = container.encode()
+        fname = WATCH_FILENAMES[kind]
+        tmp = out_dir / (fname + ".tmp")
+        tmp.write_bytes(raw)
+        tmp.replace(out_dir / fname)
+        stats["filename"] = fname
+        stats["sha256"] = hashlib.sha256(raw).hexdigest()
+        files[kind] = stats
+
+    manifest = {
+        "schema": "o65m.elpo.lab.v1",
+        "experimental": True,
+        "first_hour": first_hour,
+        "start_gps_s": start_gps_s,
+        "sources": sources,
+        "files": files,
+    }
+    m_bytes = json.dumps(manifest, allow_nan=False, indent=2).encode()
+    m_tmp = out_dir / "manifest.json.tmp"
+    m_tmp.write_bytes(m_bytes)
+    m_tmp.replace(out_dir / "manifest.json")
+    return manifest
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("stage", choices=("baseline","bundle"))
+    p.add_argument("stage", choices=("baseline","bundle","elpo"))
     p.add_argument("directory", type=Path)
     args = p.parse_args()
     folder = args.directory
+    if args.stage == "elpo":
+        manifest = build_elpo(folder, json.loads((folder/"baseline.json").read_bytes()))
+        print(json.dumps(manifest, indent=2))
+        return
     if args.stage == "baseline":
         result = baseline(folder, datetime.now(timezone.utc).replace(tzinfo=None))
     else:

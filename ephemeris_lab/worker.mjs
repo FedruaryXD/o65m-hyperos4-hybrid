@@ -4,10 +4,57 @@
 const maxSize = version => (version === "v2" ? 4 : 2) * 1024 * 1024;
 const headers = {"Cache-Control": "private, no-store", "Content-Type": "application/json",
                  "X-Content-Type-Options": "nosniff"};
+const binHeaders = {"Cache-Control": "private, no-store", "Content-Type": "application/octet-stream",
+                    "X-Content-Type-Options": "nosniff"};
 const reply = status => new Response(null, {status, headers});
 const nowGPS = () => Math.floor(Date.now()/1000) - 315964800 + 18;
 const validTime = t => Number.isSafeInteger(t) && t % 21600 === 0 &&
     t <= nowGPS() && nowGPS() < t + 86400;
+
+const ELPO_MAX_BYTES = 131072;
+const ELPO_HEADER_MAGIC = {bds: 0xff000003, gal: 0xfe000000};
+const ELPO_LIMIT = {bds: 54, gal: 36};
+
+function xorRecordOk(view, byteOffset) {
+    let x = 0;
+    for (let i = 0; i < 18; i++) x ^= view.getUint32(byteOffset + i * 4, true);
+    return x === 0;
+}
+
+function validateElpoBinary(body, kind) {
+    if (body.byteLength < 72 || body.byteLength > ELPO_MAX_BYTES || body.byteLength % 72 !== 0)
+        return null;
+    const view = new DataView(body);
+    let nsat = 0;
+    let firstRecOff = 0;
+    if (kind === "gps") {
+        nsat = 56;
+        if (body.byteLength !== 12 * 56 * 72) return null;
+    } else {
+        if (!xorRecordOk(view, 0)) return null;
+        if (view.getUint32(0, true) !== ELPO_HEADER_MAGIC[kind]) return null;
+        const w1 = view.getUint32(4, true);
+        const w4 = view.getUint32(16, true);
+        const lim = ELPO_LIMIT[kind];
+        for (let i = 0; i < 64; i++) {
+            const bit = ((i < 32 ? w1 : w4) >>> (i % 32)) & 1;
+            if (bit) {
+                if (i >= lim) return null;
+                nsat++;
+            }
+        }
+        if (!nsat || body.byteLength !== (1 + 12 * nsat) * 72) return null;
+        firstRecOff = 72;
+    }
+    const lastRecOff = body.byteLength - 72;
+    if (!xorRecordOk(view, firstRecOff) || !xorRecordOk(view, lastRecOff)) return null;
+    const gh0 = view.getUint32(firstRecOff, true) & 0xffffff;
+    const ghTail = view.getUint32(lastRecOff, true) & 0xffffff;
+    if (gh0 < 350000 || gh0 > 600000 || gh0 % 6 !== 0 || ghTail !== gh0 + 66) return null;
+    const epoch = gh0 * 3600;
+    if (!validTime(epoch)) return null;
+    return {gh0, epoch, nsat};
+}
 
 function whuSource(epoch) {
     const week = Math.floor(epoch / 604800);
@@ -179,6 +226,44 @@ async function view(bucket, key, status, state) {
     return reply(503);
 }
 
+async function handleElpo(request, env, kind) {
+    const key = `lab/v2/elpo/${kind}.arh`;
+    if (request.method === "GET") {
+        const obj = await env.LAB.get(key);
+        if (!obj) return reply(404);
+        const epoch = Number(obj.customMetadata?.epoch);
+        const gh0 = Number(obj.customMetadata?.first_hour);
+        if (!Number.isSafeInteger(epoch) || nowGPS() >= epoch + 72 * 3600) return reply(410);
+        return new Response(obj.body, {
+            headers: {...binHeaders, ETag: obj.httpEtag, "X-ELPO-First-Hour": String(gh0)},
+        });
+    }
+    const size = Number(request.headers.get("Content-Length"));
+    if (!Number.isInteger(size) || size <= 0 || size > ELPO_MAX_BYTES ||
+        request.headers.get("Content-Type") !== "application/octet-stream" ||
+        request.headers.has("Content-Encoding")) return reply(413);
+    const body = await request.arrayBuffer();
+    if (body.byteLength !== size) return reply(400);
+    const info = validateElpoBinary(body, kind);
+    if (!info) return reply(422);
+    const old = await env.LAB.head(key);
+    if (old && Number(old.customMetadata?.epoch) > info.epoch) return reply(409);
+    const sha256 = await crypto.subtle.digest("SHA-256", body);
+    const sameEpoch = old && Number(old.customMetadata?.epoch) === info.epoch;
+    if (sameEpoch) {
+        const previous = old.checksums?.sha256;
+        const hash = new Uint8Array(sha256);
+        if (!previous || !new Uint8Array(previous).every((b, i) => b === hash[i])) return reply(409);
+        return reply(204);
+    }
+    const saved = await env.LAB.put(key, body, {
+        onlyIf: old ? {etagMatches: old.etag} : {etagDoesNotMatch: "*"},
+        customMetadata: {epoch: String(info.epoch), first_hour: String(info.gh0), nsat: String(info.nsat)},
+        sha256,
+    });
+    return reply(saved ? 201 : 409);
+}
+
 async function authorized(request, secret) {
     if (!secret || secret.length < 32) return false;
     const auth = request.headers.get("Authorization");
@@ -194,13 +279,20 @@ async function authorized(request, secret) {
 export default {
     async fetch(request, env) {
         const url = new URL(request.url);
+        const write = request.method === "PUT";
+        const elpoMatch = /^\/lab\/v2\/elpo\/(gps|bds|gal)$/.exec(url.pathname);
+        if (elpoMatch) {
+            if (url.protocol !== "https:" || url.search ||
+                (!write && request.method !== "GET") || env.LAB_READ === env.LAB_WRITE ||
+                !await authorized(request, write ? env.LAB_WRITE : env.LAB_READ)) return reply(404);
+            return handleElpo(request, env, elpoMatch[1]);
+        }
         const state = url.pathname === "/lab/v2/now";
         const status = url.pathname === "/lab/v2/status";
         const model = url.pathname === "/lab/v2/model";
         const version = url.pathname === "/lab/v1/orbits" ? "v1" :
                         (url.pathname === "/lab/v2/orbits" || status || model || state) ? "v2" : null;
         const key = `lab/${version}/latest.json`;
-        const write = request.method === "PUT";
         if (write && (status || model || state)) return reply(404);
         if (url.protocol !== "https:" || !version || url.search ||
             (!write && request.method !== "GET") || env.LAB_READ === env.LAB_WRITE ||

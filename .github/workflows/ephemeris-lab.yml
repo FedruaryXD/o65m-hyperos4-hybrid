@@ -14,7 +14,7 @@ concurrency:
 jobs:
   orbit:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
         with:
@@ -70,3 +70,51 @@ jobs:
             --request PUT --header "Authorization: Bearer $WRITE_KEY" \
             --header "Content-Type: application/json" --data-binary "@$RUNNER_TEMP/orbit-job/bundle.json" \
             --write-out 'Private lab HTTP %{response_code}\n' "$URL/lab/v2/orbits"
+
+      - name: Synthesize 72h ELPO test batch (.arh) from GFZ + WHU SP3
+        if: github.event_name != 'pull_request'
+        run: |
+          python3 -m ephemeris_lab.pipeline elpo "$RUNNER_TEMP/orbit-job"
+          python3 - "$RUNNER_TEMP/orbit-job/elpo/manifest.json" >> "$GITHUB_STEP_SUMMARY" << 'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          print(f"\n### 72h ELPO Lab Batch (first_hour={m['first_hour']})\n")
+          print("| Kind | File | Size | Healthy Segs | SP3 Pos p50/max (m) | SP3 Clk p50 (ns) | 6h Continuity p50/max (m) |")
+          print("| :--- | :--- | ---: | ---: | :--- | ---: | :--- |")
+          for k, f in m["files"].items():
+              sp = f["sp3_audit"]
+              ct = f["continuity"]
+              print(f"| {k} | `{f['filename']}` | {f['size']} | {f['healthy_segments']} | {sp.get('pos_p50_m')}/{sp.get('pos_max_m')} | {sp.get('clk_p50_ns')} | {ct.get('p50_m')}/{ct.get('max_m')} |")
+          PY
+
+      - name: Upload 72h ELPO test batch artifact for AG3335M A/B verification
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: elpo-lab-test-batch
+          path: ${{ runner.temp }}/orbit-job/elpo/
+          retention-days: 7
+
+      - name: Stage private ELPO binaries to lab R2 (when Worker route is deployed)
+        if: github.repository == 'xxvinciaxx/o65m-hyperos4-hybrid' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          URL: ${{ vars.ELPO_LAB_URL }}
+          WRITE_KEY: ${{ secrets.ELPO_LAB_WRITE }}
+        run: |
+          test -n "$WRITE_KEY"
+          test "$URL" = "https://o65m-elpo-lab.kanevincia.workers.dev"
+          for pair in "gps:elpo_G&R.arh" "gal:elpo_GAL.arh" "bds:elpo_BD.arh"; do
+            slug="${pair%%:*}"
+            file="$RUNNER_TEMP/orbit-job/elpo/${pair#*:}"
+            [ -f "$file" ] || continue
+            code=$(curl --silent --show-error --max-time 40 --retry 2 \
+              --request PUT --header "Authorization: Bearer $WRITE_KEY" \
+              --header "Content-Type: application/octet-stream" --data-binary "@$file" \
+              --output /dev/null --write-out '%{http_code}' "$URL/lab/v2/elpo/$slug")
+            echo "ELPO $slug -> HTTP $code"
+            if [ "$code" = "404" ]; then
+              echo "::notice::Deploy updated ephemeris_lab/worker.mjs to enable private R2 ELPO staging (/lab/v2/elpo/$slug)"
+              break
+            fi
+            test "$code" = "201" -o "$code" = "204"
+          done
