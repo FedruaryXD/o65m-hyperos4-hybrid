@@ -731,8 +731,11 @@ static int32_t gps_ntp_start(const struct canopus_context_v1 *ctx, uint8_t from_
     g_gps.ntp_from_fallback = from_fallback;
 
     if (from_fallback) {
-        (void)mvg_show_island("切换阿里云 NTP 兜底", "正在请求 ntp.aliyun.com",
-                              2500u, 0x38BDF8u, -1, 0u,
+        const char *sub = g_gps.alt_gnss_present
+            ? "检测到 gnss_info0(暂未解析)"
+            : "正在请求 ntp.aliyun.com";
+        (void)mvg_show_island("未发现 sensor_gps0，已转网络对时", sub,
+                              2800u, 0x38BDF8u, -1, 0u,
                               (o65m_mvg_pill_cb_t)0, (void *)0);
     } else {
         (void)mvg_show_island("阿里云 NTP 对时中", "正在请求 ntp.aliyun.com",
@@ -750,6 +753,10 @@ static int32_t gps_sync_start(const struct canopus_context_v1 *ctx)
         return 0;
     }
     gps_close_fd();
+    {
+        int *pre_ep = canopus_fw_errno_location();
+        if (pre_ep) *pre_ep = 0;
+    }
     g_gps.fd = open_fn(GPS_SYNC_DEV_PATH, MVG_NUTTX_O_RDONLY_NONBLOCK, 0);
     {
         int errv = 0;
@@ -764,11 +771,15 @@ static int32_t gps_sync_start(const struct canopus_context_v1 *ctx)
         gps_diag_log_line("GPS_OPEN", d);
     }
     if (g_gps.fd < 0) {
-        int32_t alt_fd = open_fn(GPS_SYNC_ALT_DEV_PATH, MVG_NUTTX_O_RDONLY_NONBLOCK, 0);
+        int32_t alt_fd;
         int alt_err = 0;
-        int *aep = canopus_fw_errno_location();
+        int *aep;
         char ad[128];
         uint32_t adp;
+        aep = canopus_fw_errno_location();
+        if (aep) *aep = 0;
+        alt_fd = open_fn(GPS_SYNC_ALT_DEV_PATH, MVG_NUTTX_O_RDONLY_NONBLOCK, 0);
+        aep = canopus_fw_errno_location();
         if (aep) alt_err = *aep;
         g_gps.alt_gnss_present = (alt_fd >= 0) ? 1u : 0u;
         adp = fg_append_str(ad, 0u, (uint32_t)sizeof(ad), "path=" GPS_SYNC_ALT_DEV_PATH " fd=");
@@ -780,6 +791,10 @@ static int32_t gps_sync_start(const struct canopus_context_v1 *ctx)
             (void)canopus_fw_close(alt_fd);
         }
         g_gps.last_rc = g_gps.fd;
+        gps_diag_log_line("GPS_FALLBACK_NTP",
+                          g_gps.alt_gnss_present
+                              ? "reason=no_sensor_gps0_gnss_info0_unparsed"
+                              : "reason=no_sensor_gps0");
         /* sensor_gps0 unavailable (and gnss_info0 struct layout is not yet verified):
          * record node presence and automatically fall back to Aliyun NTP. */
         return gps_ntp_start(ctx, 1u);

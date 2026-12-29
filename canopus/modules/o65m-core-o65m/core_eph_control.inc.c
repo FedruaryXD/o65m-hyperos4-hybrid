@@ -14,15 +14,20 @@ static void eph_sync_start(uint8_t is_auto)
     g_eph.file_ticks = 0u;
     g_eph.curl_pid = -1;
 
-    if (eph_launch_current_file() == 0) {
-        g_eph.state = EPH_ST_RUNNING;
-        if (!is_auto) {
-            (void)mvg_show_island("正在更新星历", "eSIM/BtNet 直连下载 (1/3)",
-                                  2400u, 0x38BDF8u, -1, 0u,
-                                  (o65m_mvg_pill_cb_t)0, (void *)0);
+    {
+        int lrc = eph_launch_current_file();
+        if (lrc == 0) {
+            g_eph.state = EPH_ST_RUNNING;
+            if (!is_auto) {
+                (void)mvg_show_island("正在更新星历", "eSIM/BtNet 直连下载 (1/3)",
+                                      2400u, 0x38BDF8u, -1, 0u,
+                                      (o65m_mvg_pill_cb_t)0, (void *)0);
+            }
+        } else if (lrc > 0) {
+            eph_sync_finish(EPH_ST_DONE);
+        } else {
+            eph_sync_finish(EPH_ST_ERROR);
         }
-    } else {
-        eph_sync_finish(EPH_ST_ERROR);
     }
 }
 

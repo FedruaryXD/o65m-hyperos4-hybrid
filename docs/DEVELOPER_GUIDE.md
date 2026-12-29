@@ -39,6 +39,7 @@ Pages 会替换整个站点，模块版复用上一固件版的 `firmware_ota.js
 
 - `o65m_core 1.5.23` 使用两棵独立的设置树，主页面 27 个节点，诊断页 9 个节点。测试直接链接 SDK 的 UI 构建器。蜂窝视图按子对象恢复位置，忽略上一轮挂载的事件。
 - 星历更新取消后等待下载任务退出。先尝试原子替换，只有文件系统返回 EEXIST 时才将当前文件移到同目录的 `.bak`。发布失败时尝试回滚，未完成的恢复会在激活和下次发布前重试。
+- `o65m_core 1.5.24`（`version_code = 50`，无固件改动）：`core_eph_sync.inc.c` 新增 `eph_should_skip_local()`，在启动 `curl` 前校验本地 `elpo_*.arh`，若有效且 `rem_h > 24` 则跳过覆盖并写入 `EPH_SKIP_VALID`（`rem_h`、`sz`、`gh0`、`ght`）；`core_eph_control.inc.c` 将全跳过返回值视为 `EPH_ST_DONE`。`core_gps_sync.inc.c` 在探测 `/dev/uorb/sensor_gps0` 与 `/dev/uorb/gnss_info0` 的 `open_fn` 前显式清零 `*canopus_fw_errno_location()`，并新增 `GPS_FALLBACK_NTP` 日志及明确的回退灵动岛提示（未对未验证的 `gnss_info0` 结构体做读取）。
 - `music_player 1.3.4` 区分用户停止和切歌期间的解码器重置。手动停止清除定时，切歌保留定时。
 - `sleep_h4 2.2.2` 按有效睡眠分钟数加权计算每日心率和血氧。每项指标优先采用主睡眠，仅在缺少该项时使用小睡数据。周均值仍按有效天数计算。
 - `astrolink 0.1.5` 与 Canopus 机型分支同步使用 JS_NewCFunction3。实机验证应覆盖商店内激活、冷启动及新快应用上下文中的接口调用。

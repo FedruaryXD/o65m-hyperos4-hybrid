@@ -45,7 +45,8 @@ typedef int (*fn_eph_open_t)(const char *path, int oflags, int mode);
 #define EPH_BOOT_SETTLE_TICKS       180u    /* 90 s after activate before auto-check */
 #define EPH_AUTO_CHECK_INTERVAL     43200u  /* 6 h of foreground ticks */
 #define EPH_AUTO_FAIL_COOLDOWN      7200u   /* 1 h cooldown after failed auto-sync */
-#define EPH_RENEW_THRESHOLD_HOURS   24u     /* auto-renew when < 24 h remaining */
+#define EPH_RENEW_THRESHOLD_HOURS   24u     /* auto-renew & overwrite-guard when > 24 h remaining */
+#define EPH_LAUNCH_ALL_SKIPPED      1
 
 #define EPH_GPS_EPOCH_UNIX          315964800LL /* 1980-01-06 00:00:00 UTC */
 #define EPH_VALID_HOURS             72u         /* AG3335M 12 x 6h segments */
@@ -92,6 +93,7 @@ typedef struct {
     uint8_t  using_fallback;   /* 0 = primary, 1 = fallback */
     uint8_t  ok_count;
     uint8_t  fail_count;
+    uint8_t  skipped_count;
     uint8_t  cooldown_ticks;   /* inter-file drain delay */
     int      curl_pid;
     uint32_t file_ticks;
@@ -369,6 +371,42 @@ static void eph_scan_local_status(void)
 
 static void eph_diag_dump_snapshot(const char *reason);
 
+static uint8_t eph_should_skip_local(uint8_t idx, eph_val_diag_t *out_diag, uint8_t *out_rem_h)
+{
+    uint32_t cur_gh;
+    uint8_t rem = 0u;
+    const eph_target_t *t;
+
+    if (idx >= 3u) return 0u;
+    t = &s_eph_targets[idx];
+    cur_gh = eph_now_gps_hour();
+    gps_memzero(out_diag, (uint32_t)sizeof(*out_diag));
+    if (!eph_validate_file_ex(t->dst_path, t->is_gr, cur_gh, &rem, out_diag)) {
+        return 0u;
+    }
+    if (out_rem_h) *out_rem_h = rem;
+    /* Keep valid, non-expiring stock ELPO files intact so upstream data with
+     * fewer satellites or differing masks cannot overwrite a fuller local set. */
+    if (rem > EPH_RENEW_THRESHOLD_HOURS) {
+        char d[192];
+        uint32_t dp = fg_append_str(d, 0u, (uint32_t)sizeof(d), "idx=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)idx);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " slug=");
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), t->api_slug);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " rem_h=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)rem);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " sz=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), out_diag->fsz);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " gh0=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), out_diag->gh0);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " ght=");
+        (void)fg_append_u32(d, dp, (uint32_t)sizeof(d), out_diag->gh_tail);
+        gps_diag_log_line("EPH_SKIP_VALID", d);
+        return 1u;
+    }
+    return 0u;
+}
+
 static int eph_launch_current_file(void)
 {
     char *argv_curl[16];
@@ -376,7 +414,21 @@ static int eph_launch_current_file(void)
     int pid;
     const char *base = g_eph.using_fallback ? EPH_FALLBACK_BASE_URL : EPH_PRIMARY_BASE_URL;
 
-    if (g_eph.cur_idx >= 3u) return -1;
+    while (g_eph.cur_idx < 3u) {
+        eph_val_diag_t vd;
+        uint8_t rem = 0u;
+        if (eph_should_skip_local(g_eph.cur_idx, &vd, &rem)) {
+            g_eph.skipped_count++;
+            g_eph.cur_idx++;
+            g_eph.using_fallback = 0u;
+            continue;
+        }
+        break;
+    }
+    if (g_eph.cur_idx >= 3u) {
+        g_eph.curl_pid = -1;
+        return EPH_LAUNCH_ALL_SKIPPED;
+    }
 
     (void)canopus_fw_mkdir("/data/user", 0755u);
     (void)canopus_fw_mkdir(EPH_DIR_PATH, 0755u);
@@ -443,6 +495,8 @@ static void eph_sync_finish(uint8_t final_state)
         dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.ok_count);
         dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " fail=");
         dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.fail_count);
+        dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " skip=");
+        dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.skipped_count);
         dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " mask=");
         dp = fg_append_u32(d, dp, (uint32_t)sizeof(d), (uint32_t)g_eph.local_valid_mask);
         dp = fg_append_str(d, dp, (uint32_t)sizeof(d), " rem_h=");
@@ -467,6 +521,16 @@ static void eph_sync_finish(uint8_t final_state)
                                   2400u, 0x34D399u, -1, 0u,
                                   (o65m_mvg_pill_cb_t)0, (void *)0);
         }
+    } else if (final_state == EPH_ST_DONE && g_eph.skipped_count > 0u && g_eph.fail_count == 0u) {
+        g_eph.fail_cooldown_ticks = 0u;
+        if (!g_eph.is_auto_run) {
+            char sub[48];
+            uint32_t p = fg_append_str(sub, 0u, (uint32_t)sizeof(sub), "已跳过覆盖 · 本地余 ");
+            p = fg_append_u32(sub, p, (uint32_t)sizeof(sub), (uint32_t)g_eph.local_min_rem_h);
+            (void)fg_append_str(sub, p, (uint32_t)sizeof(sub), "h");
+            (void)mvg_show_island("本地星历仍有效", sub, 2600u, 0x34D399u, -1, 0u,
+                                  (o65m_mvg_pill_cb_t)0, (void *)0);
+        }
     } else if (final_state == EPH_ST_ERROR) {
         g_eph.fail_cooldown_ticks = EPH_AUTO_FAIL_COOLDOWN;
         if (!g_eph.is_auto_run) {
@@ -475,6 +539,7 @@ static void eph_sync_finish(uint8_t final_state)
                                   (o65m_mvg_pill_cb_t)0, (void *)0);
         }
     }
+    g_eph.skipped_count = 0u;
     g_eph.is_auto_run = 0u;
 }
 
@@ -539,6 +604,7 @@ static void eph_sync_subsys_activate(const struct canopus_context_v1 *ctx)
     g_eph.using_fallback = 0u;
     g_eph.ok_count = 0u;
     g_eph.fail_count = 0u;
+    g_eph.skipped_count = 0u;
     g_eph.cooldown_ticks = 0u;
     g_eph.curl_pid = -1;
     g_eph.file_ticks = 0u;
@@ -571,12 +637,21 @@ static void eph_sync_subsys_tick(const struct canopus_context_v1 *ctx)
                 if (g_eph.state == EPH_ST_CANCEL) {
                     eph_sync_finish(EPH_ST_IDLE);
                 } else if (g_eph.cur_idx >= 3u) {
-                    eph_sync_finish((g_eph.ok_count > 0u) ? EPH_ST_DONE : EPH_ST_ERROR);
-                } else if (eph_launch_current_file() != 0) {
-                    g_eph.fail_count++;
-                    g_eph.cur_idx++;
-                    g_eph.using_fallback = 0u;
-                    g_eph.cooldown_ticks = 1u;
+                    eph_sync_finish((g_eph.ok_count > 0u ||
+                                     (g_eph.skipped_count > 0u && g_eph.fail_count == 0u))
+                                        ? EPH_ST_DONE : EPH_ST_ERROR);
+                } else {
+                    int lrc = eph_launch_current_file();
+                    if (lrc > 0) {
+                        eph_sync_finish((g_eph.ok_count > 0u ||
+                                         (g_eph.skipped_count > 0u && g_eph.fail_count == 0u))
+                                            ? EPH_ST_DONE : EPH_ST_ERROR);
+                    } else if (lrc < 0) {
+                        g_eph.fail_count++;
+                        g_eph.cur_idx++;
+                        g_eph.using_fallback = 0u;
+                        g_eph.cooldown_ticks = 1u;
+                    }
                 }
             }
             return;
