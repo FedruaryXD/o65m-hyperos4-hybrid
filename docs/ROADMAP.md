@@ -11,6 +11,7 @@
 | 定位与导航 | GNSS 全套修复（GPS 零值过滤 + 海拔 + EPO） | 已发布 | 实机窗边 14 秒定位成功，修复快应用 `system.geolocation` 静止/无 GST 时丢帧与海拔锁死 |
 | 防变砖与崩溃隔离 | 两级安全模式 + 单模块崩溃面包屑隔离 (`-28`) | 已发布 | +30s 错峰启动、`/data/canopus/load.<id>.dirty` 单模块崩溃隔离（`CANOPUS_SUP_ERR_LOAD_CRASH = -28`），453 项宿主 Supervisor 单测通过，Store 支持可视化隔离提示与恢复；MPU 深睡重载审计完成（`analysis/O65M-MPU-DEEPSLEEP-AUDIT.md`） |
 | 蜂窝与模糊结构诊断一键上报 | `rec_export v1.7.5`（无固件改动） | 已实现 | 在「录音和日志上传」中接入 `/data/honeycomb_diag` 与 `/tmp/fg_diag.txt`，自动映射为 `log_canopus_honeycomb_diag.log` / `log_canopus_fg_diag.log` 随反馈上传 |
+| 本地星历保护 | `o65m_core v1.5.27` | 分支测试 | 停用第三方写入，保留原件与旧备份，支持只读检查和本地留样。私有轨道实验与正式下发隔离。 |
 | 星历防降级全量校验与 GPS 回退分类（Codex 审查） | `o65m_core v1.5.26`（无固件改动） | 已实现 | 12 段连续性与每条 72B XOR 校验、拒绝未来星历与降级覆盖、支持 28→32 星升级恢复、4 类汇总与 3 类 GPS 回退提示 |
 | 超级岛通透刷新与液态玻璃开关子菜单（反馈 #32） | `o65m_core v1.5.25`（无固件改动） | 已实现 | 超级岛改 `~75%/25%` 通透配比并按活跃屏从干净模糊缓冲安全刷新；新增「液态玻璃开关」独立子菜单（8 节点）管控 6 项 `/data/*` 开关 |
 | 星历防覆盖与 GPS 回退提示优化（反馈 #31） | `o65m_core v1.5.24`（无固件改动） | 已实现 | 星历更新前校验本地有效性（`rem_h > 24` 跳过并记 `EPH_SKIP_VALID`）；GPS 探测前清零 `errno` 并明确提示转用 NTP 原因 |
