@@ -143,6 +143,19 @@
 #ifndef FW_SCREEN_GET_BRIGHTNESS
 #define FW_SCREEN_GET_BRIGHTNESS       0x60f0b38du /* Pure RAM read *(int32_t *)(0x61bd5d08+0xc4), 31..255 */
 #endif
+/* Stock Display page, 3.110.078. See analysis/BRIGHTNESS_ISLAND_23_AUDIT.md. */
+#ifndef FW_SCREEN_SET_BRIGHTNESS
+#define FW_SCREEN_SET_BRIGHTNESS       0x60f0b335u
+#endif
+#ifndef FW_SCREEN_GET_AUTO_BRIGHTNESS
+#define FW_SCREEN_GET_AUTO_BRIGHTNESS  0x60f0b30du
+#endif
+#ifndef FW_SCREEN_SET_AUTO_BRIGHTNESS
+#define FW_SCREEN_SET_AUTO_BRIGHTNESS  0x60f0b2c1u
+#endif
+#ifndef FW_SCREEN_CURRENT_BRIGHTNESS
+#define FW_SCREEN_CURRENT_BRIGHTNESS   0x60f08bb1u
+#endif
 #ifndef FW_MEDIA_GET_VOLUME
 #define FW_MEDIA_GET_VOLUME            0x609f9b15u /* Pure RAM read *(uint8_t *)(0x61b89da0+0x380) */
 #endif
@@ -163,6 +176,8 @@
 #define MVG_STYLE_WIDTH                1u
 #define MVG_STYLE_CLIP_CORNER          13u
 #define MVG_EVENT_PRESSED              1u
+#define MVG_EVENT_PRESSING             2u
+#define MVG_EVENT_PRESS_LOST           3u
 #define MVG_EVENT_RELEASED             8u
 #define MVG_EVENT_GESTURE              13u
 #define MVG_DIR_TOP                    4u
@@ -195,6 +210,9 @@ typedef void    (*fn_lv_indev_get_point_t)(const void *, int32_t *);
 typedef uint32_t (*fn_lv_indev_get_gesture_dir_t)(const void *);
 typedef int     (*fn_open_page_t)(void *);
 typedef int32_t (*fn_screen_get_brightness_t)(void);
+typedef void    (*fn_screen_set_brightness_t)(int32_t);
+typedef uint8_t (*fn_screen_get_auto_t)(void);
+typedef void    (*fn_screen_set_auto_t)(uint8_t);
 typedef uint32_t (*fn_media_get_volume_t)(void);
 typedef int (*fn_mvg_media_graph_cmd_t)(const char *target, const char *cmd,
                                         const char *arg, char *res, int res_len);
@@ -215,6 +233,7 @@ typedef void    (*fn_sys_state_get_t)(uint8_t *, uint32_t);
 #define MVG_FLAG_HIDDEN                1u
 #define MVG_FLAG_CLICKABLE             (1u << 1)
 #define MVG_FLAG_SCROLLABLE            (1u << 4)
+#define MVG_FLAG_PRESS_LOCK            (1u << 13)
 #define MVG_EVENT_CLICKED              7u
 #define MVG_STYLE_RADIUS               12u
 #define MVG_STYLE_BG_COLOR             28u
@@ -407,6 +426,14 @@ typedef struct {
     char                             media_last_artist[64];
 
     /* HyperIsland 2.0 System Status Pop-up (Mute / Volume / Brightness) */
+    struct {
+        void *thumb;
+        int32_t level;
+        int32_t automatic;
+        uint32_t last_write_ms;
+        uint8_t active;
+        uint8_t touch;
+    } brightness;
     uint8_t                          status_island_enabled;
     uint8_t                          status_island_inited;
     uint8_t                          status_last_mute;
@@ -878,13 +905,14 @@ static void mvg_island_stop_timer(void)
     }
 }
 
-static void mvg_close_pill(void)
+static void mvg_release_pill(int delete_root)
 {
     mvg_island_stop_timer();
     if (g_mvg.pill_root) {
         g_mvg.pill_last_close_ms = mvg_now_ms();
-        CALL_FW(fn_lv_obj_delete_t, FW_LV_OBJ_DELETE)(g_mvg.pill_root);
-        g_mvg.pill_root        = (void *)0;
+        void *root = g_mvg.pill_root;
+        g_mvg.pill_root = (void *)0;
+        if (delete_root) CALL_FW(fn_lv_obj_delete_t, FW_LV_OBJ_DELETE)(root);
         g_mvg.pill_box         = (void *)0;
         g_mvg.pill_inner       = (void *)0;
         g_mvg.pill_blur_img    = (void *)0;
@@ -932,6 +960,7 @@ static void mvg_close_pill(void)
     g_mvg.pill_media_vol_pct     = 0u;
     g_mvg.pill_vol_buf[0]        = '\0';
     g_mvg.pill_compact_buf[0]    = '\0';
+    mvg_zero(&g_mvg.brightness, sizeof(g_mvg.brightness));
     g_mvg.pill_is_status_toast   = 0u;
     g_mvg.pill_touch_active      = 0u;
     g_mvg.pill_swipe_consumed    = 0u;
@@ -943,6 +972,18 @@ static void mvg_close_pill(void)
     g_mvg.pill_last_prog     = -2;
     g_mvg.pill_last_exp      = -1;
     g_mvg.pill_last_show_prog = -1;
+}
+
+static void mvg_close_pill(void)
+{
+    mvg_release_pill(1);
+}
+
+static void mvg_brightness_on_delete(void *event)
+{
+    (void)event;
+    /* The top layer may be cleared independently of a module dismissal. */
+    if (g_mvg.pill_root && g_mvg.brightness.active) mvg_release_pill(0);
 }
 
 static void mvg_pill_tick(void *timer);
@@ -965,6 +1006,11 @@ static void mvg_render_pill_blur_rounded(uint8_t *dst, uint32_t dst_stride,
                                          const uint8_t *src_108x128,
                                          int32_t inner_x, int32_t inner_y,
                                          uint32_t bw, uint32_t bh, uint32_t ir);
+
+static int mvg_brightness_visible(int32_t w, int32_t h)
+{
+    return w >= 320 && h >= 110;
+}
 
 static void mvg_island_apply_layout(int32_t w, int32_t h, int32_t y)
 {
@@ -1044,6 +1090,15 @@ static void mvg_island_apply_layout(int32_t w, int32_t h, int32_t y)
             CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(g_mvg.pill_glint, gw, 2);
             CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(g_mvg.pill_glint, MVG_ALIGN_TOP_MID, 0, 2);
         }
+    }
+
+    if (g_mvg.brightness.active) {
+        /* Controls are fixed relative to the centre of the animated inner box. */
+        int visible = mvg_brightness_visible(w, h);
+        mvg_obj_set_visible(g_mvg.pill_label, visible);
+        mvg_obj_set_visible(g_mvg.pill_btn_pri, visible);
+        mvg_obj_set_visible(g_mvg.pill_prog_bg, visible);
+        return;
     }
 
     if (expanded) {
@@ -1175,7 +1230,7 @@ static void mvg_island_set_state(uint32_t next_state)
         g_mvg.pill_closing = 0u;
         mvg_render_compact_label();
     } else if (next_state == MVG_ISLAND_BANNER) {
-        tw = 336.0f; th = 70.0f; ty = 16.0f;
+        tw = 336.0f; th = g_mvg.brightness.active ? 118.0f : 70.0f; ty = 16.0f;
         g_mvg.pill_closing = 0u;
         if (g_mvg.pill_label) {
             CALL_FW(fn_lv_label_set_text_t, FW_LV_LABEL_SET_TEXT)(g_mvg.pill_label, g_mvg.pill_title_buf);
@@ -1194,6 +1249,11 @@ static void mvg_island_set_state(uint32_t next_state)
     } else {
         tw = 104.0f; th = 32.0f; ty = -54.0f;
         g_mvg.pill_closing = 1u;
+        if (g_mvg.brightness.active) {
+            g_mvg.brightness.touch = 0u;
+            CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(g_mvg.pill_inner, MVG_FLAG_CLICKABLE);
+            CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(g_mvg.pill_box, MVG_FLAG_CLICKABLE);
+        }
     }
     o65m_spring_retarget(&g_mvg.pill_sp_w, tw);
     o65m_spring_retarget(&g_mvg.pill_sp_h, th);
@@ -1208,7 +1268,8 @@ static void mvg_pill_tick(void *timer)
     int aw, ah, ay;
 
     (void)timer;
-    if (!g_mvg.pill_box) {
+    if (!g_mvg.pill_box || (g_mvg.brightness.active &&
+        (!g_mvg.status_island_enabled || !g_mvg.screen_on || g_core.sleeping))) {
         mvg_close_pill();
         return;
     }
@@ -1251,7 +1312,7 @@ static void mvg_pill_tick(void *timer)
 
 static void *mvg_lv_indev_active(void)
 {
-    return *(void **)((uint8_t *)(uintptr_t)0x61b8d9b8u + 0x50u);
+    return *(void **)((uint8_t *)(uintptr_t)FW_LV_GLOBAL_PTR + 0x50u);
 }
 
 static void mvg_launch_system_music_app(void)
@@ -1289,6 +1350,147 @@ static void mvg_island_handle_swipe(uint32_t dir)
     }
 }
 
+/* One press-locked input surface. Coordinates are relative to the top centre
+ * of the inner box, including while the opening spring is still moving. */
+enum {
+    BR_TRACK_W = 296, BR_TRACK_H = 32, BR_TRACK_Y = 68,
+    BR_TRAVEL = BR_TRACK_W - BR_TRACK_H,
+    BR_AUTO_X = -12, BR_AUTO_Y = 10, BR_AUTO_W = 160, BR_AUTO_H = 46,
+    BR_MIN = 31, BR_MAX = 255, BR_RANGE = BR_MAX - BR_MIN,
+    BR_TIMEOUT_MS = 4000, BR_WRITE_MS = 80,
+    BR_NONE = 0, BR_SLIDER, BR_AUTO, BR_BODY
+};
+
+static uint8_t mvg_brightness_hit(int32_t x, int32_t y)
+{
+    if (x >= -BR_TRACK_W / 2 && x <= BR_TRACK_W / 2 &&
+        y >= BR_TRACK_Y - 10 && y < BR_TRACK_Y + BR_TRACK_H + 10) return BR_SLIDER;
+    if (x >= BR_AUTO_X && x < BR_AUTO_X + BR_AUTO_W &&
+        y >= BR_AUTO_Y && y < BR_AUTO_Y + BR_AUTO_H) return BR_AUTO;
+    return BR_BODY;
+}
+
+static int32_t mvg_brightness_level(int32_t x)
+{
+    if (x <= -BR_TRAVEL / 2) return BR_MIN;
+    if (x >= BR_TRAVEL / 2) return BR_MAX;
+    return BR_MIN + ((x + BR_TRAVEL / 2) * BR_RANGE + BR_TRAVEL / 2) / BR_TRAVEL;
+}
+
+static int32_t mvg_brightness_percent(int32_t level)
+{
+    if (level <= BR_MIN) return 0;
+    if (level >= BR_MAX) return 100;
+    return ((level - BR_MIN) * 100 + BR_RANGE / 2) / BR_RANGE;
+}
+
+static int32_t mvg_brightness_auto(void)
+{
+    fn_screen_get_auto_t get = CALL_FW(fn_screen_get_auto_t, FW_SCREEN_GET_AUTO_BRIGHTNESS);
+    int32_t mode = get ? get() : -1;
+    return mode == 0 || mode == 1 ? mode : -1;
+}
+
+static int32_t mvg_brightness_current(int32_t saved)
+{
+    fn_screen_get_brightness_t get = CALL_FW(fn_screen_get_brightness_t, FW_SCREEN_CURRENT_BRIGHTNESS);
+    int32_t current = get ? get() : 0;
+    return current >= BR_MIN && current <= BR_MAX ? current : saved;
+}
+
+static void mvg_brightness_render(int32_t level, int32_t automatic)
+{
+    if (automatic != g_mvg.brightness.automatic) {
+        g_mvg.brightness.automatic = automatic;
+        CALL_FW(fn_lv_label_set_text_t, FW_LV_LABEL_SET_TEXT)(g_mvg.pill_btn_pri_lbl,
+            automatic < 0 ? "自动亮度 --" : (automatic ? "自动亮度 开" : "自动亮度 关"));
+        CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+            g_mvg.pill_btn_pri, MVG_STYLE_BG_COLOR, automatic == 1 ? 0x087854u : 0x303947u, 0u);
+    }
+    if (level == g_mvg.brightness.level || level < BR_MIN || level > BR_MAX) return;
+    g_mvg.brightness.level = level;
+    int32_t offset = ((level - BR_MIN) * BR_TRAVEL + BR_RANGE / 2) / BR_RANGE;
+    int32_t pct = mvg_brightness_percent(level);
+    CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(g_mvg.pill_prog_fill,
+        offset + BR_TRACK_H / 2, BR_TRACK_H);
+    CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(g_mvg.brightness.thumb, MVG_ALIGN_LEFT_MID, offset + 4, 0);
+    if (pct != g_mvg.pill_progress) {
+        char text[20];
+        uint32_t pos = mvg_append_str(text, 0u, sizeof(text), "亮度 ");
+        pos = mvg_append_u32(text, pos, sizeof(text), (uint32_t)pct);
+        (void)mvg_append_str(text, pos, sizeof(text), "%");
+        CALL_FW(fn_lv_label_set_text_t, FW_LV_LABEL_SET_TEXT)(g_mvg.pill_label, text);
+        g_mvg.pill_progress = pct;
+    }
+}
+
+static void mvg_brightness_sync(int32_t saved)
+{
+    int32_t automatic = mvg_brightness_auto();
+    g_mvg.status_last_bright = saved;
+    mvg_brightness_render(automatic == 1 ? mvg_brightness_current(saved) : saved, automatic);
+}
+
+/* Stock setters return void and update the saved values synchronously.
+ * Read them back so a missing or ignored setter cannot leave a fake value. */
+static void mvg_brightness_write(int32_t requested, int toggle)
+{
+    fn_screen_set_brightness_t set = CALL_FW(fn_screen_set_brightness_t, FW_SCREEN_SET_BRIGHTNESS);
+    fn_screen_set_auto_t set_auto = CALL_FW(fn_screen_set_auto_t, FW_SCREEN_SET_AUTO_BRIGHTNESS);
+    int32_t mode = mvg_brightness_auto();
+    int32_t saved = CALL_FW(fn_screen_get_brightness_t, FW_SCREEN_GET_BRIGHTNESS)();
+    if (toggle && mode == 0) {
+        if (set_auto) set_auto(1u);
+    } else if (mode >= 0 && (toggle || set)) {
+        if (mode && set_auto) {
+            if (toggle) requested = mvg_brightness_current(saved);
+            set_auto(0u);
+            mode = mvg_brightness_auto();
+        }
+        if (set && !mode && requested != saved && requested >= BR_MIN && requested <= BR_MAX)
+            set(requested);
+    }
+    mvg_brightness_sync(CALL_FW(fn_screen_get_brightness_t, FW_SCREEN_GET_BRIGHTNESS)());
+}
+
+static void mvg_brightness_touch(uint32_t code, int32_t x, int32_t y)
+{
+    if (!g_mvg.brightness.active || g_mvg.pill_closing || !g_mvg.screen_on ||
+        g_core.sleeping || !g_mvg.status_island_enabled) return;
+    if (code == MVG_EVENT_PRESS_LOST) {
+        g_mvg.brightness.touch = BR_NONE;
+        mvg_brightness_sync(CALL_FW(fn_screen_get_brightness_t, FW_SCREEN_GET_BRIGHTNESS)());
+        return;
+    }
+    if (code == MVG_EVENT_PRESSED) {
+        if (!mvg_brightness_visible(g_mvg.pill_last_w, g_mvg.pill_last_h)) return;
+        g_mvg.brightness.touch = mvg_brightness_hit(x, y);
+        g_mvg.pill_touch_y = y;
+    }
+    uint8_t touch = g_mvg.brightness.touch;
+    if (!touch) return;
+    g_mvg.pill_remaining_ms = BR_TIMEOUT_MS;
+    if (code == MVG_EVENT_RELEASED) g_mvg.brightness.touch = BR_NONE;
+    if (touch == BR_SLIDER) {
+        uint32_t now = mvg_now_ms();
+        int32_t level = mvg_brightness_level(x);
+        /* Preview every move, coalesce persistent writes, always flush release. */
+        if (code != MVG_EVENT_PRESSING || now - g_mvg.brightness.last_write_ms >= BR_WRITE_MS) {
+            g_mvg.brightness.last_write_ms = now;
+            mvg_brightness_write(level, 0);
+        } else if (g_mvg.brightness.automatic == 0 && (uintptr_t)FW_SCREEN_SET_BRIGHTNESS != 0u) {
+            mvg_brightness_render(level, 0);
+        }
+    } else if (code == MVG_EVENT_RELEASED) {
+        if (y <= g_mvg.pill_touch_y - 24)
+            mvg_island_set_state(MVG_ISLAND_HIDDEN);
+        else if (touch == BR_AUTO && mvg_brightness_hit(x, y) == BR_AUTO)
+            mvg_brightness_write(0, 1);
+    } else if (touch == BR_AUTO && mvg_brightness_hit(x, y) != BR_AUTO) {
+        g_mvg.brightness.touch = BR_BODY;
+    }
+}
+
 static void mvg_island_on_body_touch(void *lv_event)
 {
     uint32_t code;
@@ -1298,6 +1500,20 @@ static void mvg_island_on_body_touch(void *lv_event)
     if (!g_mvg.pill_box || !lv_event) return;
     code = CALL_FW(fn_lv_event_get_code_t, FW_LV_EVENT_GET_CODE)(lv_event);
     indev = mvg_lv_indev_active();
+    if (g_mvg.brightness.active) {
+        if (code == MVG_EVENT_GESTURE) return;
+        if (code == MVG_EVENT_PRESS_LOST || !fg_ptr_valid(indev)) {
+            mvg_brightness_touch(MVG_EVENT_PRESS_LOST, 0, 0);
+            return;
+        }
+        CALL_FW(fn_lv_indev_get_point_t, FW_LV_INDEV_GET_POINT)(indev, pt);
+        if (pt[0] < 0 || pt[1] < 0) {
+            mvg_brightness_touch(MVG_EVENT_PRESS_LOST, 0, 0);
+            return;
+        }
+        mvg_brightness_touch(code, pt[0] - MVG_SCREEN_W / 2, pt[1] - g_mvg.pill_last_y - 1);
+        return;
+    }
     if (!indev) return;
 
     if (code == MVG_EVENT_PRESSED) {
@@ -1332,6 +1548,7 @@ static void mvg_island_on_body_click(void *lv_event)
 {
     (void)lv_event;
     if (!g_mvg.pill_box) return;
+    if (g_mvg.brightness.active) return;
     if (g_mvg.pill_swipe_consumed) {
         g_mvg.pill_swipe_consumed = 0u;
         return;
@@ -1516,7 +1733,7 @@ static void mvg_island_set_progress(int32_t progress_pct)
 
 static void mvg_island_on_primary_click(void *lv_event)
 {
-    if (g_mvg.pill_is_media_mode || !g_mvg.pill_box || g_mvg.pill_closing) return;
+    if (g_mvg.pill_is_media_mode || !g_mvg.pill_box || g_mvg.pill_closing || g_mvg.brightness.active) return;
     o65m_mvg_pill_cb_t cb = g_mvg.pill_cb;
     void *ud = g_mvg.pill_cb_ud;
     uint32_t pid = g_mvg.pill_active_id;
@@ -1771,7 +1988,7 @@ static int32_t mvg_show_island_ex(const char *banner_text, const char *expanded_
 
     /* 1. Outer 1px luminous semantic rim */
     box = CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(top, (const void *)0);
-    if (!box) return -2;
+    if (!box) { mvg_close_pill(); return -2; }
     g_mvg.pill_root = box;
     g_mvg.pill_box  = box;
     CALL_FW(fn_lv_obj_remove_style_all_t, FW_LV_OBJ_REMOVE_STYLE_ALL)(box);
@@ -2461,6 +2678,59 @@ static int32_t mvg_show_or_update_qa_media_island(const char *song_title, const 
                                     accent_rgb, 0u, 1u, cb, user_data);
 }
 
+static void mvg_show_brightness(int32_t saved)
+{
+    if (mvg_show_island("亮度", "", BR_TIMEOUT_MS, 0xFBBF24u, -1, 0u, 0, 0) <= 0) return;
+    void *inner = g_mvg.pill_inner;
+    void *track = g_mvg.pill_prog_bg;
+    void *fill = g_mvg.pill_prog_fill;
+    void *button = g_mvg.pill_btn_pri;
+    if (!track || !fill || !button || !g_mvg.pill_btn_pri_lbl) goto fail;
+    void *thumb = CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(track, 0);
+    if (!thumb) goto fail;
+    g_mvg.brightness.thumb = thumb;
+    g_mvg.brightness.active = 1u;
+    g_mvg.brightness.automatic = -2;
+    g_mvg.pill_is_status_toast = 1u;
+    if (!CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
+            g_mvg.pill_root, mvg_brightness_on_delete, FG_EVENT_DELETE, 0) ||
+        !CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
+            inner, mvg_island_on_body_touch, MVG_EVENT_PRESSING, 0) ||
+        !CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
+            inner, mvg_island_on_body_touch, MVG_EVENT_PRESS_LOST, 0)) goto fail;
+
+    /* Only the inner box receives touches, including moves outside the track. */
+    CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(g_mvg.pill_box, MVG_FLAG_CLICKABLE);
+    CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_ADD_FLAG)(inner, MVG_FLAG_PRESS_LOCK);
+    mvg_obj_set_visible(g_mvg.pill_badge, 0);
+    mvg_obj_set_visible(g_mvg.pill_label, 0);
+    CALL_FW(fn_lv_obj_remove_style_all_t, FW_LV_OBJ_REMOVE_STYLE_ALL)(thumb);
+    void *decor[] = {track, fill, thumb, button, g_mvg.pill_label, g_mvg.pill_btn_pri_lbl};
+    for (uint32_t i = 0; i < sizeof(decor) / sizeof(decor[0]); ++i)
+        CALL_FW(fn_lv_obj_flag_t, FW_LV_OBJ_CLEAR_FLAG)(decor[i], MVG_FLAG_CLICKABLE | MVG_FLAG_SCROLLABLE);
+
+    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+        g_mvg.pill_label, MVG_STYLE_WIDTH, 130u, 0u);
+    CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(g_mvg.pill_label, MVG_ALIGN_TOP_LEFT, 22, 17);
+    CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(button, BR_AUTO_W, BR_AUTO_H);
+    CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(button, MVG_ALIGN_TOP_MID, BR_AUTO_X + BR_AUTO_W / 2, BR_AUTO_Y);
+    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(button, MVG_STYLE_BG_OPA, 255u, 0u);
+    CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(track, BR_TRACK_W, BR_TRACK_H);
+    CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(track, MVG_ALIGN_TOP_MID, 0, BR_TRACK_Y);
+    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(track, MVG_STYLE_RADIUS, BR_TRACK_H / 2, 0u);
+    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(track, MVG_STYLE_BG_OPA, 72u, 0u);
+    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(fill, MVG_STYLE_RADIUS, BR_TRACK_H / 2, 0u);
+    CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(thumb, 24, 24);
+    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(thumb, MVG_STYLE_RADIUS, 12u, 0u);
+    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(thumb, MVG_STYLE_BG_COLOR, 0xFFFFFFu, 0u);
+    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(thumb, MVG_STYLE_BG_OPA, 255u, 0u);
+    mvg_island_set_state(MVG_ISLAND_BANNER);
+    mvg_brightness_sync(saved);
+    return;
+fail:
+    mvg_close_pill();
+}
+
 static void mvg_poll_system_status_island(void)
 {
     int32_t bright;
@@ -2486,6 +2756,16 @@ static void mvg_poll_system_status_island(void)
         return;
     }
 
+    /* Update the existing controls in place. Never recreate the touch target
+     * under a finger or let an automatic adjustment prolong the banner. */
+    if (g_mvg.brightness.active) {
+        if (!g_mvg.pill_closing && !g_mvg.brightness.touch) {
+            if (bright != g_mvg.status_last_bright) g_mvg.pill_remaining_ms = BR_TIMEOUT_MS;
+            mvg_brightness_sync(bright);
+        }
+        return;
+    }
+
     /* Do not interrupt an Expanded Card the user is actively reading */
     if (g_mvg.pill_state == MVG_ISLAND_EXPANDED && !g_mvg.pill_is_status_toast) {
         g_mvg.status_last_bright = bright;
@@ -2505,24 +2785,12 @@ static void mvg_poll_system_status_island(void)
         return;
     }
 
-    if (bright >= 31 && bright <= 255) {
+    if (bright >= BR_MIN && bright <= BR_MAX) {
         int32_t diff = bright - g_mvg.status_last_bright;
         if (diff < 0) diff = -diff;
         if (diff >= 6) {
-            static char br_txt[32];
-            int32_t pct = ((bright - 31) * 100) / (255 - 31);
-            uint32_t pos;
-            if (pct < 0) pct = 0;
-            if (pct > 100) pct = 100;
             g_mvg.status_last_bright = bright;
-            pos = mvg_append_str(br_txt, 0u, sizeof(br_txt), "屏幕亮度 ");
-            pos = mvg_append_u32(br_txt, pos, sizeof(br_txt), (uint32_t)pct);
-            (void)mvg_append_str(br_txt, pos, sizeof(br_txt), "%");
-            if (mvg_show_island(br_txt, "HyperOS 超级岛 · 亮度调节",
-                                2000u, 0xFBBF24u, pct, 0u,
-                                (o65m_mvg_pill_cb_t)0, (void *)0) > 0) {
-                g_mvg.pill_is_status_toast = 1u;
-            }
+            mvg_show_brightness(bright);
             return;
         }
     }

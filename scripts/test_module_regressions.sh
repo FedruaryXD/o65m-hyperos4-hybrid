@@ -18,6 +18,8 @@ check() {
 check core_settings -DCANOPUS_HOST=1 -I"$sdk/sdk/c" "$sdk/runtime/ui/canopus_ui.c"
 check core_power -DCANOPUS_HOST=1 -I"$sdk/sdk/c" \
     -I"$sdk/targets/redmi-watch-5-esim-3.110.078/generated" -lm
+check brightness_island -DCANOPUS_HOST=1 -I"$sdk/sdk/c" \
+    -I"$sdk/targets/redmi-watch-5-esim-3.110.078/generated" -lm
 check notify_native
 check core_ephemeris
 check honeycomb_layout -DO65M_HC_HOST_TEST -lm
