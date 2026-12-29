@@ -221,3 +221,69 @@ class ELPO(unittest.TestCase):
         cmp_res = elpo.audit_against_fit(container, fit_data)
         self.assertEqual(cmp_res["matched_svs"], 1)
         self.assertLess(cmp_res["max_m"], 0.05)
+
+    def test_encode_kepler_roundtrip_all_constellations(self):
+        from . import elpo_encode
+        cases = [
+            ("gps", 2, 5153.65, 0.0061, 0.96, 2.367e-4, 6.36e-12),
+            ("gps", 65, 5050.52, 0.0012, 1.13, -6.35e-6, -2.27e-13),
+            ("gal", 102, 5440.61, 0.00028, 0.97, 9.2296e-5, 2.487e-12),
+            ("bds", 206, 6493.15, 0.0029, 0.96, 3.255e-4, 1.79e-12),
+        ]
+        for kind, svid, sqa, ecc, inc, af0, af1 in cases:
+            ep = {
+                "svid": svid, "gps_hour": 411816, "healthy": True,
+                "toe_s": 172800, "toc_s": 172800,
+                "sqrt_a": sqa, "e": ecc, "i0": inc, "om0": 1.1, "w": -0.7, "m0": 0.45,
+                "dn": 4.2e-9, "idot": -2.1e-10, "omdot": -8.1e-9,
+                "cuc": 1.4e-6, "cus": -2.3e-6, "crc": 245.5, "crs": -31.25,
+                "cic": 3.5e-8, "cis": -4.1e-8, "af0": af0, "af1": af1,
+            }
+            words = elpo.encode_kepler(kind, ep, seg_idx=3)
+            dec = elpo.decode_kepler(kind, words)
+            self.assertTrue(dec["healthy"])
+            self.assertEqual(dec["svid"], svid)
+            self.assertEqual(dec["toe_s"], 172800)
+            self.assertAlmostEqual(dec["af0"], af0, delta=5e-9)
+            self.assertAlmostEqual(dec["af1"], af1, delta=5e-13)
+            p_orig = elpo.eval_kepler_ecef(ep, 7200.0, kind)
+            p_dec = elpo.eval_kepler_ecef(dec, 7200.0, kind)
+            self.assertLess(math.dist(p_orig, p_dec), 0.1)
+            # GLONASS FDMA channel nibble check (R01 -> k=+1 -> nibble 9).
+            if kind == "gps" and svid == 65:
+                self.assertEqual((words[16] >> 12) & 0xF, 9)
+            # Unhealthy record roundtrip.
+            bad = elpo.encode_kepler(kind, {"svid": svid, "gps_hour": 411816, "healthy": False}, seg_idx=3)
+            self.assertFalse(elpo.decode_kepler(kind, bad)["healthy"])
+
+        # Synthetic SP3 -> fit_kepler_6h -> build_container_from_sp3 end-to-end (GPS + GAL + BDS).
+        first_hour = 411816
+        t0 = first_hour * 3600.0
+        sp3_synth = {}
+        for kind, key, svid, sqa, ecc, inc in [
+            ("gps", "G02", 2, 5153.65, 0.0061, 0.96),
+            ("gps", "R01", 65, 5050.52, 0.0012, 1.13),
+            ("gal", "E02", 102, 5440.61, 0.00028, 0.97),
+            ("bds", "C06", 206, 6493.15, 0.0029, 0.96),
+        ]:
+            ref_ep = {
+                "sqrt_a": sqa, "e": ecc, "i0": inc, "om0": 1.1, "w": -0.7, "m0": 0.45,
+                "dn": 4.2e-9, "idot": -2.1e-10, "omdot": -8.1e-9,
+                "cuc": 1.4e-6, "cus": -2.3e-6, "crc": 245.5, "crs": -31.25,
+                "cic": 3.5e-8, "cis": -4.1e-8, "toe_s": (first_hour * 3600) % 604800,
+            }
+            samps = []
+            for step in range(0, 73):
+                tk = step * 300.0
+                x, y, z = elpo.eval_kepler_ecef(ref_ep, tk, kind)
+                clk = 1.25e-4 + 3.5e-12 * tk
+                samps.append((t0 + tk, x, y, z, clk))
+            sp3_synth[key] = samps
+
+        for kind in ("gps", "gal", "bds"):
+            container, stats = elpo_encode.build_container_from_sp3(
+                sp3_synth, kind, first_hour, propagate_72h=False
+            )
+            self.assertEqual(container.first_hour, first_hour)
+            self.assertLess(stats["sp3_audit"]["pos_max_m"], 0.5)
+            self.assertLess(stats["sp3_audit"]["clk_max_ns"], 2.0)
