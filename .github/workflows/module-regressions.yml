@@ -1,11 +1,18 @@
 name: Canopus module regressions
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/test_*.c"
+      - "scripts/test_module_regressions.sh"
+      - ".github/workflows/module-regressions.yml"
   pull_request:
     branches: [main]
     paths:
       - "canopus/modules/**"
       - ".github/workflows/build-release.yml"
+      - ".github/workflows/build-companions.yml"
       - "scripts/*release*.py"
       - "scripts/test_*.c"
       - "scripts/test_module_regressions.sh"
@@ -33,6 +40,8 @@ jobs:
           python-version: "3.12"
       - run: python3 -m pip install PyYAML
       - name: Check firmware and module release routing
-        run: python3 -m unittest scripts.test_module_release scripts.test_release_ota
+        run: |
+          python3 -m unittest scripts.test_module_release scripts.test_release_ota \
+            scripts.test_generate_release_notes scripts.test_build_companions_workflow scripts.test_build_docs_site
       - name: Run o65m module tests with the Supervisor UI builder
         run: CC=clang bash scripts/test_module_regressions.sh

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import subprocess
 import tomllib
 from pathlib import Path
@@ -94,8 +96,33 @@ PUBLISHED_MODULE_DIRS: list[tuple[str, str]] = [
     ("vib-player-o65m", "vib_player"),
 ]
 
-SHARED_H4_HEADER = "canopus/modules/h4_health_ui.h"
-H4_MODULE_DIRS = ("sleep-h4-o65m", "pressure-h4-o65m", "breath-h4-o65m")
+
+def module_consumers(repo_root: Path) -> dict[str, set[str]]:
+    """Map module-local inputs to published owners and transitive quoted includes.
+
+    Keep paths relative to the repository: the legacy and core motion headers
+    have the same basename but different consumers. Include guards and feature
+    flags are deliberately conservative, since a missed client can break ABI.
+    """
+    root = repo_root / "canopus/modules"
+    includes = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
+    consumers: dict[str, set[str]] = {}
+    for folder, _ in PUBLISHED_MODULE_DIRS:
+        pending = [p for p in (root / folder).rglob("*") if p.suffix in {".c", ".h"}]
+        while pending:
+            path = pending.pop()
+            rel = path.relative_to(repo_root).as_posix()
+            owners = consumers.setdefault(rel, set())
+            if folder in owners:
+                continue
+            owners.add(folder)
+            if not path.is_file() or path.is_symlink():
+                continue
+            for include in includes.findall(path.read_text()):
+                dep = Path(os.path.normpath(path.parent / include))
+                if dep.is_relative_to(root):
+                    pending.append(dep)
+    return consumers
 
 
 def _run_git(repo_root: Path, *args: str) -> str | None:
@@ -216,10 +243,10 @@ def classify_changes(
 
     # Canopus modules
     changed_module_dirs: set[str] = set()
+    consumers = module_consumers(repo_root)
     for path in changed_files:
-        if path == SHARED_H4_HEADER:
-            changed_module_dirs.update(H4_MODULE_DIRS)
-        elif path.startswith("canopus/modules/"):
+        changed_module_dirs.update(consumers.get(path, ()))
+        if path.startswith("canopus/modules/"):
             parts = path.split("/")
             if len(parts) >= 3:
                 changed_module_dirs.add(parts[2])
