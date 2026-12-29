@@ -337,6 +337,8 @@ typedef struct {
     char                             pill_vol_buf[24];
     uint8_t                          pill_is_media_mode;
     uint8_t                          pill_backdrop_valid;
+    void                            *pill_backdrop_scr;
+    uint32_t                         pill_backdrop_ms;
     uint8_t                          pill_blur_dsc_idx;
     uint32_t                         pill_last_close_ms;
     uint8_t                          pill_media_playing;
@@ -1443,12 +1445,12 @@ static void mvg_render_pill_blur_rounded(uint8_t *dst, uint32_t dst_stride,
             b = (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) >> 4;
             g = (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) >> 4;
             r = (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) >> 4;
-            /* Liquid Glass obsidian tint: 56% blurred scene + 44% #0B1018 (100% opaque inside pill
-             * so sharp underlying text never bleeds through), premultiplied for AA corners. */
+            /* Liquid Glass obsidian tint: ~75% blurred scene + ~25% #0B1018 (192/64 of 256)
+             * for a clearer translucent capsule while preserving white text legibility. */
             {
-                uint32_t out_b = (b * 143u + 0x18u * 113u) >> 8;
-                uint32_t out_g = (g * 143u + 0x10u * 113u) >> 8;
-                uint32_t out_r = (r * 143u + 0x0Bu * 113u) >> 8;
+                uint32_t out_b = (b * 192u + 0x18u * 64u) >> 8;
+                uint32_t out_g = (g * 192u + 0x10u * 64u) >> 8;
+                uint32_t out_r = (r * 192u + 0x0Bu * 64u) >> 8;
                 if (alpha < 255u) {
                     out_b = (out_b * alpha) / 255u;
                     out_g = (out_g * alpha) / 255u;
@@ -1668,6 +1670,7 @@ static int32_t mvg_show_island_ex(const char *banner_text, const char *expanded_
      * black capsule into backdrop_bgra. Reuse the clean backdrop captured before the first pill. */
     uint32_t since_close = mvg_now_ms() - g_mvg.pill_last_close_ms;
     uint8_t reuse_backdrop = (g_mvg.pill_backdrop_valid &&
+                              g_mvg.pill_backdrop_scr == g_fg.cc_last_act_scr &&
                               (g_mvg.pill_root != (void *)0 || since_close < 150u)) ? 1u : 0u;
     mvg_close_pill();
     top = CALL_FW(fn_lv_layer_top_t, FW_LV_LAYER_TOP)((void *)0);
@@ -1690,6 +1693,8 @@ static int32_t mvg_show_island_ex(const char *banner_text, const char *expanded_
                 if (fg_api_capture_and_blur(g_mvg.backdrop_bgra, O65M_FG_DEFAULT_W, O65M_FG_DEFAULT_H, &bp) == 0) {
                     cap_ok = 1;
                     g_mvg.pill_backdrop_valid = 1u;
+                    g_mvg.pill_backdrop_scr   = g_fg.cc_last_act_scr;
+                    g_mvg.pill_backdrop_ms    = mvg_now_ms();
                 }
             }
             if (cap_ok) {
@@ -4091,6 +4096,67 @@ static void mvg_subsys_deactivate(const struct canopus_context_v1 *ctx)
     mvg_unpublish_abi();
 }
 
+/* Refresh the live pill backdrop from g_fg's clean blurred scene buffer whenever
+ * the active screen changes, avoiding HW framebuffer self-capture recursion. */
+static void mvg_island_maybe_refresh_backdrop(void)
+{
+    uint32_t now;
+    uint32_t dy, dx;
+    const uint8_t *src;
+    int32_t pw, ph, py;
+    uint32_t next_idx, bw, bh, dirty_h;
+
+    if (!g_mvg.pill_root || g_mvg.pill_closing || g_mvg.pill_state == MVG_ISLAND_HIDDEN) return;
+    if (!g_mvg.pill_blur_img || !g_mvg.pill_blur_allocated || !g_mvg.pill_blur_buf.memory) return;
+    if (!g_fg.sys_hook_enabled || g_core.conflict_fg || !g_fg.cc_bg_valid || g_fg.in_capture) return;
+    if (g_fg.cc_last_act_scr == g_mvg.pill_backdrop_scr) return;
+
+    now = mvg_now_ms();
+    if ((now - g_mvg.pill_backdrop_ms) < 600u) return;
+
+    src = g_fg.cc_bg_pixels[g_fg.cc_bg_slot & 1u];
+    for (dy = 0u; dy < O65M_FG_DEFAULT_H; dy++) {
+        uint32_t sy = (dy * FG_CC_BG_H) / O65M_FG_DEFAULT_H;
+        const uint8_t *srow = src + sy * FG_CC_BG_W * 4u;
+        uint8_t *drow = g_mvg.backdrop_bgra + dy * O65M_FG_DEFAULT_W * 4u;
+        for (dx = 0u; dx < O65M_FG_DEFAULT_W; dx++) {
+            uint32_t sx = (dx * FG_CC_BG_W) / O65M_FG_DEFAULT_W;
+            const uint8_t *sp = srow + sx * 4u;
+            drow[dx * 4u + 0u] = sp[0];
+            drow[dx * 4u + 1u] = sp[1];
+            drow[dx * 4u + 2u] = sp[2];
+            drow[dx * 4u + 3u] = 255u;
+        }
+    }
+
+    pw = mvg_round_i32(g_mvg.pill_sp_w.value);
+    ph = mvg_round_i32(g_mvg.pill_sp_h.value);
+    py = mvg_round_i32(g_mvg.pill_sp_y.value);
+    if (pw < 102) pw = 102;
+    if (ph < 30) ph = 30;
+    bw = (uint32_t)((pw > 2) ? (pw - 2) : 0);
+    bh = (uint32_t)((ph > 2) ? (ph - 2) : 0);
+    if (bw > MVG_PILL_BLUR_W) bw = MVG_PILL_BLUR_W;
+    if (bh > MVG_PILL_BLUR_H) bh = MVG_PILL_BLUR_H;
+    mvg_render_pill_blur_rounded((uint8_t *)g_mvg.pill_blur_buf.memory,
+                                 (uint32_t)g_mvg.pill_blur_buf.stride,
+                                 g_mvg.backdrop_bgra,
+                                 ((int32_t)MVG_SCREEN_W - pw) / 2 + 1, py + 1,
+                                 bw, bh, (bh > 4u) ? (bh / 2u) : 0u);
+    dirty_h = (bh > (uint32_t)g_mvg.pill_blur_prev_h) ? bh : (uint32_t)g_mvg.pill_blur_prev_h;
+    if (dirty_h > MVG_PILL_BLUR_H) dirty_h = MVG_PILL_BLUR_H;
+    if (dirty_h == 0u) dirty_h = MVG_PILL_BLUR_H;
+    mvg_dcache_clean_invalidate(g_mvg.pill_blur_buf.memory,
+                                (uint32_t)g_mvg.pill_blur_buf.stride * dirty_h);
+    next_idx = (g_mvg.pill_blur_dsc_idx ^ 1u) & 1u;
+    g_mvg.pill_blur_dsc_idx = (uint8_t)next_idx;
+    CALL_FW(fn_lv_image_set_src_t, FW_LV_IMAGE_SET_SRC)(
+        g_mvg.pill_blur_img, &g_mvg.pill_blur_dsc[next_idx]);
+    g_mvg.pill_backdrop_valid = 1u;
+    g_mvg.pill_backdrop_scr   = g_fg.cc_last_act_scr;
+    g_mvg.pill_backdrop_ms    = now;
+}
+
 static void mvg_subsys_tick(const struct canopus_context_v1 *ctx)
 {
     if (g_mvg.sys_notify_island_enabled && !g_mvg.notify_hook_installed &&
@@ -4109,5 +4175,6 @@ static void mvg_subsys_tick(const struct canopus_context_v1 *ctx)
     }
     mvg_poll_system_status_island();
     mvg_poll_media_live_island();
+    mvg_island_maybe_refresh_backdrop();
     mvg_poll_ipc(ctx, 0, (void *)0);
 }

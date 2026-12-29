@@ -5,7 +5,7 @@
 #include "canopus_services.h"
 #include "canopus_ui.h"
 
-#define O65M_CORE_MODULE_VERSION "1.5.23"
+#define O65M_CORE_MODULE_VERSION "1.5.25"
 #define fg_strlen strlen
 #define fg_append_str(b, o, c, v) (snprintf((b) + (o), (c) - (o), "%s", (v)) + (o))
 #define fg_append_u32(b, o, c, v) (snprintf((b) + (o), (c) - (o), "%u", (unsigned)(v)) + (o))
@@ -20,7 +20,7 @@
 enum { GPS_ST_SEARCHING = 1, GPS_ST_NTP_SYNCING = 2, EPH_ST_RUNNING = 1, EPH_ST_CANCEL = 4 };
 static unsigned g_gps_diag_last_size;
 static struct {
-    unsigned conflict_fg, conflict_mvg, tools_open;
+    unsigned conflict_fg, conflict_mvg, tools_open, glass_opts_open;
 } g_core;
 static struct {
     unsigned disabled_by_flag, has_record, latest_rmssd, record_count;
@@ -29,7 +29,9 @@ static struct {
     unsigned auto_enabled, state;
 } g_eph;
 static struct {
-    unsigned cc_blur_enabled, hook_installed, last_cost_ms, radius, sys_hook_enabled;
+    unsigned cc_blur_enabled, fg_diag_enabled, hook_installed, last_cost_ms, launcher_blur_enabled,
+        live_blur_enabled, notify_blur_enabled, notify_card_blur_enabled, radius, sys_hook_enabled,
+        wg_card_blur_enabled;
 } g_fg;
 static struct {
     unsigned state;

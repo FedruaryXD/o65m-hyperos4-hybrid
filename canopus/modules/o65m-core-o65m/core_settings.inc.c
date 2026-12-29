@@ -24,6 +24,13 @@ enum {
     CORE_EV_TOGGLE_HONEYCOMB    = 123u,
     CORE_EV_HONEYCOMB_DIAG      = 124u,
     CORE_EV_OPEN_TOOLS          = 125u,
+    CORE_EV_OPEN_GLASS_OPTS     = 126u,
+    CORE_EV_TOGGLE_LIVE_BLUR    = 127u,
+    CORE_EV_TOGGLE_LAUNCHER_BLUR = 128u,
+    CORE_EV_TOGGLE_WIDGET_CARD_BLUR = 129u,
+    CORE_EV_TOGGLE_NOTIFY_CARD_BLUR = 130u,
+    CORE_EV_TOGGLE_NOTIFY_BLUR  = 131u,
+    CORE_EV_TOGGLE_FG_DIAG      = 132u,
 };
 
 static int32_t core_add_switch(const struct canopus_context_v1 *ctx,
@@ -121,6 +128,52 @@ static int32_t core_build_tools(const struct canopus_context_v1 *ctx,
     return rc;
 }
 
+static int32_t core_build_glass_opts(const struct canopus_context_v1 *ctx,
+                                     struct canopus_ui_tree_v1 *tree)
+{
+    struct canopus_ui_navigation_page_props_v1 page = {
+        sizeof(page), "液态玻璃开关", fg_strlen("液态玻璃开关")
+    };
+    struct canopus_ui_section_props_v1 sec = {
+        sizeof(sec), "模糊分项开关", fg_strlen("模糊分项开关")
+    };
+    int32_t rc = ctx->ui->navigation_page(tree, 47u, &page);
+    if (rc == CANOPUS_UI_OK) rc = ctx->ui->section(tree, 48u, &sec);
+    if (rc == CANOPUS_UI_OK) {
+        rc = core_add_switch(ctx, tree, 49u,
+                             "实时动态模糊", "切换 /data/no_live_blur",
+                             CORE_EV_TOGGLE_LIVE_BLUR, g_fg.live_blur_enabled);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = core_add_switch(ctx, tree, 50u,
+                             "应用列表模糊", "切换 /data/no_launcher_blur",
+                             CORE_EV_TOGGLE_LAUNCHER_BLUR, g_fg.launcher_blur_enabled);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = core_add_switch(ctx, tree, 51u,
+                             "小组件卡片玻璃", "切换 /data/no_widget_card_blur",
+                             CORE_EV_TOGGLE_WIDGET_CARD_BLUR, g_fg.wg_card_blur_enabled);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = core_add_switch(ctx, tree, 52u,
+                             "通知列表气泡玻璃", "切换 /data/no_notify_card_blur",
+                             CORE_EV_TOGGLE_NOTIFY_CARD_BLUR, g_fg.notify_card_blur_enabled);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = core_add_switch(ctx, tree, 53u,
+                             "通知中心背景模糊", "切换 /data/no_notify_blur",
+                             CORE_EV_TOGGLE_NOTIFY_BLUR, g_fg.notify_blur_enabled);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = core_add_switch(ctx, tree, 54u,
+                             "模糊结构诊断", "开启后用 rec_export 上传",
+                             CORE_EV_TOGGLE_FG_DIAG, g_fg.fg_diag_enabled);
+    }
+    if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
+    if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
+    return rc;
+}
+
 static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
                               struct canopus_ui_context_v1 *ui)
 {
@@ -140,6 +193,14 @@ static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
 
     if (g_core.tools_open) {
         rc = core_build_tools(ctx, tree);
+        if (rc != CANOPUS_UI_OK) {
+            ctx->ui->tree_abort(tree);
+            return rc;
+        }
+        return ctx->ui->tree_commit(tree);
+    }
+    if (g_core.glass_opts_open) {
+        rc = core_build_glass_opts(ctx, tree);
         if (rc != CANOPUS_UI_OK) {
             ctx->ui->tree_abort(tree);
             return rc;
@@ -308,6 +369,11 @@ static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
         rc = core_add_action(ctx, tree, 24u,
                              "模糊强度", radius_detail,
                              CORE_EV_CYCLE_RADIUS);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = core_add_action(ctx, tree, 46u,
+                             "液态玻璃开关", "实时/列表/小组件/通知与诊断",
+                             CORE_EV_OPEN_GLASS_OPTS);
     }
     if (rc == CANOPUS_UI_OK) rc = ctx->ui->end(tree);
 

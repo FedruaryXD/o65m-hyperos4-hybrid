@@ -45,7 +45,7 @@
 #include "motion_backdrop.h"
 
 #define O65M_CORE_MODULE_ID       "o65m_core"
-#define O65M_CORE_MODULE_VERSION  "1.5.24"
+#define O65M_CORE_MODULE_VERSION  "1.5.25"
 #define O65M_CORE_VER_TMP_PATH    "/tmp/o65m_core_ver.txt"
 #define O65M_CORE_TICK_MS         500u
 
@@ -64,6 +64,7 @@ typedef struct {
     uint8_t  initialized;
     uint8_t  ui_open;
     uint8_t  tools_open;
+    uint8_t  glass_opts_open;
     uint8_t  conflict_fg;
     uint8_t  conflict_mvg;
 } o65m_core_state_t;
@@ -152,6 +153,7 @@ static int32_t core_ui_on_open(const struct canopus_context_v1 *ctx,
     g_core.ui_ctx  = ui;
     g_core.ui_scr  = CALL_FW(fn_lv_screen_active_t, FW_LV_SCREEN_ACTIVE)((void *)0);
     g_core.tools_open = 0u;
+    g_core.glass_opts_open = 0u;
     g_core.ui_open = 1u;
     g_fg.ctx       = ctx;
     g_fg.ui_ctx    = ui;
@@ -163,6 +165,23 @@ static int32_t core_ui_on_open(const struct canopus_context_v1 *ctx,
         eph_scan_local_status();
     }
     return core_render_ui(ctx, ui);
+}
+
+static void fg_set_flag_file(const struct canopus_context_v1 *ctx, const char *path, uint8_t create)
+{
+    if (!ctx || !ctx->fs || !path) return;
+    if (create) {
+        if (ctx->fs->open && ctx->fs->write && ctx->fs->close) {
+            int32_t fd = ctx->fs->open(ctx, path,
+                                       CANOPUS_FS_WRITE | CANOPUS_FS_CREATE | CANOPUS_FS_TRUNC);
+            if (fd >= 0) {
+                (void)ctx->fs->write(ctx, fd, "1\n", 2u);
+                (void)ctx->fs->close(ctx, fd);
+            }
+        }
+    } else if (ctx->fs->remove) {
+        (void)ctx->fs->remove(ctx, path);
+    }
 }
 
 static int32_t core_ui_on_event(const struct canopus_context_v1 *ctx,
@@ -180,6 +199,41 @@ static int32_t core_ui_on_event(const struct canopus_context_v1 *ctx,
     g_core.ui_scr = CALL_FW(fn_lv_screen_active_t, FW_LV_SCREEN_ACTIVE)((void *)0);
     if (event->event_id == CORE_EV_OPEN_TOOLS) {
         g_core.tools_open = 1u;
+        g_core.glass_opts_open = 0u;
+    } else if (event->event_id == CORE_EV_OPEN_GLASS_OPTS) {
+        g_core.glass_opts_open = 1u;
+        g_core.tools_open = 0u;
+    } else if (event->event_id == CORE_EV_TOGGLE_LIVE_BLUR) {
+        g_fg.live_blur_enabled = g_fg.live_blur_enabled ? 0u : 1u;
+        fg_set_flag_file(ctx, FG_NO_LIVE_BLUR_PATH, g_fg.live_blur_enabled ? 0u : 1u);
+        g_fg.cc_bg_last_ms = 0u;
+        g_fg.last_capture_ms = 0u;
+    } else if (event->event_id == CORE_EV_TOGGLE_LAUNCHER_BLUR) {
+        g_fg.launcher_blur_enabled = g_fg.launcher_blur_enabled ? 0u : 1u;
+        fg_set_flag_file(ctx, FG_NO_LAUNCHER_BLUR_PATH, g_fg.launcher_blur_enabled ? 0u : 1u);
+        g_fg.cc_bg_last_ms = 0u;
+    } else if (event->event_id == CORE_EV_TOGGLE_WIDGET_CARD_BLUR) {
+        g_fg.wg_card_blur_enabled = g_fg.wg_card_blur_enabled ? 0u : 1u;
+        fg_set_flag_file(ctx, FG_NO_WIDGET_CARD_BLUR_PATH, g_fg.wg_card_blur_enabled ? 0u : 1u);
+        g_fg.cc_bg_last_ms = 0u;
+    } else if (event->event_id == CORE_EV_TOGGLE_NOTIFY_CARD_BLUR) {
+        g_fg.notify_card_blur_enabled = g_fg.notify_card_blur_enabled ? 0u : 1u;
+        fg_set_flag_file(ctx, FG_NO_NOTIFY_CARD_BLUR_PATH, g_fg.notify_card_blur_enabled ? 0u : 1u);
+        g_fg.cc_bg_last_ms = 0u;
+    } else if (event->event_id == CORE_EV_TOGGLE_NOTIFY_BLUR) {
+        g_fg.notify_blur_enabled = g_fg.notify_blur_enabled ? 0u : 1u;
+        fg_set_flag_file(ctx, FG_NO_NOTIFY_BLUR_PATH, g_fg.notify_blur_enabled ? 0u : 1u);
+        if (!g_fg.notify_blur_enabled) fg_notify_bg_detach();
+        g_fg.cc_bg_last_ms = 0u;
+    } else if (event->event_id == CORE_EV_TOGGLE_FG_DIAG) {
+        g_fg.fg_diag_enabled = g_fg.fg_diag_enabled ? 0u : 1u;
+        fg_set_flag_file(ctx, FG_DIAG_ENABLE_PATH, g_fg.fg_diag_enabled ? 1u : 0u);
+        g_fg.fg_diag_last_ms = 0u;
+        if (g_fg.fg_diag_enabled) {
+            (void)mvg_show_island("模糊诊断已开启", "进入目标页面几秒后用 rec_export 上传",
+                                  2800u, 0x38BDF8u, -1, 0u,
+                                  (o65m_mvg_pill_cb_t)0, (void *)0);
+        }
     } else if (event->event_id == CORE_EV_TOGGLE_SPRING_ANIM) {
         if (g_mvg.spring_anim_enabled) {
             g_mvg.spring_anim_enabled = 0u;
@@ -295,8 +349,9 @@ static int32_t core_ui_on_back(const struct canopus_context_v1 *ctx,
     (void)user_data;
     fg_close_preview();
     mvg_close_demo();
-    if (g_core.tools_open) {
+    if (g_core.tools_open || g_core.glass_opts_open) {
         g_core.tools_open = 0u;
+        g_core.glass_opts_open = 0u;
         return core_render_ui(ctx, ui) == CANOPUS_UI_OK ? 0 : 1;
     }
     return 1;
