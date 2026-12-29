@@ -66,22 +66,12 @@
 #endif
 
 /* Power / Screen */
-#ifndef FW_WAKELOCK_CREATE
-#define FW_WAKELOCK_CREATE             0x60f0498du
-#endif
-#ifndef FW_WAKELOCK_ACQUIRE
-#define FW_WAKELOCK_ACQUIRE            0x60f04ae1u
-#endif
-#ifndef FW_WAKELOCK_RELEASE
-#define FW_WAKELOCK_RELEASE            0x60f04badu
-#endif
 /* Public screen_turn_on(tag, source) wrapper at 0x60F0BB00 (Thumb 0x60F0BB01)
  * checks g_screen.refcount before calling internal 0x60F0A5E0 so it never
  * leaks g_screen.refcount or breaks auto-sleep / palm-cover-to-sleep. */
 #ifndef FW_SCREEN_TURN_ON
 #define FW_SCREEN_TURN_ON              0x60f0bb01u
 #endif
-#define VP_WAKELOCK_LEVEL_KEEP_ON      6u
 #define VP_SCREEN_SOURCE_WAKELOCK      26u
 
 /* LVGL v9 core */
@@ -190,8 +180,6 @@ typedef void *(*fn_opendir_t)(const char *);
 typedef const uint8_t *(*fn_readdir_t)(void *);
 typedef int (*fn_closedir_t)(void *);
 
-typedef void *(*fn_wakelock_create_t)(uint32_t, const char *);
-typedef void (*fn_wakelock_op_t)(void *);
 typedef void (*fn_screen_turn_on_t)(const char *, uint32_t);
 
 typedef void *(*fn_lv_layer_top_t)(void *);
@@ -221,7 +209,9 @@ typedef int (*fn_lvx_video_set_cb_t)(void *, uint32_t, void *, void (*)(void *))
 typedef void (*fn_lvx_video_frame_cb_t)(void *);
 typedef int (*fn_media_graph_send_cmd_t)(const char *, const char *, const char *, char *, int);
 
+#ifndef CALL_FW
 #define CALL_FW(type, addr) ((type)(uintptr_t)(addr))
+#endif
 
 /* Verified NuttX VFS constants on o65m 3.110.078 */
 #define VP_O_RDONLY           0x0001
@@ -284,6 +274,7 @@ typedef int (*fn_media_graph_send_cmd_t)(const char *, const char *, const char 
 /* Canopus UI event IDs */
 #define VP_VIDEO_DIR          "/data/video"
 #define VP_LIB_MAX            24u
+#define VP_LIB_PAGE           8u /* Leave space for controls and caller text. */
 #define VP_LIB_NAME_MAX       96u
 #define VP_LIB_PATH_MAX       128u
 #define VP_LIB_SUB_MAX        48u
@@ -296,6 +287,7 @@ enum {
     EV_VOL_DOWN       = 104,
     EV_VOL_UP         = 105,
     EV_RESCAN         = 106,
+    EV_LIB_NEXT       = 107,
     EV_PLAY_ITEM_BASE = 200
 };
 
@@ -350,6 +342,7 @@ static struct {
     int32_t  ipc_timer_id;
     void    *ipc_timer;
     uint32_t ipc_tick_count;
+    uint32_t ipc_fast_ticks;
     uint32_t ipc_qa_root_mtime;
     uint8_t  ipc_qa_root_stat_valid;
     uint32_t ipc_cmd_count;
@@ -368,6 +361,7 @@ static struct {
     int32_t     local_size_bytes;
     uint32_t    local_dur_sec;
     uint32_t    lib_scanned;
+    uint32_t    lib_start;
     uint32_t    lib_count;
 
     /* Active playback config & media state */
@@ -414,8 +408,7 @@ static struct {
     struct vp_play_cfg pending_cfg;
 
     /* Wakelock handle */
-    void    *wakelock;
-    uint32_t wakelock_held;
+    int32_t wakelock_id;
 } g_vp;
 
 static char s_ipc_buf[VP_IPC_MAX];
@@ -598,7 +591,7 @@ static uint32_t vp_probe_mp4_duration(const char *path)
         return 0u;
     }
 
-    for (iter = 0u; iter < 64u && pos + 8 <= fsz; iter++) {
+    for (iter = 0u; iter < 64u && pos <= fsz - 8; iter++) {
         uint8_t hdr[16];
         uint64_t box_sz;
         uint32_t hdr_len = 8u;
@@ -616,15 +609,14 @@ static uint32_t vp_probe_mp4_duration(const char *path)
         } else if (box_sz == 0u) {
             box_sz = (uint64_t)(fsz - pos);
         }
-        if (box_sz < (uint64_t)hdr_len) break;
+        if (box_sz < hdr_len || box_sz > (uint64_t)(fsz - pos)) break;
 
         if (hdr[4] == 'm' && hdr[5] == 'o' && hdr[6] == 'o' && hdr[7] == 'v') {
             int64_t cpos = pos + (int64_t)hdr_len;
             int64_t cend = pos + (int64_t)box_sz;
             uint32_t citer;
-            if (cend > fsz) cend = fsz;
 
-            for (citer = 0u; citer < 64u && cpos + 8 <= cend; citer++) {
+            for (citer = 0u; citer < 64u && cpos <= cend - 8; citer++) {
                 uint8_t chdr[16];
                 uint64_t csz;
                 uint32_t chdr_len = 8u;
@@ -640,11 +632,13 @@ static uint32_t vp_probe_mp4_duration(const char *path)
                 } else if (csz == 0u) {
                     csz = (uint64_t)(cend - cpos);
                 }
-                if (csz < (uint64_t)chdr_len) break;
+                if (csz < chdr_len || csz > (uint64_t)(cend - cpos)) break;
 
                 if (chdr[4] == 'm' && chdr[5] == 'v' && chdr[6] == 'h' && chdr[7] == 'd') {
                     uint8_t body[32];
-                    int rn = CALL_FW(fn_read_t, FW_NUTTX_READ)(fd, body, 32u);
+                    uint64_t payload = csz - chdr_len;
+                    int rn = CALL_FW(fn_read_t, FW_NUTTX_READ)(
+                        fd, body, payload < sizeof(body) ? (uint32_t)payload : sizeof(body));
                     CALL_FW(fn_close_t, FW_NUTTX_CLOSE)(fd);
                     if (rn >= 20 && body[0] == 0u) {
                         uint32_t ts = vp_be32(body + 12);
@@ -678,34 +672,23 @@ static uint32_t vp_probe_mp4_duration(const char *path)
 /* --------------------------------------------------------------------------
  * Wakelock & local file probe helpers
  * -------------------------------------------------------------------------- */
+/* The Supervisor owns the firmware object and its retained tag across
+ * module unload. Only the generation-checked lock id belongs to us. */
 static void vp_acquire_wakelock(void)
 {
-    if (!g_vp.wakelock) {
-        g_vp.wakelock = CALL_FW(fn_wakelock_create_t, FW_WAKELOCK_CREATE)(
-            VP_WAKELOCK_LEVEL_KEEP_ON, "vp_svc");
-    }
-    if (g_vp.wakelock && !g_vp.wakelock_held) {
-        CALL_FW(fn_wakelock_op_t, FW_WAKELOCK_ACQUIRE)(g_vp.wakelock);
-        g_vp.wakelock_held = 1u;
-    }
+    const struct canopus_context_v1 *ctx = g_vp.ctx;
+    if (g_vp.wakelock_id <= 0 && ctx && ctx->display &&
+        ctx->display->acquire_wake_lock && ctx->display->release_wake_lock)
+        g_vp.wakelock_id = ctx->display->acquire_wake_lock(ctx, CANOPUS_WAKELOCK_SCREEN);
     CALL_FW(fn_screen_turn_on_t, FW_SCREEN_TURN_ON)(
         "video_player", VP_SCREEN_SOURCE_WAKELOCK);
 }
 
 static void vp_release_wakelock(void)
 {
-    if (g_vp.wakelock && g_vp.wakelock_held &&
-        (!g_vp.is_playing || g_vp.is_paused || g_vp.is_eof)) {
-        CALL_FW(fn_wakelock_op_t, FW_WAKELOCK_RELEASE)(g_vp.wakelock);
-        g_vp.wakelock_held = 0u;
-    }
-}
-
-static void vp_force_release_wakelock(void)
-{
-    if (g_vp.wakelock && g_vp.wakelock_held) {
-        CALL_FW(fn_wakelock_op_t, FW_WAKELOCK_RELEASE)(g_vp.wakelock);
-        g_vp.wakelock_held = 0u;
+    if (g_vp.wakelock_id > 0) {
+        (void)g_vp.ctx->display->release_wake_lock(g_vp.ctx, g_vp.wakelock_id);
+        g_vp.wakelock_id = 0;
     }
 }
 
@@ -794,6 +777,7 @@ static void vp_scan_video_library(void)
 {
     void *dir;
     g_vp.lib_count = 0u;
+    g_vp.lib_start = 0u;
     g_vp.lib_scanned = 1u;
 
     dir = CALL_FW(fn_opendir_t, FW_NUTTX_OPENDIR)(VP_VIDEO_DIR);
@@ -890,7 +874,6 @@ static void *make_pill_button(void *parent, int32_t w, int32_t h,
     return btn;
 }
 
-static int32_t g_last_stop_rc = 99;
 static void *g_async_exit_timer = 0;
 static void *g_reopen_timer = 0;
 static uint32_t g_reopen_cooling = 0u;
@@ -911,8 +894,8 @@ static void vp_clamp_rect(int32_t *x, int32_t *y, int32_t *w, int32_t *h)
 
     if (rx < 0) rx = 0;
     if (ry < 0) ry = 0;
-    if (rx + rw > VP_SCREEN_W) rx = VP_SCREEN_W - rw;
-    if (ry + rh > VP_SCREEN_H) ry = VP_SCREEN_H - rh;
+    if (rx > VP_SCREEN_W - rw) rx = VP_SCREEN_W - rw;
+    if (ry > VP_SCREEN_H - rh) ry = VP_SCREEN_H - rh;
 
     *x = rx;
     *y = ry;
@@ -1044,13 +1027,38 @@ static void vp_update_hud_now(void)
     }
 }
 
+static void vp_diag_tick_cb(void *timer);
+
+static int vp_start_diag(void)
+{
+    if (!g_vp.diag_timer)
+        g_vp.diag_timer = CALL_FW(fn_lv_timer_create_t, FW_LV_TIMER_CREATE)(vp_diag_tick_cb, 500u, 0);
+    return g_vp.diag_timer != 0;
+}
+
+static void vp_stop_idle_timers(void)
+{
+    if (!g_vp.is_paused && !g_vp.is_eof) return;
+    if (g_vp.pump_timer) {
+        CALL_FW(fn_lv_timer_del_t, FW_LV_TIMER_DEL)(g_vp.pump_timer);
+        g_vp.pump_timer = 0;
+    }
+    if (!g_vp.ipc_ttl_sec && !g_vp.toast_ticks && g_vp.diag_timer) {
+        CALL_FW(fn_lv_timer_del_t, FW_LV_TIMER_DEL)(g_vp.diag_timer);
+        g_vp.diag_timer = 0;
+    }
+}
+
 static void vp_seek_abs(int32_t target)
 {
-    if (!g_vp.video_obj || !g_vp.media_started) return;
+    if (!g_vp.video_obj || g_vp.exiting || !g_vp.media_started) return;
     if (target < 0) target = 0;
     if (g_vp.active_dur_sec > 2u && (uint32_t)target >= g_vp.active_dur_sec) {
         target = (int32_t)(g_vp.active_dur_sec - 1u);
     }
+    if (target > INT32_MAX / 1000) target = INT32_MAX / 1000;
+    if (!vp_start_diag()) return;
+    g_vp.media_ev_mask &= ~(1u << 4);
     /* Verified at 0x60aaeb80: lvx_video_seek multiplies arg by 1000 (unit = seconds) */
     (void)CALL_FW(fn_lvx_video_u32_t, FW_LVX_VIDEO_SEEK)(g_vp.video_obj, (uint32_t)target);
     g_vp.is_eof = 0u;
@@ -1066,21 +1074,23 @@ static void vp_seek_delta(int32_t delta_sec)
     uint32_t cur_pts;
     if (!g_vp.video_obj || !g_vp.media_started) return;
     cur_pts = vp_get_current_pts();
-    vp_seek_abs((int32_t)cur_pts + delta_sec);
+    int64_t target = (int64_t)cur_pts + delta_sec;
+    vp_seek_abs(target > INT32_MAX ? INT32_MAX : (int32_t)target);
 }
 
 static void vp_set_paused(uint32_t pause)
 {
-    if (!g_vp.video_obj) return;
+    if (!g_vp.video_obj || g_vp.exiting) return;
     if (pause && !g_vp.is_paused) {
         if (CALL_FW(fn_lvx_video_op_t, FW_LVX_VIDEO_PAUSE)(g_vp.video_obj) == 0) {
             g_vp.is_paused = 1u;
+            vp_stop_idle_timers();
             vp_release_wakelock();
             if (g_vp.lbl_play_pause) {
                 CALL_FW(fn_lv_label_set_text_t, FW_LV_LABEL_SET_TEXT)(g_vp.lbl_play_pause, "继续");
             }
         }
-    } else if (!pause && g_vp.is_paused) {
+    } else if (!pause && g_vp.is_paused && vp_start_diag()) {
         if (CALL_FW(fn_lvx_video_op_t, FW_LVX_VIDEO_RESUME)(g_vp.video_obj) == 0) {
             g_vp.is_paused = 0u;
             g_vp.is_eof = 0u;
@@ -1114,7 +1124,8 @@ static void vp_apply_rect_live(int32_t x, int32_t y, int32_t w, int32_t h)
 
 static void vp_show_toast(const char *text, uint32_t duration_ms)
 {
-    if (!g_vp.overlay || !text || text[0] == '\0') return;
+    if (!g_vp.overlay || g_vp.exiting || !text || text[0] == '\0') return;
+    if (!vp_start_diag()) return;
     if (!g_vp.toast_box) {
         void *box = CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(g_vp.overlay, 0);
         void *lbl;
@@ -1172,15 +1183,14 @@ static void close_video_overlay(void)
             (void)CALL_FW(fn_lvx_video_op_t, FW_LVX_VIDEO_PAUSE)(g_vp.video_obj);
             g_vp.is_paused = 1u;
         }
-        if (g_vp.media_started) {
-            (void)vp_flush_display_vtun();
-        }
-        g_last_stop_rc = CALL_FW(fn_lvx_video_op_t, FW_LVX_VIDEO_STOP)(g_vp.video_obj);
+        (void)vp_flush_display_vtun();
+        (void)CALL_FW(fn_lvx_video_op_t, FW_LVX_VIDEO_STOP)(g_vp.video_obj);
         g_vp.video_obj = 0;
     }
     if (g_vp.overlay) {
-        CALL_FW(fn_lv_obj_delete_t, FW_LV_OBJ_DELETE)(g_vp.overlay);
+        void *root = g_vp.overlay;
         g_vp.overlay = 0;
+        CALL_FW(fn_lv_obj_delete_t, FW_LV_OBJ_DELETE)(root);
     }
     g_vp.hud_top = 0;
     g_vp.hud_bottom = 0;
@@ -1210,6 +1220,15 @@ static void close_video_overlay(void)
     vp_log("video_player: overlay closed & Vtun_Video released");
     vp_ipc_write_status();
     refresh_ui_now();
+}
+
+static void on_overlay_delete(void *event)
+{
+    (void)event;
+    if (!g_vp.overlay) return;
+    g_vp.overlay = 0; /* LVGL owns deletion; children are still live here. */
+    g_vp.has_pending_play = 0u;
+    close_video_overlay();
 }
 
 static void request_graceful_exit(void)
@@ -1369,7 +1388,6 @@ static void on_overlay_click(void *event)
 /* --------------------------------------------------------------------------
  * Exact-slice Dynamic MPU Non-Cacheable VPU Heap (proven v1.0.7 core)
  * -------------------------------------------------------------------------- */
-static uint32_t g_patch_a_status = 0u;
 static void *g_vpu_buf = 0;
 static void *g_vpu_heap = 0;
 static void *g_orig_uncache_heap = 0;
@@ -1377,12 +1395,15 @@ static uint32_t g_vpu_b0 = 0u;
 static uint32_t g_vpu_b1 = 0u;
 static void *g_mpu_restore_timer = 0;
 
+#ifndef CANOPUS_HOST
 static uint32_t g_saved_r1_rbar = 0u;
 static uint32_t g_saved_r1_rlar = 0u;
 static uint32_t g_saved_r7_rbar = 0u;
 static uint32_t g_saved_r7_rlar = 0u;
 static uint32_t g_saved_r8_rbar = 0u;
 static uint32_t g_saved_r8_rlar = 0u;
+
+#endif
 
 static uintptr_t vp_fw_addr(uint32_t off)
 {
@@ -1392,6 +1413,7 @@ static uintptr_t vp_fw_addr(uint32_t off)
 
 static uint32_t g_mpu_nc_active = 0u;
 
+#ifndef CANOPUS_HOST
 static int vp_mpu_r15_is_mapped(uint32_t b0)
 {
     volatile uint32_t *mpu_rnr  = (volatile uint32_t *)(uintptr_t)0xE000ED98u;
@@ -1532,6 +1554,8 @@ static void vp_do_restore_mpu_now(void)
     __asm__ volatile ("cpsie i" ::: "memory");
 }
 
+#endif
+
 static void on_mpu_restore_timer(void *t)
 {
     CALL_FW(fn_lv_timer_del_t, FW_LV_TIMER_DEL)(t);
@@ -1558,9 +1582,54 @@ static void vp_restore_mpu_cacheable(void)
     /* Keep wakelock held for 1500ms so mediad finishes async VPU free before MPU restore */
     g_mpu_restore_timer = CALL_FW(fn_lv_timer_create_t, FW_LV_TIMER_CREATE)(on_mpu_restore_timer, 1500u, 0);
     if (!g_mpu_restore_timer) {
+        if (g_vp.ctx && g_vp.ctx->time && g_vp.ctx->time->sleep_ms)
+            g_vp.ctx->time->sleep_ms(g_vp.ctx, 1500u);
         vp_do_restore_mpu_now();
         vp_release_wakelock();
     }
+}
+
+/* On this exact build mm_initialize registers a notifier embedded at
+ * heap+0x168. mm_uninitialize only destroys the pool, semaphore and mutex.
+ * Unlink our node under the same critical section as registration/dispatch
+ * before invalidating the storage. See STANDALONE_MODULES_SAFETY_AUDIT.md. */
+struct vp_heap_notifier {
+    uintptr_t callback;
+    struct vp_heap_notifier *next;
+};
+
+static void vp_unlink_heap_notifier(struct vp_heap_notifier **head,
+                                    struct vp_heap_notifier *owned)
+{
+    while (*head && *head != owned) head = &(*head)->next;
+    if (*head) *head = owned->next;
+}
+
+static void vp_finish_heap_teardown(const struct canopus_context_v1 *ctx)
+{
+    typedef uint32_t (*enter_fn)(void);
+    typedef void (*leave_fn)(uint32_t);
+    typedef void (*uninit_fn)(void *);
+    if (g_mpu_restore_timer) {
+        CALL_FW(fn_lv_timer_del_t, FW_LV_TIMER_DEL)(g_mpu_restore_timer);
+        g_mpu_restore_timer = 0;
+        /* No module callback may survive unload. Preserve the VPU drain
+         * interval synchronously only when unloading during that window. */
+        if (ctx && ctx->time && ctx->time->sleep_ms) ctx->time->sleep_ms(ctx, 1500u);
+    }
+    vp_do_restore_mpu_now();
+    if (g_vpu_heap) {
+        uint32_t flags = CALL_FW(enter_fn, 0x605c190du)();
+        vp_unlink_heap_notifier((struct vp_heap_notifier **)(uintptr_t)0x61ab2dbcu,
+            (struct vp_heap_notifier *)((uint8_t *)g_vpu_heap + 0x168u));
+        CALL_FW(leave_fn, 0x605c1979u)(flags);
+        CALL_FW(uninit_fn, 0x6060d05du)(g_vpu_heap);
+        g_vpu_heap = 0;
+    }
+    if (g_vpu_buf) canopus_fw_heap_free(g_vpu_buf);
+    g_vpu_buf = 0;
+    g_vpu_b0 = g_vpu_b1 = 0u;
+    g_orig_uncache_heap = 0;
 }
 
 static void vp_apply_route_a_patch(void)
@@ -1577,6 +1646,7 @@ static void vp_apply_route_a_patch(void)
         g_orig_uncache_heap = *(void *volatile *)(uintptr_t)0x61be288cu;
     }
 
+    if (!g_orig_uncache_heap) return;
     if (g_vpu_heap && g_vpu_buf) {
         if (g_mpu_nc_active && !vp_mpu_r15_is_mapped(g_vpu_b0)) {
             /* Sleep-resume mpu_init() cleared R15; force fresh Non-Cacheable remap */
@@ -1584,12 +1654,10 @@ static void vp_apply_route_a_patch(void)
         }
         if (!g_mpu_nc_active) {
             if (vp_map_exact_slice_noncacheable(g_vpu_b0, g_vpu_b1) != 0) {
-                g_patch_a_status = 998u;
                 return;
             }
         }
         *(void *volatile *)(uintptr_t)0x61be288cu = g_vpu_heap;
-        g_patch_a_status = g_vpu_b1 - g_vpu_b0;
         return;
     }
 
@@ -1614,19 +1682,20 @@ static void vp_apply_route_a_patch(void)
             uint32_t b0 = ((uint32_t)(uintptr_t)buf + 31u) & ~31u;
             uint32_t b1 = ((uint32_t)(uintptr_t)buf + sz) & ~31u;
             if (vp_map_exact_slice_noncacheable(b0, b1) == 0) {
+                g_vpu_b0 = b0;
                 void *h = fw_mm_init("vpu5m", (void *)(uintptr_t)b0, b1 - b0);
                 if (h) {
                     g_vpu_buf = buf;
-                    g_vpu_b0 = b0;
                     g_vpu_b1 = b1;
                     g_vpu_heap = h;
                     *(void *volatile *)(uintptr_t)0x61be288cu = h;
-                    g_patch_a_status = b1 - b0;
                     return;
                 }
+                vp_do_restore_mpu_now();
+                g_vpu_b0 = 0;
             }
+            canopus_fw_heap_free(buf);
         }
-        g_patch_a_status = 999u;
     }
 }
 
@@ -1637,7 +1706,7 @@ static void vp_pump_tick_cb(void *timer)
 {
     void *fake_ev[4];
     (void)timer;
-    if (!g_vp.video_obj || !g_vp.media_started || g_vp.is_paused) return;
+    if (!g_vp.video_obj || !g_vp.media_started || g_vp.is_paused || g_vp.is_eof) return;
     fake_ev[0] = 0; fake_ev[1] = 0; fake_ev[2] = 0; fake_ev[3] = g_vp.video_obj;
     CALL_FW(fn_lvx_video_frame_cb_t, FW_LVX_VIDEO_FRAME_CB)(fake_ev);
 }
@@ -1665,6 +1734,12 @@ static void vp_diag_tick_cb(void *timer)
     (void)timer;
     if (!g_vp.video_obj) return;
     g_vp.diag_ticks++;
+    if ((g_vp.media_started && g_vp.start_rc != 0) ||
+        (!g_vp.media_started && g_vp.diag_ticks >= 60u)) {
+        vp_set_msg(-9, "start_failed");
+        request_graceful_exit();
+        return;
+    }
 
     /* Watchdog lease check for QuickApp callers (diag_timer runs at 500ms) */
     if (g_vp.ipc_ttl_sec > 0u && !g_vp.exiting) {
@@ -1720,6 +1795,7 @@ static void vp_diag_tick_cb(void *timer)
             vp_ipc_write_status();
         }
     }
+    vp_stop_idle_timers();
 }
 
 static int32_t open_video_overlay(const char *path, const char *options, const struct vp_play_cfg *cfg)
@@ -1789,6 +1865,8 @@ static int32_t open_video_overlay(const char *path, const char *options, const s
     style_prop(overlay, VP_STYLE_BG_OPA, 255u);
     style_prop(overlay, VP_STYLE_RADIUS, 0u);
     g_vp.overlay = overlay;
+    CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
+        overlay, (void *)on_overlay_delete, 35u /* LV_EVENT_DELETE */, 0);
 
     vid = CALL_FW(fn_lvx_video_create_t, FW_LVX_VIDEO_CREATE)(overlay);
     if (!vid) {
@@ -1935,8 +2013,11 @@ static int32_t open_video_overlay(const char *path, const char *options, const s
 
     g_vp.is_playing = 1u;
     g_vp.is_paused = 0u;
+    if (!vp_start_diag()) {
+        close_video_overlay();
+        return -9;
+    }
     vp_acquire_wakelock();
-    g_vp.diag_timer = CALL_FW(fn_lv_timer_create_t, FW_LV_TIMER_CREATE)(vp_diag_tick_cb, 500u, 0);
     return 0;
 }
 
@@ -2036,12 +2117,14 @@ static int vp_json_get_i32(const char *json, const char *key, int32_t *out)
     if (*p == 'f' && vp_starts_with(p, "false")) { *out = 0; return 1; }
     if (*p == '-') { neg = 1; p++; }
     while (*p >= '0' && *p <= '9') {
-        val = val * 10u + (uint32_t)(*p - '0');
+        uint32_t digit = (uint32_t)(*p - '0');
+        if (val > ((uint32_t)INT32_MAX + (uint32_t)neg - digit) / 10u) return 0;
+        val = val * 10u + digit;
         p++;
         digits = 1;
     }
     if (!digits) return 0;
-    *out = neg ? -(int32_t)val : (int32_t)val;
+    *out = val > INT32_MAX ? INT32_MIN : (neg ? -(int32_t)val : (int32_t)val);
     return 1;
 }
 
@@ -2351,6 +2434,7 @@ static void vp_ipc_dispatch(const char *json, const char *dir_path,
         g_vp.ipc_last_seq = (uint32_t)seq_i32;
     }
     g_vp.ipc_cmd_count++;
+    g_vp.ipc_fast_ticks = 40u; /* Allow follow-up commands for 10 s. */
     g_vp.ipc_idle_ticks = 0u;
 
     if (vp_streq(cmd, "ping")) {
@@ -2575,17 +2659,21 @@ static void vp_ipc_tick_cb(void *timer)
 
     g_vp.ipc_tick_count++;
 
-    /* Fast path: poll active caller every 150ms */
+    /* A previous client must not keep the 250 ms file probe alive forever. */
+    int fast = g_vp.overlay || g_vp.has_pending_play || g_vp.ipc_fast_ticks;
+    int discover = (g_vp.ipc_tick_count % VP_IPC_SCAN_DIV) == 0u;
+    if (g_vp.ipc_fast_ticks) g_vp.ipc_fast_ticks--;
+    if (!fast && !discover) return;
     if (g_vp.ipc_has_caller && g_vp.ipc_dir[0] != '\0') {
         if (vp_ipc_try_consume_dir(g_vp.ipc_dir, g_vp.ipc_pkg, g_vp.ipc_is_global)) {
             return;
         }
     }
 
-    /* Discovery path: scan global IPC dir & /data/quickapp/files every ~450ms */
-    if ((g_vp.ipc_tick_count % VP_IPC_SCAN_DIV) != 0u) return;
+    if (!discover) return;
 
-    if (vp_ipc_try_consume_dir(VP_GLOBAL_IPC_DIR, "global", 1u)) {
+    if ((!g_vp.ipc_has_caller || !g_vp.ipc_is_global) &&
+        vp_ipc_try_consume_dir(VP_GLOBAL_IPC_DIR, "global", 1u)) {
         return;
     }
 
@@ -2739,7 +2827,8 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx, struct canopus_ui
     }
 
     if (g_vp.lib_count > 0u) {
-        for (i = 0u; i < g_vp.lib_count && rc == CANOPUS_UI_OK; i++) {
+        for (i = g_vp.lib_start; i < g_vp.lib_count && i < g_vp.lib_start + VP_LIB_PAGE &&
+             rc == CANOPUS_UI_OK; i++) {
             struct canopus_ui_action_row_props_v1 act = {
                 sizeof(act),
                 s_vp_lib[i].name, vp_strlen(s_vp_lib[i].name),
@@ -2748,6 +2837,13 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx, struct canopus_ui
                 1u
             };
             rc = ctx->ui->action_row(tree, 100u + i, &act);
+        }
+        if (rc == CANOPUS_UI_OK && g_vp.lib_count > VP_LIB_PAGE) {
+            const char *label = g_vp.lib_start + VP_LIB_PAGE < g_vp.lib_count ? "下一页" : "回到第一页";
+            struct canopus_ui_action_row_props_v1 act = {
+                sizeof(act), label, vp_strlen(label), 0, 0u, EV_LIB_NEXT, 1u
+            };
+            rc = ctx->ui->action_row(tree, 153u, &act);
         }
     } else if (g_vp.local_path) {
         if (rc == CANOPUS_UI_OK) {
@@ -2989,6 +3085,11 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
         vp_apply_volume(v);
         return render_ui(ctx, ui);
     }
+    if (event->event_id == EV_LIB_NEXT) {
+        g_vp.lib_start += VP_LIB_PAGE;
+        if (g_vp.lib_start >= g_vp.lib_count) g_vp.lib_start = 0u;
+        return render_ui(ctx, ui);
+    }
     if (event->event_id == EV_RESCAN) {
         vp_scan_video_library();
         return render_ui(ctx, ui);
@@ -3017,11 +3118,17 @@ static void ui_on_close(const struct canopus_context_v1 *ctx, void *user_data)
     (void)user_data;
     /* Do NOT close QuickApp-owned playback just because Manager UI closed;
      * only close if no QuickApp caller owns it. */
+    g_vp.ui_open = 0;
+    g_vp.ui_ctx = 0;
     if (!g_vp.ipc_has_caller && g_vp.overlay) {
         close_video_overlay();
     }
-    g_vp.ui_open = 0;
-    g_vp.ui_ctx = 0;
+}
+
+static void ui_on_pause(const struct canopus_context_v1 *ctx, uint32_t route, void *user_data)
+{
+    (void)route;
+    ui_on_close(ctx, user_data);
 }
 
 static const struct canopus_ui_entry_v1 s_ui_entry = {
@@ -3034,7 +3141,7 @@ static const struct canopus_ui_entry_v1 s_ui_entry = {
     0,
     0u,
     0,
-    0,
+    ui_on_pause,
 };
 
 /* --------------------------------------------------------------------------
@@ -3074,14 +3181,19 @@ static int32_t vp_deactivate(const struct canopus_context_v1 *ctx)
 {
     vp_cancel_ui_cooldown();
     vp_ipc_stop_timer();
+    g_vp.ui_open = 0;
+    g_vp.ui_ctx = 0;
     g_vp.has_pending_play = 0u;
-    close_video_overlay();
-    vp_force_release_wakelock();
+    if (g_vp.overlay || g_async_exit_timer) close_video_overlay();
     if (g_reopen_timer) {
         CALL_FW(fn_lv_timer_del_t, FW_LV_TIMER_DEL)(g_reopen_timer);
         g_reopen_timer = 0;
     }
     g_reopen_cooling = 0u;
+    vp_finish_heap_teardown(ctx);
+    vp_release_wakelock();
+    g_vp.ipc_has_caller = 0u;
+    g_vp.ipc_fast_ticks = 0u;
     if (ctx != 0 && ctx->ui != 0 && ctx->ui->set_entry != 0) {
         (void)ctx->ui->set_entry(ctx, 0);
     }

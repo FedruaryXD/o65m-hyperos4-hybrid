@@ -60,10 +60,6 @@
 /* --------------------------------------------------------------------------
  * Verified o65m 3.110.078 Thumb callable addresses (base 0x605C0000)
  * -------------------------------------------------------------------------- */
-#define FW_NUTTX_OPEN                   0x60b75ffdu
-#define FW_NUTTX_READ                   0x60b766cdu
-#define FW_NUTTX_WRITE                  0x60b77a05u
-#define FW_NUTTX_CLOSE                  0x60b728b5u
 
 #define FW_LV_DISPLAY_GET_SCREEN_ACTIVE 0x609b9159u
 #define FW_LV_DISPLAY_GET_LAYER_TOP     0x609b91d9u
@@ -72,8 +68,6 @@
 #define FW_LV_OBJ_GET_WIDTH             0x609afcf5u
 #define FW_LV_OBJ_GET_HEIGHT            0x609afd09u
 #define FW_LV_OBJ_HAS_FLAG              0x609ae4a5u
-#define FW_LV_TIMER_CREATE              0x60a616f5u
-#define FW_LV_TIMER_DEL                 0x60a61769u
 
 #define FW_XWIN_SET_SCROLLBAR_MODE      0x60efae1du
 #define FW_CLASS_XWIN                   0x618f91d0u
@@ -87,7 +81,7 @@
 #define SB_LABEL_TEXT_OFF               0x34u
 
 #define FW_FLASH_START                  0x605c0000u
-#define FW_FLASH_END                    0x61d00000u
+#define FW_FLASH_END                    0x61ab6000u
 
 #define SB_LV_OBJ_FLAG_HIDDEN           (1u << 0)
 #define SB_XWIN_MODE_FIELD_OFF          0x3cu
@@ -110,7 +104,7 @@
 #define SB_O_RDONLY                     0x0001
 #define SB_O_WRONLY                     0x0002
 #define SB_O_CREAT                      0x0004
-#define SB_O_TRUNC                      0x0200
+#define SB_O_TRUNC                      0x0020
 
 #define EV_TOGGLE_ENABLE                101u
 #define EV_TOGGLE_FADE                  102u
@@ -142,10 +136,8 @@ struct sb_cfg_disk {
 
 struct sb_state {
     const struct canopus_context_v1 *ctx;
-    struct canopus_ui_context_v1 *ui_ctx;
     int32_t scan_timer_id;
     void *scan_timer;
-    uint8_t ui_open;
     uint8_t enabled;
     uint8_t always_on;     /* 0 = AUTO fade (proven default), 1 = ON always */
     uint8_t dirty_check;   /* 1 = 脏检测省电(默认), 0 = 每 tick 全扫 */
@@ -599,7 +591,7 @@ static int32_t ui_on_open(const struct canopus_context_v1 *ctx,
                           struct canopus_ui_context_v1 *ui, void *ud)
 {
     (void)ud;
-    g_sb.ctx = ctx; g_sb.ui_ctx = ui; g_sb.ui_open = 1u;
+    g_sb.ctx = ctx;
     return render_ui(ctx, ui);
 }
 
@@ -611,7 +603,6 @@ static int32_t ui_on_event(const struct canopus_context_v1 *ctx,
     if (!event) return CANOPUS_UI_OK;
     if (event->type != CANOPUS_UI_EVENT_ACTIVATE &&
         event->type != CANOPUS_UI_EVENT_VALUE_CHANGED) return CANOPUS_UI_OK;
-    g_sb.ui_ctx = ui;
     if (event->event_id == EV_TOGGLE_ENABLE) {
         g_sb.enabled = g_sb.enabled ? 0u : 1u;
         sb_save_cfg();
@@ -645,13 +636,12 @@ static int32_t ui_on_back(const struct canopus_context_v1 *ctx,
                           struct canopus_ui_context_v1 *ui, void *ud)
 {
     (void)ctx; (void)ui; (void)ud;
-    return CANOPUS_UI_OK;
+    return 1;
 }
 
 static void ui_on_close(const struct canopus_context_v1 *ctx, void *ud)
 {
     (void)ctx; (void)ud;
-    g_sb.ui_open = 0u; g_sb.ui_ctx = 0;
 }
 
 static const struct canopus_ui_entry_v1 s_ui_entry = {
@@ -682,10 +672,10 @@ static int32_t sb_activate(const struct canopus_context_v1 *ctx)
 static int32_t sb_deactivate(const struct canopus_context_v1 *ctx)
 {
     sb_stop_timer();
-    sb_restore_all();
+    if (g_sb.enabled) sb_restore_all();
+    g_sb.enabled = 0u;
     if (ctx && ctx->ui && ctx->ui->set_entry)
         (void)ctx->ui->set_entry(ctx, 0);
-    g_sb.ui_open = 0u; g_sb.ui_ctx = 0;
     return 0;
 }
 

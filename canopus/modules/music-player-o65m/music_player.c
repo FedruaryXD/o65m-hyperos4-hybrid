@@ -30,7 +30,7 @@
  *   - Scans `/data/music/`, `/data/`, and fallback built-in `/resource/misc/media/`
  *     for `.mp3`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.flac`, `.wav` tracks.
  *   - Supports Play/Pause, Prev/Next, Seek +/-15s, List/Single/Once loop modes
- *     with background-safe auto-next timer, wakelock for screen-off playback,
+ *     with background-safe auto-next timer,
  *     and CanopusConnect BLE L2 remote control (`PING/LIST/PLAY/PAUSE/RESUME/
  *     NEXT/PREV/VOL/MODE/STOP/STATUS/LYRIC`).
  */
@@ -55,7 +55,7 @@
 #define MP_SYNC_DEFAULT_URL "http://127.0.0.1:8768"
 
 #define MP_MAX_TRACKS      96u
-#define MP_LIB_PAGE_SIZE   20u
+#define MP_LIB_PAGE_SIZE   7u
 #define MP_SYNC_QUEUE_MAX  48u
 #define MP_NAME_MAX        64u
 #define MP_PATH_MAX        128u
@@ -88,9 +88,6 @@
 #define FW_MP_GET_VOL           0x60d8f965u
 #define FW_MEDIA_GRAPH_SEND_CMD 0x60d8f39du
 
-#define FW_WL_CREATE            0x60f0498du
-#define FW_WL_ACQUIRE           0x60f04ae1u
-#define FW_WL_RELEASE           0x60f04badu
 
 #ifndef FW_NUTTX_OPEN
 #define FW_NUTTX_OPEN           0x60b75ffdu
@@ -200,8 +197,6 @@ typedef int   (*fn_mp_seek_t)(void *h, uint32_t msec);
 typedef int   (*fn_mp_get_u32_t)(void *h, uint32_t *out);
 typedef int   (*fn_mg_send_cmd_t)(const char *target, const char *cmd, const char *arg,
                                   char *res, int res_len);
-typedef void *(*fn_wl_create_t)(const char *name);
-typedef void  (*fn_wl_op_t)(void *wl);
 typedef int   (*fn_nuttx_open_t)(const char *path, int oflag, ...);
 typedef int   (*fn_nuttx_read_t)(int fd, void *buf, uint32_t nbytes);
 typedef int64_t (*fn_nuttx_lseek_t)(int fd, int64_t offset, int whence);
@@ -1202,14 +1197,13 @@ static struct {
     struct canopus_ui_context_v1    *ui_ctx;
     const o65m_mvg_api_v1_t         *mvg_api;
     uint8_t  inited;
+    uint8_t  mvg_checked;
     uint8_t  ui_open;
     uint8_t  ui_view;
 
-    /* Persistent mediad handle, route & wakelock */
+    /* Persistent mediad handle & route */
     void    *mp;
-    void    *wl;
     uint8_t  route;
-    uint8_t  wl_held;
     uint8_t  playing;
     uint8_t  paused;
     uint8_t  play_mode;
@@ -1403,6 +1397,11 @@ static const char *mp_route_id(uint8_t route)
 
 static int call_mp_set_volume_bits(void *handle, uint32_t f32_bits)
 {
+#ifdef CANOPUS_HOST
+    (void)handle;
+    (void)f32_bits;
+    return -1;
+#else
     register void *r0 __asm__("r0") = handle;
     register uint32_t r1 __asm__("r1") = f32_bits;
     register uint32_t r2 __asm__("r2") = FW_MP_SET_VOL;
@@ -1426,6 +1425,7 @@ static int call_mp_set_volume_bits(void *handle, uint32_t f32_bits)
         : "r3", "r12", "memory", "cc"
     );
     return (int)(intptr_t)r0;
+#endif
 }
 
 /*
@@ -1445,6 +1445,9 @@ static const o65m_mvg_api_v1_t *mp_get_mvg_api(const struct canopus_context_v1 *
         s_pl.mvg_api->version == O65M_MVG_ABI_VERSION) {
         return s_pl.mvg_api;
     }
+    /* Cache misses too. Retry on the next page open or activation. */
+    if (!s_pl.mvg_api && s_pl.mvg_checked) return 0;
+    s_pl.mvg_checked = 1u;
     s_pl.mvg_api = o65m_mvg_discover_api(ctx);
     return s_pl.mvg_api;
 }
@@ -1495,9 +1498,7 @@ static void mp_sync_vol_from_core(const struct canopus_context_v1 *ctx)
         if (s_pl.mp != 0 && s_pl.route == MP_ROUTE_OFFLOAD) {
             (void)call_mp_set_volume_bits(s_pl.mp, k_vol_101_f32[s_pl.vol_pct]);
         }
-        if (s_pl.fs_open) {
-            mp_fs_sync_vol_ui();
-        }
+        /* Auto-next can run screen-off. The foreground tick paints volume. */
     }
 }
 
@@ -1650,8 +1651,10 @@ static void mp_load_cfg(const struct canopus_context_v1 *ctx)
     }
 
     s_pl.sync_base_url[0] = '\0';
-    if (ctx->fs->read_all(ctx, MP_SYNC_CFG_FILE, s_pl.sync_base_url,
-                          (uint32_t)sizeof(s_pl.sync_base_url) - 1u) > 0) {
+    n = ctx->fs->read_all(ctx, MP_SYNC_CFG_FILE, s_pl.sync_base_url,
+                          (uint32_t)sizeof(s_pl.sync_base_url) - 1u);
+    if (n > 0 && (uint32_t)n < sizeof(s_pl.sync_base_url)) {
+        s_pl.sync_base_url[n] = '\0';
         uint32_t sl = mp_strlen(s_pl.sync_base_url);
         while (sl > 0u && (s_pl.sync_base_url[sl - 1u] == '\r' ||
                            s_pl.sync_base_url[sl - 1u] == '\n' ||
@@ -1692,29 +1695,8 @@ static void mp_save_sync_url(const struct canopus_context_v1 *ctx)
                              mp_strlen(s_pl.sync_base_url));
 }
 
-/* ---- Wakelock ---- */
-
-static void mp_hold_wakelock(void)
-{
-    if (s_pl.wl == 0) {
-        fn_wl_create_t fn_create = (fn_wl_create_t)(uintptr_t)FW_WL_CREATE;
-        s_pl.wl = fn_create("music_player");
-    }
-    if (s_pl.wl != 0 && !s_pl.wl_held) {
-        fn_wl_op_t fn_acq = (fn_wl_op_t)(uintptr_t)FW_WL_ACQUIRE;
-        fn_acq(s_pl.wl);
-        s_pl.wl_held = 1u;
-    }
-}
-
-static void mp_release_wakelock(void)
-{
-    if (s_pl.wl != 0 && s_pl.wl_held) {
-        fn_wl_op_t fn_rel = (fn_wl_op_t)(uintptr_t)FW_WL_RELEASE;
-        fn_rel(s_pl.wl);
-        s_pl.wl_held = 0u;
-    }
-}
+/* The o65m wakelock_create(level, tag) accepts only display levels 6/26.
+ * Leave screen-off audio power management to mediad. */
 
 /* ---- Music library scanner ---- */
 
@@ -1828,7 +1810,6 @@ static void mp_close_handle(void)
     s_pl.ui_last_sec = 0xFFFFFFFFu;
     s_lrc.cur_idx = -1;
     s_pl.island_dirty = 1u;
-    mp_release_wakelock();
     mp_sync_timers(s_pl.ctx);
 }
 
@@ -1905,7 +1886,6 @@ static int mp_play_index(uint32_t idx)
 {
     fn_mp_prepare_t fn_prep = (fn_mp_prepare_t)(uintptr_t)FW_MP_PREPARE;
     fn_mp_simple_t fn_start = (fn_mp_simple_t)(uintptr_t)FW_MP_START;
-    fn_mp_simple_t fn_reset = (fn_mp_simple_t)(uintptr_t)FW_MP_RESET;
     int rc;
 
     if (s_pl.track_count == 0u) {
@@ -1924,10 +1904,8 @@ static int mp_play_index(uint32_t idx)
     mp_load_tags_for_index(s_pl.ctx, idx);
     mp_load_lyrics_for_index(s_pl.ctx, idx);
 
-    mp_hold_wakelock();
     rc = mp_ensure_handle();
     if (rc < 0) {
-        mp_release_wakelock();
         s_pl.last_rc = rc;
         return rc;
     }
@@ -1937,15 +1915,13 @@ static int mp_play_index(uint32_t idx)
     rc = fn_prep(s_pl.mp, s_pl.tracks[idx].path, 0);
     if (rc < 0) {
         mp_close_handle();
-        mp_hold_wakelock();
         rc = mp_ensure_handle();
         if (rc == 0) {
             rc = fn_prep(s_pl.mp, s_pl.tracks[idx].path, 0);
         }
         if (rc < 0) {
             s_pl.last_rc = rc;
-            if (s_pl.mp != 0) (void)fn_reset(s_pl.mp);
-            mp_release_wakelock();
+            mp_close_handle();
             return rc;
         }
     }
@@ -1956,8 +1932,7 @@ static int mp_play_index(uint32_t idx)
     rc = fn_start(s_pl.mp);
     s_pl.last_rc = rc;
     if (rc < 0) {
-        (void)fn_reset(s_pl.mp);
-        mp_release_wakelock();
+        mp_close_handle();
         return rc;
     }
 
@@ -1996,13 +1971,11 @@ static void mp_toggle_play_pause(void)
         if (s_pl.last_rc == 0) {
             s_pl.paused = 1u;
             s_pl.playing = 0u;
-            mp_release_wakelock();
             mp_save_cfg(s_pl.ctx);
             mp_sync_timers(s_pl.ctx);
         }
     } else if (s_pl.mp != 0 && s_pl.paused) {
         fn_mp_simple_t fn_start = (fn_mp_simple_t)(uintptr_t)FW_MP_START;
-        mp_hold_wakelock();
         mp_sync_vol_from_core(s_pl.ctx);
         mp_apply_unity_filter_gain();
         mp_apply_volume();
@@ -2013,7 +1986,6 @@ static void mp_toggle_play_pause(void)
             s_pl.bt_auto_paused = 0u;
             mp_sync_timers(s_pl.ctx);
         } else {
-            mp_release_wakelock();
             mp_sync_timers(s_pl.ctx);
         }
     } else {
@@ -2024,13 +1996,14 @@ static void mp_toggle_play_pause(void)
 static void mp_seek_delta(int32_t delta_ms)
 {
     fn_mp_seek_t fn_seek = (fn_mp_seek_t)(uintptr_t)FW_MP_SEEK;
-    int32_t target;
+    int64_t target;
     if (s_pl.mp == 0 || (!s_pl.playing && !s_pl.paused)) return;
     mp_poll_progress();
-    target = (int32_t)s_pl.last_pos_ms + delta_ms;
+    target = (int64_t)s_pl.last_pos_ms + delta_ms;
+    if (target > UINT32_MAX) target = UINT32_MAX;
     if (target < 0) target = 0;
     if (s_pl.last_dur_ms > 0u && (uint32_t)target > s_pl.last_dur_ms) {
-        target = (int32_t)s_pl.last_dur_ms;
+        target = s_pl.last_dur_ms;
     }
     s_pl.last_rc = fn_seek(s_pl.mp, (uint32_t)target);
     if (s_pl.last_rc == 0) {
@@ -2293,9 +2266,11 @@ static int mp_start_sync(const char *override_url)
     s_pl.sync_ok = 0u;
     s_pl.sync_fail = 0u;
     s_pl.sync_skip = 0u;
-    if (mp_launch_sync_manifest() != 0) {
+    mp_sync_timers(s_pl.ctx);
+    if (s_pl.poll_timer_id < 0 || mp_launch_sync_manifest() != 0) {
         s_pl.sync_active = 0u;
         s_pl.sync_phase = 0u;
+        mp_sync_timers(s_pl.ctx);
         return -2;
     }
     s_pl.island_dirty = 1u;
@@ -2326,7 +2301,7 @@ static void mp_poll_sync_task(void)
         if (wr == 0) return; /* still running */
         s_pl.sync_pid = -1;
         if (s_pl.sync_phase == 1u) {
-            mp_parse_downloaded_manifest();
+            if (wr > 0 && st == 0) mp_parse_downloaded_manifest();
             if (s_pl.sync_total == 0u) {
                 s_pl.sync_active = 0u;
                 s_pl.sync_phase = 0u;
@@ -2670,6 +2645,14 @@ static void *mp_fs_make_btn(void *parent, int32_t w, int32_t h, uint32_t align,
     return btn;
 }
 
+static void mp_fs_on_delete(void *event)
+{
+    (void)event;
+    if (!s_pl.fs_root) return; /* explicit close already owns cleanup */
+    s_pl.fs_root = 0;
+    mp_close_fullscreen(s_pl.ctx);
+}
+
 static void mp_open_fullscreen(const struct canopus_context_v1 *ctx)
 {
     void *top, *root, *wheel, *spacer, *seek_hit, *seek_bg, *seek_fill, *vbg, *vfill;
@@ -2694,6 +2677,13 @@ static void mp_open_fullscreen(const struct canopus_context_v1 *ctx)
     if (root == 0) return;
     s_pl.fs_root = root;
     s_pl.fs_open = 1u;
+    ((fn_lv_obj_add_event_cb_t)(uintptr_t)FW_LV_OBJ_ADD_EVENT_CB)(
+        root, mp_fs_on_delete, 35u /* LV_EVENT_DELETE */, 0);
+    mp_sync_timers(ctx);
+    if (s_pl.fg_timer_id < 0) {
+        mp_close_fullscreen(ctx);
+        return;
+    }
 
     ((fn_lv_obj_remove_style_all_t)(uintptr_t)FW_LV_OBJ_REMOVE_STYLE_ALL)(root);
     ((fn_lv_obj_set_size_t)(uintptr_t)FW_LV_OBJ_SET_SIZE)(root, MP_LV_SCREEN_W, MP_LV_SCREEN_H);
@@ -2863,7 +2853,9 @@ static void mp_close_fullscreen(const struct canopus_context_v1 *ctx)
         s_pl.cfg_dirty = 0u;
     }
     if (s_pl.fs_root != 0) {
-        ((fn_lv_obj_delete_t)(uintptr_t)FW_LV_OBJ_DELETE)(s_pl.fs_root);
+        void *root = s_pl.fs_root;
+        s_pl.fs_root = 0;
+        ((fn_lv_obj_delete_t)(uintptr_t)FW_LV_OBJ_DELETE)(root);
     }
     s_pl.fs_root = 0;
     s_pl.fs_title_lbl = 0;
@@ -2995,6 +2987,7 @@ static void mp_sync_island(const struct canopus_context_v1 *ctx, int force)
     mvg = mp_get_mvg_api(ctx);
     if (mvg == 0 || !o65m_mvg_has_media_island(mvg)) {
         s_pl.island_pill_id = 0u;
+        s_pl.island_dirty = 0u;
         return;
     }
 
@@ -3039,11 +3032,9 @@ static void mp_sync_island(const struct canopus_context_v1 *ctx, int force)
         s_pl.island_last_track_idx = s_pl.cur_index;
         s_pl.island_last_sec       = cur_sec;
         s_pl.island_last_vol       = s_pl.vol_pct;
-    } else if (rc == 0) {
-        s_pl.island_pill_id = 0u;
-        s_pl.island_dirty   = 1u;
     } else {
         s_pl.island_pill_id = 0u;
+        s_pl.island_dirty = 0u;
     }
 }
 
@@ -3064,7 +3055,6 @@ static void mp_on_poll_tick(const struct canopus_context_v1 *ctx,
             s_pl.paused = 1u;
             s_pl.playing = 0u;
             s_pl.bt_auto_paused = 1u;
-            mp_release_wakelock();
             mp_save_cfg(ctx);
             s_pl.island_dirty = 1u;
         }
@@ -3084,7 +3074,6 @@ static void mp_on_poll_tick(const struct canopus_context_v1 *ctx,
     if (s_pl.need_auto_next) {
         s_pl.need_auto_next = 0u;
         if (s_pl.track_count == 0u) {
-            mp_release_wakelock();
             s_pl.island_dirty = 1u;
         } else if (s_pl.play_mode == MP_MODE_LOOP_ONE) {
             (void)mp_play_index(s_pl.cur_index);
@@ -3093,8 +3082,6 @@ static void mp_on_poll_tick(const struct canopus_context_v1 *ctx,
             (void)mp_play_index(next);
         } else if (s_pl.play_mode == MP_MODE_LOOP_ALL) {
             (void)mp_play_index((s_pl.cur_index + 1u) % s_pl.track_count);
-        } else {
-            mp_release_wakelock();
         }
         s_pl.island_dismissed = 0u;
         s_pl.island_dirty = 1u;
@@ -3105,13 +3092,15 @@ static void mp_on_poll_tick(const struct canopus_context_v1 *ctx,
 
 static int mp_need_fg_timer(void)
 {
-    if (s_pl.ui_open || s_pl.fs_open || s_pl.fs_close_pending || s_pl.sync_need_rescan) {
+    if (s_pl.fs_open || s_pl.fs_close_pending || s_pl.sync_need_rescan) {
         return 1;
     }
-    if (s_pl.island_pill_id != 0u || (s_pl.island_dirty && !s_pl.island_dismissed)) {
+    if (s_pl.ui_open) return s_pl.playing || s_pl.island_dirty;
+    if ((s_pl.island_pill_id && !s_pl.paused) || (s_pl.island_dirty && !s_pl.island_dismissed)) {
         return 1;
     }
-    if ((s_pl.playing || s_pl.paused) && !s_pl.island_dismissed) {
+    if (s_pl.playing && !s_pl.island_dismissed &&
+        (!s_pl.mvg_checked || o65m_mvg_has_media_island(s_pl.mvg_api))) {
         return 1;
     }
     return 0;
@@ -3169,7 +3158,10 @@ static void mp_on_fg_tick(const struct canopus_context_v1 *ctx,
             s_pl.island_dirty = 0u;
             mp_refresh_ui_if_open();
         }
-        if (!s_pl.playing) return;
+        if (!s_pl.playing) {
+            mp_sync_timers(ctx);
+            return;
+        }
         mp_poll_progress();
         {
             int32_t new_lrc = mp_lrc_find_index(s_pl.last_pos_ms);
@@ -3232,7 +3224,8 @@ static void mp_sync_timers(const struct canopus_context_v1 *ctx)
                 ctx->time->timer_set_background != 0) {
                 (void)ctx->time->timer_set_background(ctx, s_pl.poll_timer_id, 1);
             }
-            (void)ctx->time->timer_start(ctx, s_pl.poll_timer_id);
+            if (ctx->time->timer_start(ctx, s_pl.poll_timer_id) != 0)
+                mp_destroy_timer(ctx, &s_pl.poll_timer_id);
         }
     }
 
@@ -3242,7 +3235,8 @@ static void mp_sync_timers(const struct canopus_context_v1 *ctx)
                ctx->time->timer_create != 0 && ctx->time->timer_start != 0) {
         s_pl.fg_timer_id = ctx->time->timer_create(ctx, MP_POLL_MS, 1, mp_on_fg_tick, 0);
         if (s_pl.fg_timer_id >= 0) {
-            (void)ctx->time->timer_start(ctx, s_pl.fg_timer_id);
+            if (ctx->time->timer_start(ctx, s_pl.fg_timer_id) != 0)
+                mp_destroy_timer(ctx, &s_pl.fg_timer_id);
         }
     }
 }
@@ -3442,6 +3436,7 @@ static void mp_on_connect_msg(const struct canopus_context_v1 *ctx,
     } else {
         mp_send_text(ctx, "ERR UNKNOWN_CMD");
     }
+    mp_sync_timers(ctx);
 }
 
 /* ---- Native Canopus Manager UI ---- */
@@ -3694,7 +3689,7 @@ static int32_t render_library_ui(const struct canopus_context_v1 *ctx,
     end = start + MP_LIB_PAGE_SIZE;
     if (end > s_pl.track_count) end = s_pl.track_count;
 
-    /* Respect CANOPUS_UI_MAX_NODES=32: page(1) + sec(1) + 4 actions + <=20 tracks = 26 max */
+    /* Budget for 7 full name/path pairs plus controls in the 1536-byte UI pool. */
     {
         struct canopus_ui_navigation_page_props_v1 page = {
             sizeof(page), "本地曲库", mp_strlen("本地曲库")
@@ -3938,6 +3933,7 @@ static int32_t ui_on_open(const struct canopus_context_v1 *ctx,
                           struct canopus_ui_context_v1 *ui, void *user_data)
 {
     (void)user_data;
+    s_pl.mvg_checked = 0u;
     mp_sync_vol_from_core(ctx);
     s_pl.ctx = ctx;
     s_pl.ui_ctx = ui;
@@ -4152,12 +4148,26 @@ static void ui_on_close(const struct canopus_context_v1 *ctx, void *user_data)
     s_pl.ui_open = 0u;
     s_pl.ui_view = MP_VIEW_MAIN;
     s_pl.ui_ctx = 0;
-    if (!s_pl.fs_open && (s_pl.playing || s_pl.paused)) {
+    if (s_pl.fs_open) {
+        mp_close_fullscreen(ctx);
+        return;
+    }
+    if (s_pl.playing || s_pl.paused) {
         s_pl.island_dismissed = 0u;
         mp_poll_progress();
         s_lrc.cur_idx = mp_lrc_find_index(s_pl.last_pos_ms);
         mp_sync_island(ctx, 1);
     }
+    mp_sync_timers(ctx);
+}
+
+static void ui_on_pause(const struct canopus_context_v1 *ctx, uint32_t route, void *user_data)
+{
+    (void)route;
+    (void)user_data;
+    s_pl.ui_ctx = 0;
+    s_pl.ui_open = 0u;
+    mp_close_fullscreen(ctx);
     mp_sync_timers(ctx);
 }
 
@@ -4168,7 +4178,7 @@ static const struct canopus_ui_entry_v1 s_ui_entry = {
     ui_on_event,
     ui_on_back,
     ui_on_close,
-    0, 0u, 0, 0,
+    0, 0u, 0, ui_on_pause,
 };
 
 /* ---- Module lifecycle ---- */
@@ -4203,6 +4213,7 @@ static int32_t mod_activate(const struct canopus_context_v1 *ctx)
 {
     (void)mod_prepare(ctx);
     s_pl.shutting_down = 0u;
+    s_pl.mvg_checked = 0u;
     mp_load_cfg(ctx);
     {
         const o65m_mvg_api_v1_t *mvg = mp_get_mvg_api(ctx);
@@ -4224,7 +4235,11 @@ static int32_t mod_activate(const struct canopus_context_v1 *ctx)
 
 static int32_t mod_deactivate(const struct canopus_context_v1 *ctx)
 {
+    if (s_pl.shutting_down) return 0;
     s_pl.shutting_down = 1u;
+    s_pl.ui_open = 0u;
+    s_pl.ui_ctx = 0;
+    s_pl.sync_need_rescan = 0u;
     mp_stop_poll_timer(ctx);
     if (s_pl.sync_pid > 0) {
         int st = 0;

@@ -1268,14 +1268,16 @@ static int32_t rec_send_chunk_frame(const struct canopus_context_v1 *ctx,
 static void rec_stop_curl_timer(void)
 {
     if (g_rec.curl_timer_id >= 0 && g_rec.ctx != 0 && g_rec.ctx->time != 0) {
-        (void)g_rec.ctx->time->timer_stop(g_rec.ctx, g_rec.curl_timer_id);
-        (void)g_rec.ctx->time->timer_destroy(g_rec.ctx, g_rec.curl_timer_id);
+        if (g_rec.ctx->time->timer_stop) (void)g_rec.ctx->time->timer_stop(g_rec.ctx, g_rec.curl_timer_id);
+        if (g_rec.ctx->time->timer_destroy) (void)g_rec.ctx->time->timer_destroy(g_rec.ctx, g_rec.curl_timer_id);
     }
     g_rec.curl_timer_id = -1;
 }
 
-static void rec_refresh_ui_if_open(void)
+static void rec_refresh_on_ui(const struct canopus_context_v1 *ctx, void *data)
 {
+    (void)ctx;
+    (void)data;
     if (g_rec.ui_open && g_rec.ui_ctx != 0 && g_rec.ctx != 0) {
         void *act_scr = CALL_FW(rec_fn_lv_screen_active_t, REC_FW_LV_SCREEN_ACTIVE)((void *)0);
         if (g_rec.ui_scr == 0 || act_scr != g_rec.ui_scr) {
@@ -1288,10 +1290,19 @@ static void rec_refresh_ui_if_open(void)
     }
 }
 
-static void rec_ensure_curl_timer(void)
+static void rec_refresh_ui_if_open(void)
+{
+    /* Curl and Connect may run while LVGL is suspended. Recheck page
+     * ownership inside the foreground job, never capture a borrowed ui. */
+    const struct canopus_context_v1 *ctx = g_rec.ctx;
+    if (g_rec.ui_open && ctx && ctx->ui && ctx->ui->post)
+        (void)ctx->ui->post(ctx, rec_refresh_on_ui, 0);
+}
+
+static int rec_ensure_curl_timer(void)
 {
     if (g_rec.curl_timer_id >= 0) {
-        return;
+        return 1;
     }
     if (g_rec.ctx != 0 && g_rec.ctx->time != 0 &&
         g_rec.ctx->time->timer_create != 0 && g_rec.ctx->time->timer_start != 0) {
@@ -1303,9 +1314,11 @@ static void rec_ensure_curl_timer(void)
                 g_rec.ctx->time->timer_set_background != 0) {
                 (void)g_rec.ctx->time->timer_set_background(g_rec.ctx, tid, 1);
             }
-            (void)g_rec.ctx->time->timer_start(g_rec.ctx, tid);
+            if (g_rec.ctx->time->timer_start(g_rec.ctx, tid) == 0) return 1;
+            rec_stop_curl_timer();
         }
     }
+    return 0;
 }
 
 static int rec_parse_probe_file(uint32_t *offset_out)
@@ -1455,7 +1468,6 @@ static int rec_launch_upload_task(void)
     g_rec.push_phase = REC_PHASE_UPLOAD;
     g_rec.push_cooldown = 0u;
     g_rec.push_state = REC_PUSH_RUNNING;
-    rec_ensure_curl_timer();
     return 0;
 }
 
@@ -1716,6 +1728,11 @@ static void rec_start_next_push(void)
     uint32_t fsz;
     int pid;
 
+    /* Reserve the reaper before creating any probe or upload child. */
+    if (!rec_ensure_curl_timer()) {
+        g_rec.push_state = REC_PUSH_ERROR;
+        return;
+    }
     while (g_rec.push_index < g_rec.push_total) {
         fname = g_rec.push_queue[g_rec.push_index];
         if (!rec_build_push_path(g_rec.curl_src_path, (uint32_t)sizeof(g_rec.curl_src_path),
@@ -1784,7 +1801,6 @@ static void rec_start_next_push(void)
             g_rec.push_phase = REC_PHASE_PROBE;
             g_rec.push_cooldown = 0u;
             g_rec.push_state = REC_PUSH_RUNNING;
-            rec_ensure_curl_timer();
             return;
         }
 
@@ -2383,7 +2399,6 @@ static void rec_start_next_music_dl(void)
             g_rec.curl_pid = pid;
             g_rec.push_phase = REC_PHASE_MUSIC_DL;
             g_rec.push_state = REC_PUSH_RUNNING;
-            rec_ensure_curl_timer();
             return;
         }
         g_rec.push_fail++;
@@ -2409,6 +2424,10 @@ static int rec_begin_pull_media(uint8_t is_video)
         return -4;
     }
 
+    if (!rec_ensure_curl_timer()) {
+        g_rec.push_state = REC_PUSH_ERROR;
+        return -2;
+    }
     (void)vfs_unlink(REC_MUSIC_LIST_TMP);
     g_rec.curl_dst_url[0] = '\0';
     pos = rec_append_str(g_rec.curl_dst_url, 0u, (uint32_t)sizeof(g_rec.curl_dst_url),
@@ -2442,6 +2461,7 @@ static int rec_begin_pull_media(uint8_t is_video)
         "rec_mus_ls", CURL_TASK_PRIO, CURL_TASK_STACK,
         (fn_main_t)(uintptr_t)FW_CURL_MAIN, argv_list);
     if (pid <= 0) {
+        rec_stop_curl_timer();
         g_rec.push_fail = 1u;
         g_rec.push_state = REC_PUSH_ERROR;
         return -2;
@@ -2449,7 +2469,6 @@ static int rec_begin_pull_media(uint8_t is_video)
     g_rec.curl_pid = pid;
     g_rec.push_phase = REC_PHASE_MUSIC_LIST;
     g_rec.push_state = REC_PUSH_RUNNING;
-    rec_ensure_curl_timer();
     return 1;
 }
 
@@ -2498,7 +2517,10 @@ static void rec_pump_schedule(const struct canopus_context_v1 *ctx)
         }
     }
     g_rec.pump_active = 1u;
-    (void)ctx->time->timer_start(ctx, g_rec.pump_timer_id);
+    if (ctx->time->timer_start(ctx, g_rec.pump_timer_id) != 0) {
+        rec_pump_destroy(ctx);
+        rec_send_text(ctx, "ERR TIMER");
+    }
 }
 
 static void rec_pump_step(const struct canopus_context_v1 *ctx)
@@ -2553,7 +2575,7 @@ static void rec_pump_step(const struct canopus_context_v1 *ctx)
         }
         if (rc != 0) {
             /* Listener gone or disconnected. */
-            rec_pump_stop(ctx);
+            rec_close_active(ctx);
             return;
         }
 
@@ -2706,7 +2728,7 @@ static void rec_handle_open(const struct canopus_context_v1 *ctx, const char *na
     }
 
     sz = vfs_lseek(fd, 0, NUTTX_SEEK_END);
-    if (sz < 0) {
+    if (sz < 0 || sz > UINT32_MAX) {
         (void)vfs_close(fd);
         rec_send_text(ctx, "ERR SEEK_FAILED");
         return;
@@ -4063,6 +4085,12 @@ static void ui_on_close(const struct canopus_context_v1 *ctx, void *user_data)
     g_rec.ui_scr = 0;
 }
 
+static void ui_on_pause(const struct canopus_context_v1 *ctx, uint32_t route, void *user_data)
+{
+    (void)route;
+    ui_on_close(ctx, user_data);
+}
+
 static const struct canopus_ui_entry_v1 s_ui_entry = {
     sizeof(struct canopus_ui_entry_v1),
     "录音与日志导出",
@@ -4073,7 +4101,7 @@ static const struct canopus_ui_entry_v1 s_ui_entry = {
     0,
     0u,
     0,
-    0,
+    ui_on_pause,
 };
 
 /* ---- Canopus module lifecycle ---- */
@@ -4089,13 +4117,11 @@ static int32_t rec_activate(const struct canopus_context_v1 *ctx)
     rec_ensure_init(ctx);
     rec_load_server_url(ctx);
     rec_load_failed_list(ctx);
-    if (ctx != 0 && ctx->ui != 0 && ctx->ui->set_entry != 0) {
+    if (!ctx || !ctx->connect || !ctx->connect->listen) return -1;
+    int32_t rc = ctx->connect->listen(ctx, rec_on_connect_msg, 0);
+    if (rc == 0 && ctx->ui && ctx->ui->set_entry)
         (void)ctx->ui->set_entry(ctx, &s_ui_entry);
-    }
-    if (ctx == 0 || ctx->connect == 0 || ctx->connect->listen == 0) {
-        return -1;
-    }
-    return ctx->connect->listen(ctx, rec_on_connect_msg, 0);
+    return rc;
 }
 
 static int32_t rec_deactivate(const struct canopus_context_v1 *ctx)

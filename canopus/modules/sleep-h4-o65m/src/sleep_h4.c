@@ -181,6 +181,7 @@ static void                            *s_poll_timer = 0;
 static uint8_t  s_ui_open = 0u;
 static uint8_t  s_view = VIEW_MAIN;
 static uint8_t  s_was_running = 0u;
+static uint8_t  s_running_ticks = 0u;
 static uint8_t  s_poll_ticks_left = 0u;
 static uint8_t  s_sync_oct[4] = { 192u, 168u, 1u, 100u };
 static uint16_t s_sync_port = 8765u;
@@ -576,6 +577,7 @@ static void stop_poll_timer(void)
         s_poll_timer = 0;
     }
     s_poll_ticks_left = 0u;
+    s_was_running = 0u;
 }
 
 static void poll_timer_cb(void *timer)
@@ -594,6 +596,11 @@ static void poll_timer_cb(void *timer)
     refresh_hrv_live_only(s_ctx);
 
     if (s_hrv.running) {
+        /* A crashed daemon can leave run=1 on disk indefinitely. */
+        if (++s_running_ticks >= 90u) {
+            stop_poll_timer();
+            return;
+        }
         s_was_running = 1u;
     } else {
         if (s_was_running) {
@@ -631,8 +638,10 @@ static void start_poll_timer(uint8_t min_ticks)
         s_poll_ticks_left = min_ticks;
     }
     if (s_poll_timer == 0) {
+        s_running_ticks = 0u;
         s_poll_timer = ((fn_lv_timer_create_t)(uintptr_t)FW_LV_TIMER_CREATE)(
             poll_timer_cb, 1000u, 0);
+        if (!s_poll_timer) stop_poll_timer();
     }
 }
 
@@ -730,6 +739,13 @@ static void close_os4_anim_overlay(void)
     s_os4_seg_cnt = 0u;
     for (i = 0u; i < OS4_HYP_MAX_SEG; i++) s_os4_seg_objs[i] = 0;
     for (i = 0u; i < 4u; i++) s_os4_stack_objs[i] = 0;
+}
+
+static void os4_on_delete(void *event)
+{
+    (void)event;
+    s_os4_root = 0;
+    close_os4_anim_overlay();
 }
 
 static void os4_on_overlay_click(void *e)
@@ -877,6 +893,8 @@ static void open_os4_anim_overlay(void)
 
     s_os4_root = OS4_CALL_FW(fn_lv_obj_create_t, FW_LV_OBJ_CREATE)(top, (const void *)0);
     if (s_os4_root == 0) return;
+    OS4_CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
+        s_os4_root, (void *)os4_on_delete, 35u /* LV_EVENT_DELETE */, 0);
     os4_style_box(s_os4_root, 0x070914u, 0u, 0u);
     OS4_CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(s_os4_root, OS4_SCR_W, OS4_SCR_H);
     OS4_CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(s_os4_root, OS4_ALIGN_CENTER, 0, 0);
@@ -1124,6 +1142,7 @@ static void open_os4_anim_overlay(void)
     s_os4_frame = 0u;
     s_os4_timer = OS4_CALL_FW(fn_lv_timer_create_t, FW_LV_TIMER_CREATE)(
         os4_anim_timer_cb, 16u, 0);
+    if (!s_os4_timer) close_os4_anim_overlay();
 }
 
 static const char *hrv_mode_label(uint32_t mode)
@@ -2255,6 +2274,12 @@ static void on_close(const struct canopus_context_v1 *ctx, void *user_data)
     stop_poll_timer();
 }
 
+static void ui_on_pause(const struct canopus_context_v1 *ctx, uint32_t route, void *user_data)
+{
+    (void)route;
+    on_close(ctx, user_data);
+}
+
 static const struct canopus_ui_entry_v1 s_ui_entry = {
     sizeof(struct canopus_ui_entry_v1),
     "睡眠 H4",
@@ -2265,7 +2290,7 @@ static const struct canopus_ui_entry_v1 s_ui_entry = {
     0,
     0,
     0,
-    0,
+    ui_on_pause,
 };
 
 static const struct canopus_app_entry_v1 s_launcher_entry = {

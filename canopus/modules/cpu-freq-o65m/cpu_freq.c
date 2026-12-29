@@ -298,7 +298,8 @@ static void native_qos_set(uint32_t mhz, uint32_t now_ms, uint32_t hold_ms)
         }
     }
     if (s_state.qos_req != 0) {
-        s_state.qos_deadline_ms = (hold_ms > 0u) ? (now_ms + hold_ms) : 0u;
+        s_state.qos_deadline_ms = hold_ms ? now_ms + hold_ms : 0u;
+        if (hold_ms && !s_state.qos_deadline_ms) s_state.qos_deadline_ms = 1u;
     }
 }
 
@@ -310,6 +311,10 @@ static void apply_active_policy(const struct canopus_context_v1 *ctx, int is_wak
     }
     if (s_state.policy == POLICY_ALWAYS) {
         native_qos_set(s_state.tier_mhz, now_monotonic_ms(ctx), 0u);
+    } else if (s_state.fg_timer_id < 0 || !ctx || !ctx->time ||
+               !ctx->time->monotonic_ms) {
+        /* Never hold a temporary vote without its expiry clock. */
+        native_qos_release();
     } else if (is_wake) {
         native_qos_set(s_state.tier_mhz, now_monotonic_ms(ctx), NATIVE_HOLD_MS);
     }
@@ -328,7 +333,8 @@ static void on_fg_tick(const struct canopus_context_v1 *ctx, int32_t timer_id, v
     (void)user_data;
     if (ctx == 0 || ctx->time == 0 || ctx->time->monotonic_ms == 0) return;
     now = ctx->time->monotonic_ms(ctx);
-    if (s_state.last_fg_ms != 0u && (now - s_state.last_fg_ms) >= FG_WAKE_GAP_MS) {
+    if ((s_state.screen_on || s_state.screen_sub_id < 0) &&
+        s_state.last_fg_ms != 0u && (now - s_state.last_fg_ms) >= FG_WAKE_GAP_MS) {
         s_state.screen_on = 1u;
         apply_active_policy(ctx, 1);
     } else if (s_state.policy == POLICY_ALWAYS) {
@@ -380,8 +386,10 @@ static void start_fg_wake_timer(const struct canopus_context_v1 *ctx)
     if (s_state.fg_timer_id >= 0) return;
     s_state.last_fg_ms = now_monotonic_ms(ctx);
     s_state.fg_timer_id = ctx->time->timer_create(ctx, FG_TIMER_PERIOD_MS, 1, on_fg_tick, 0);
-    if (s_state.fg_timer_id >= 0) {
-        (void)ctx->time->timer_start(ctx, s_state.fg_timer_id);
+    if (s_state.fg_timer_id >= 0 && ctx->time->timer_start(ctx, s_state.fg_timer_id) != 0) {
+        if (ctx->time->timer_destroy)
+            (void)ctx->time->timer_destroy(ctx, s_state.fg_timer_id);
+        s_state.fg_timer_id = -1;
     }
 }
 

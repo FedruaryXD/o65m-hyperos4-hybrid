@@ -438,8 +438,6 @@ static void on_timer_tick(const struct canopus_context_v1 *ctx,
 static void start_session(const struct canopus_context_v1 *ctx)
 {
     stop_timer(ctx);
-    (void)breath_engine_start(&s_eng);
-    fire_haptic(ctx, CANOPUS_HAPTIC_CLICK);
 
     if (ctx != 0 && ctx->time != 0 && ctx->time->monotonic_ms != 0) {
         s_last_tick_ms = ctx->time->monotonic_ms(ctx);
@@ -452,9 +450,15 @@ static void start_session(const struct canopus_context_v1 *ctx)
         int32_t tid = ctx->time->timer_create(ctx, 200u, 1, on_timer_tick, 0);
         if (tid >= 0) {
             s_timer_id = tid;
-            (void)ctx->time->timer_start(ctx, tid);
+            if (ctx->time->timer_start(ctx, tid) == 0) {
+                (void)breath_engine_start(&s_eng);
+                fire_haptic(ctx, CANOPUS_HAPTIC_CLICK);
+                return;
+            }
+            stop_timer(ctx);
         }
     }
+    breath_engine_stop(&s_eng);
 }
 
 static int32_t on_open(const struct canopus_context_v1 *ctx,
@@ -526,6 +530,12 @@ static void on_close(const struct canopus_context_v1 *ctx, void *user_data)
     breath_engine_stop(&s_eng);
 }
 
+static void ui_on_pause(const struct canopus_context_v1 *ctx, uint32_t route, void *user_data)
+{
+    (void)route;
+    on_close(ctx, user_data);
+}
+
 static const struct canopus_ui_entry_v1 s_ui_entry = {
     sizeof(struct canopus_ui_entry_v1),
     "呼吸 H4",
@@ -536,7 +546,7 @@ static const struct canopus_ui_entry_v1 s_ui_entry = {
     0,
     0,
     0,
-    0,
+    ui_on_pause,
 };
 
 static const struct canopus_app_entry_v1 s_launcher_entry = {

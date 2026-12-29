@@ -1191,7 +1191,9 @@ static inline int sleep_h4_parse_view_history(const uint8_t *buf, uint32_t len,
             d->avg_hr = sleep_metric_mean(&metrics[i].hr);
             d->avg_spo2 = sleep_metric_mean(&metrics[i].spo2);
             if (d->total_min > 0u) {
-                struct sleep_h4_summary tmp;
+                /* Score scratch includes the entire timeline. The parser runs
+                 * serially on the UI owner and assigns all score inputs below. */
+                static struct sleep_h4_summary tmp;
                 tmp.has_data = 1u;
                 tmp.has_stages = 0u;
                 tmp.total_min = d->total_min;

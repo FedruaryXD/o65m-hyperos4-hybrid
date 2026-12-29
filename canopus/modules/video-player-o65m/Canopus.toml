@@ -12,6 +12,13 @@ description = "Canopus local /data/video player frontend + hardware H.264/AAC vi
 
 [build]
 sources = ["video_player.c"]
+# Verified in o65m 3.110.078 vela_ap.bin (see standalone safety audit).
+allowed_constants = [
+  "0x605c190d", # enter_critical_section
+  "0x605c1979", # leave_critical_section
+  "0x61ab2dbc", # notifier chain head used by mm_initialize
+  "0x6060d05d", # mm_uninitialize
+]
 
 [targets]
 include = ["redmi-watch-5-esim-3.110.078"]

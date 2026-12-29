@@ -27,3 +27,8 @@ check honeycomb_events
 check music_player_lrc
 check music_sleep
 check sleep_metrics
+
+for suite in breath_lifecycle cpu_lifecycle pressure_bounds sleep_lifecycle scrollbar_lifecycle rec_lifecycle music_lifecycle video_lifecycle; do
+    check "$suite" -DCANOPUS_HOST=1 -I"$sdk/sdk/c" \
+        -I"$sdk/targets/redmi-watch-5-esim-3.110.078/generated" "$sdk/runtime/ui/canopus_ui.c"
+done
