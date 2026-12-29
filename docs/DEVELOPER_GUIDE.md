@@ -99,6 +99,8 @@ python3 -m scripts.check_ota_base manifest.json 3.110.078_o65m_os4_code_slim.zip
 
 ### 2. WAMR 原生守护进程与调试桥
 
+**指针参数与 [Feedback #39](../analysis/IWASM_BUSFAULT_39_AUDIT.md)** — 开启边界检查时，WAMR 可将偏移 0 转为线性内存首地址。读取时间与启动子进程请使用 [o65m_wamr.h](../debug_bridge/o65m_wamr.h)，为时间戳提供独立的 64 位存储，显式传入空的参数和环境向量。重建后运行 `node scripts/test_iwasm_busfault.js` 离线检查实际 WASM 导入参数。
+
 利用固件内置 `iwasm` 导出的 691 个原生 C / POSIX / Socket / `posix_spawn` / `insmod` 符号（源码位于 [`debug_bridge/`](../debug_bridge/)）：
 
 - `hrv_daemon.wasm`：独立沙箱 HRV 后台引擎（默认 `ch_mode=1` 单通道低功耗 PPG、可切 `ch:12` 双路融合；默认 `sched_mode=3` 节能策略：睡眠 `30 min` / 清醒 `60 min` 并保留 `10 min` DailyHR 整点搭便车对齐；息屏空闲态改用单路 `screen_status0` `poll()` 零唤醒等待，亮屏 `500 ms` 轮询，仅亮屏执行历史同步与每秒刷写 `live.json`，`ppg_open_err` 退避 `10 min`，息屏采样批读间隔 `400 ms`；仍严禁对多路传感器 latched uORB 使用 `poll()`）。

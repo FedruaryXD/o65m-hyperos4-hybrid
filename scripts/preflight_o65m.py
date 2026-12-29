@@ -6,7 +6,7 @@ Pure Python 3 stdlib CLI that validates:
   2. All GitHub Actions workflows under .github/workflows/*.yml (YAML syntax +
      no deprecated Node 20 actions).
   3. Python unit tests matching scripts/test_*.py (skippable via --skip-py).
-  4. Host C test suites (test_boot_init.c, test_store_bridge.c, test_ui_boost.c)
+  4. Host C test suites listed in HOST_C_TESTS
      compiled with `gcc -std=c11 -Wall -Wextra -Werror` (skippable via --skip-c).
 """
 
@@ -39,6 +39,7 @@ DEPRECATED_NODE20_ACTIONS: tuple[str, ...] = (
 
 HOST_C_TESTS: tuple[str, ...] = (
     "scripts/test_boot_init.c",
+    "scripts/test_hrv_daemon.c",
     "scripts/test_store_bridge.c",
     "scripts/test_ui_boost.c",
     "scripts/test_widget_glass_hook.c",

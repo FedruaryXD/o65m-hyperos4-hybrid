@@ -45,6 +45,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "o65m_wamr.h"
 
 /* Verified WAMR NativeSymbol imports on o65m FW 3.110.078 */
 extern int open(const char *path, int oflag, void *mode_ptr); /* ($i*)i */
@@ -54,7 +55,6 @@ extern int close(int fd);                                     /* (i)i   */
 extern int unlink(const char *pathname);                      /* ($)i   */
 extern int poll(void *fds, uint32_t nfds, int timeout_ms);    /* (*ii)i @ 0x607CF1C9 */
 extern int usleep(uint32_t usec);                             /* (i)i   */
-extern int64_t time(int64_t *tloc);                           /* (*)I   */
 extern int socket(int domain, int type, int protocol);                 /* (iii)i */
 extern int connect(int sockfd, const void *addr, uint32_t addrlen);    /* (i*i)i */
 extern int send(int sockfd, const void *buf, uint32_t len, int flags); /* (i*ii)i */
@@ -1000,7 +1000,7 @@ static int probe_accel_1s(float *std_out) {
     int fd = open(ACC_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC, NULL);
     if (fd < 0) return 0;
 
-    struct sensor_accel_s tmp[16];
+    static struct sensor_accel_s tmp[16];
     for (int d = 0; d < 16; d++) {
         if (read(fd, tmp, sizeof(tmp)) <= 0) break;
     }
@@ -1098,7 +1098,7 @@ static int check_pre_capture_gate(struct daemon_ctx_s *c, int64_t now) {
 }
 
 static void write_live_json(struct daemon_ctx_s *c, int64_t now, const char *status) {
-    char buf[544];
+    static char buf[544];
     struct sbuf_s b = { buf, 0, (int)sizeof(buf) };
     int elapsed = c->running ? (int)(now - c->start_sec) : 0;
     if (elapsed < 0) elapsed = 0;
@@ -1243,7 +1243,8 @@ static void copy_file_if_missing(const char *dst, const char *src) {
     }
     int fd_src = open(src, O_RDONLY, NULL);
     if (fd_src < 0) return;
-    fd_dst = open(dst, O_WRONLY | O_CREAT | O_TRUNC, NULL);
+    int mode = 0644;
+    fd_dst = open(dst, O_WRONLY | O_CREAT | O_TRUNC, &mode);
     if (fd_dst < 0) {
         close(fd_src);
         return;
@@ -1377,7 +1378,7 @@ static void try_sync_history(struct daemon_ctx_s *c, int64_t now) {
 
         int count = 0;
         uint64_t max_ts = c->last_sync_ts;
-        char line[512];
+        static char line[512];
         int lpos = 0;
         int carry = 0;
         int done = 0;
@@ -1702,7 +1703,7 @@ int main(void) {
     load_sync_config(&ctx);
     ctx.sync_pending = 1; /* check unsynced backlog once after boot */
     poll_event_topics(&ctx); /* hydrate cached native wrist/sleep state on startup */
-    int64_t now = time(NULL);
+    int64_t now = o65m_time_now();
     read_daily_steps(now, &ctx.last_steps, &ctx.last_vigor_ts);
     ctx.next_auto_sec = (ctx.sched_mode > 0) ? align_next_slot(now, WALLCLOCK_SLOT_SEC, 60LL) : 0;
     write_live_json(&ctx, now, "idle");
@@ -1714,11 +1715,11 @@ int main(void) {
 
     while (1) {
         if (file_exists(KILL_PATH)) {
-            if (ctx.running) stop_capture(&ctx, time(NULL), 0, "killed", 0);
+            if (ctx.running) stop_capture(&ctx, o65m_time_now(), 0, "killed", 0);
             break;
         }
 
-        now = time(NULL);
+        now = o65m_time_now();
         int ev_changed = poll_event_topics(&ctx);
         if (ev_changed) {
             if (ctx.running && !ctx.is_manual && ctx.is_charging) {

@@ -36,6 +36,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "o65m_wamr.h"
 
 /* Verified WAMR NativeSymbol imports on o65m FW 3.110.078 */
 extern int open(const char *path, int oflag, void *mode_ptr);          /* ($i*)i */
@@ -45,8 +46,6 @@ extern int close(int fd);                                              /* (i)i *
 extern int unlink(const char *pathname);                               /* ($)i */
 extern int dup(int oldfd);                                             /* (i)i */
 extern int dup2(int oldfd, int newfd);                                 /* (ii)i */
-extern int posix_spawn(int *pid, const char *path, void *file_actions,
-                       void *attrp, char *const argv[], char *const envp[]); /* (*$**$$)i */
 extern int waitpid(int pid, int *status, int options);                 /* (i*i)i */
 extern int poll(void *fds, uint32_t nfds, int timeout_ms);             /* (*ii)i @ 0x607CF1C9 */
 extern int usleep(uint32_t usec);                                      /* (i)i */
@@ -233,7 +232,7 @@ static void run_nsh_script(const char *script) {
     }
 
     int pid = -1;
-    int rc = posix_spawn(&pid, "/bin/sh", NULL, NULL, NULL, NULL);
+    int rc = o65m_spawn_shell(&pid);
 
     if (saved_in >= 0) {
         dup2(saved_in, 0);
@@ -394,7 +393,7 @@ static int parse_fb_metric(const char *buf, int len, const char *key, uint32_t *
 }
 
 static int read_fb_stats(uint32_t *pan, uint32_t *sleep_in, uint32_t *sleep_out) {
-    char buf[512];
+    static char buf[512];
     int total = read_small_file("/proc/fb", buf, (int)sizeof(buf));
     if (total <= 0) return 0;
 

@@ -8,7 +8,7 @@
  *      O_APPEND=0x0010, O_TRUNC=0x0020, O_NONBLOCK=0x0040, O_CLOEXEC=0x0400.
  *      Also `open_wrapper` dereferences non-NULL arg3 as `int *mode` (`ldr r2, [r4]`).
  *   2. `posix_spawn_wrapper` passes argv/envp elements untranslated to NuttX, so
- *      we strictly pass `argv=NULL, envp=NULL` to `/bin/sh` and feed the command
+ *      we pass explicit empty vectors to `/bin/sh` and feed the command
  *      via stdin redirected from `/tmp/dbg_in.sh`.
  *   3. Power Architecture (Standby-first + Screen-Off Zero-Wakeup + Backoff):
  *      - By default, boots into Standby (`active=0`) unless `auto_connect` exists:
@@ -29,6 +29,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "o65m_wamr.h"
 
 /* Verified WAMR NativeSymbol imports on o65m FW 3.110.078 */
 extern int socket(int domain, int type, int protocol);                 /* (iii)i */
@@ -42,8 +43,6 @@ extern int read(int fd, void *buf, uint32_t count);                    /* (i*i)i
 extern int write(int fd, const void *buf, uint32_t count);             /* (i*i)i */
 extern int dup(int oldfd);                                             /* (i)i */
 extern int dup2(int oldfd, int newfd);                                 /* (ii)i */
-extern int posix_spawn(int *pid, const char *path, void *file_actions,
-                       void *attrp, char *const argv[], char *const envp[]); /* (*$**$$)i */
 extern int waitpid(int pid, int *status, int options);                 /* (i*i)i */
 extern int insmod(const char *filename, const char *modname);          /* ($$)i */
 extern int dlopen(const char *filename, int flag);                     /* ($i)i */
@@ -52,7 +51,6 @@ extern int rename(const char *oldpath, const char *newpath);           /* ($$)i 
 extern int mkdir(const char *pathname, int mode);                      /* ($i)i */
 extern int poll(void *fds, uint32_t nfds, int timeout_ms);             /* (*ii)i @ 0x607CF1C9 */
 extern unsigned int sleep(unsigned int seconds);                       /* (i)i */
-extern int64_t time(int64_t *tloc);                                    /* (*)I */
 
 #define AF_INET      2
 #define SOCK_STREAM  1
@@ -123,10 +121,11 @@ static int c_strncmp(const char *a, const char *b, size_t n) {
     return 0;
 }
 
-static int c_atoi(const char *s) {
+static int parse_port(const char *s) {
     int v = 0;
     while (*s >= '0' && *s <= '9') {
         v = v * 10 + (*s - '0');
+        if (v > 65535) return 0;
         s++;
     }
     return v;
@@ -150,7 +149,7 @@ static int format_int(char *out, int v) {
     unsigned int uv;
     if (v < 0) {
         out[idx++] = '-';
-        uv = (unsigned int)(-v);
+        uv = 0u - (unsigned int)v;
     } else {
         uv = (unsigned int)v;
     }
@@ -254,7 +253,7 @@ static void handle_exec(int sock, const char *cmdline) {
     }
 
     int pid = -1;
-    int rc = posix_spawn(&pid, "/bin/sh", NULL, NULL, NULL, NULL);
+    int rc = o65m_spawn_shell(&pid);
 
     if (saved_in >= 0) {
         dup2(saved_in, 0);
@@ -280,7 +279,7 @@ static void handle_exec(int sock, const char *cmdline) {
 
     int rfd = open(out_path, O_RDONLY, NULL);
     if (rfd >= 0) {
-        char buf[512];
+        static char buf[512];
         int n;
         while ((n = read(rfd, buf, sizeof(buf))) > 0) {
             send(sock, buf, (uint32_t)n, 0);
@@ -296,7 +295,7 @@ static void handle_read_file(int sock, const char *path) {
         send_str(sock, "ERR: open failed\n---END---\n");
         return;
     }
-    char buf[512];
+    static char buf[512];
     int n;
     while ((n = read(fd, buf, sizeof(buf))) > 0) {
         send(sock, buf, (uint32_t)n, 0);
@@ -438,8 +437,8 @@ static void load_target(char *host_buf, int host_sz, int *port_out, struct socka
             }
             if (colon > 0) {
                 buf[colon] = '\0';
-                int p = c_atoi(buf + colon + 1);
-                if (p > 0 && p <= 65535) *port_out = p;
+                int p = parse_port(buf + colon + 1);
+                if (p > 0) *port_out = p;
             }
             if (buf[0] != '\0') {
                 int k = 0;
@@ -537,7 +536,7 @@ int main(void) {
     int active = file_exists(AUTO_PATH) ? 1 : 0;
     unsigned int fail_streak = 0u;
     int64_t first_fail_ts = 0;
-    char line[512];
+    static char line[512];
 
     publish_status(active ? "connecting" : "standby", host, port, 0u);
 
@@ -589,7 +588,7 @@ int main(void) {
                 wait_screen_poll(fd_screen, -1, &screen_on);
             }
             /* If we already failed >5 min ago before screen-off, drop back to Standby */
-            int64_t wake_now = time(NULL);
+            int64_t wake_now = o65m_time_now();
             if (first_fail_ts > 0 && (wake_now - first_fail_ts) >= UNREACHABLE_AUTO_SLEEP_SEC) {
                 active = 0;
                 fail_streak = 0u;
@@ -604,7 +603,7 @@ int main(void) {
         if (s < 0 || connect(s, &sa, sizeof(sa)) != 0) {
             if (s >= 0) close(s);
             fail_streak++;
-            int64_t now = time(NULL);
+            int64_t now = o65m_time_now();
             if (first_fail_ts == 0) first_fail_ts = now;
             if ((now - first_fail_ts) >= UNREACHABLE_AUTO_SLEEP_SEC) {
                 active = 0;

@@ -83,7 +83,7 @@ Tested live on a physical REDMI Watch 5 eSIM (`miwear.watch.o65m`) running `3.11
    - NuttX defines `O_RDONLY=0x0001`, `O_WRONLY=0x0002`, `O_CREAT=0x0004`, `O_EXCL=0x0008`, `O_APPEND=0x0010`, **`O_TRUNC=0x0020`** (NOT Linux `0x0200`/`0x0040`; passing `0x0010` activates `O_APPEND`, which replays previous command output instead of truncating).
    - Disassembly of `open_wrapper` (`0x607CF17C`) shows it dereferences a non-NULL 3rd argument (`ldr r2, [r4]`). Callers must pass `&mode` (a pointer to `int mode = 0644`), never `(void *)0644`.
 2. **WAMR `posix_spawn_wrapper @ 0x607CF1E8` & `/bin/sh` vs `/bin/nsh`**:
-   - `posix_spawn_wrapper` passes `argv[]` / `envp[]` element pointers directly to NuttX without WASM-to-native pointer translation. Callers must pass `argv=NULL, envp=NULL` to `/bin/sh` and supply commands via redirected `fd 0/1/2` (`/tmp/dbg_in.sh` ending in `\r\nexit\r\n` and `/tmp/dbg_out.txt`, unlinking both beforehand).
+   - Use [o65m_wamr.h](../debug_bridge/o65m_wamr.h) for the clock and shell spawn. With bounds checks enabled, guest offset zero maps to the linear-memory base. Supply explicit empty vectors and zeroed actions/attributes. NuttX consumes vector elements as native pointers. See [Feedback #39](IWASM_BUSFAULT_39_AUDIT.md).
    - Always spawn `/bin/sh` (`0x6084F9CD`, invokes `nsh_consolemain` with `is_sh=1`), NOT `/bin/nsh` (`0x6084F985`, which runs `nsh_initialize()` and blocks on console I/O).
 3. **WAMR `-nostdlib` Entry Signature**:
    - Export `int main(void)` and read `<ip>:<port>` from `/data/quickapp/files/com.hrv.o65m/debug_target.txt` rather than relying on WAMR `argc`/`argv` guest heap allocation; invoke with `iwasm --interp --heap-size=16384`.

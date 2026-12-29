@@ -166,13 +166,15 @@ int mock_dup2(int oldfd, int newfd) {
 
 int mock_posix_spawn(int *pid, const char *path, void *file_actions,
                      void *attrp, char *const argv[], char *const envp[]) {
-    (void)path;
-    (void)file_actions;
-    (void)attrp;
-    (void)argv;
-    (void)envp;
+    /* Guest NULL can resolve to the timestamp at linear offset 0 (#39). */
+    assert(pid && strcmp(path, "/bin/sh") == 0);
+    assert(file_actions && *(const uint32_t *)file_actions == 0);
+    assert(attrp);
+    for (int i = 0; i < 5; i++) assert(((const uint32_t *)attrp)[i] == 0);
+    assert(argv && argv[0] == NULL);
+    assert(envp && envp[0] == NULL);
     mock_spawn_calls++;
-    if (pid) *pid = 123;
+    *pid = 123;
     return 0;
 }
 
@@ -284,6 +286,7 @@ static void test_main_screen_off_and_steady_tiers(void) {
     mock_cfg_content = "500 dynamic\n";
     mock_kill_after_polls = 1;
     assert(ui_boost_main() == 0);
+    assert(mock_spawn_calls == 1);
     assert(mock_poll_calls == 1);
     assert(mock_last_poll_nfds == 1u);
     assert(mock_last_poll_fd == 30);
