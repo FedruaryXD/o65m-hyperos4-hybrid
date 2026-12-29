@@ -1,6 +1,5 @@
 // Private research API. Deliberately no firmware endpoints, CDN cache or CORS.
-const path = "/lab/v1/orbits";
-const key = "lab/v1/latest.json";
+
 const maxSize = 2 * 1024 * 1024;
 const headers = {"Cache-Control": "private, no-store", "Content-Type": "application/json",
                  "X-Content-Type-Options": "nosniff"};
@@ -9,13 +8,27 @@ const nowGPS = () => Math.floor(Date.now()/1000) - 315964800 + 18;
 const validTime = t => Number.isSafeInteger(t) && t % 21600 === 0 &&
     t <= nowGPS() && nowGPS() < t + 86400;
 
-function acceptable(data) {
-    if (data?.schema !== "o65m.orbits.lab.v1" || data.experimental !== true ||
+function whuSource(epoch) {
+    const week = Math.floor(epoch / 604800);
+    const date = new Date((315964800 + epoch)*1000);
+    const year = date.getUTCFullYear();
+    const day = String(1 + Math.floor((date.getTime()-Date.UTC(year,0,1))/86400000)).padStart(3,"0");
+    const hour = String(date.getUTCHours()).padStart(2,"0");
+    return `ftp://igs.gnsswhu.cn/pub/gnss/products/mgex/${week}/WUM0MGXNRT_${year}${day}${hour}00_02D_05M_ORB.SP3.gz`;
+}
+
+function acceptable(data, version) {
+    const multi = version === "v2";
+    if (multi && (data?.bds_source !== "WUM0MGXNRT" || data.bds_transport !== "anonymous-ftp" ||
+        !(data.previous_6h?.C?.position_m?.n > 0))) return false;
+    if (data?.schema !== "o65m.orbits.lab." + version || data.experimental !== true ||
         data.watch_compatible !== false || !validTime(data.start_gps_s) ||
         data.step_s !== 900 || !data.states || !data.coverage ||
         data.columns?.join?.(",") !== "x_m,y_m,z_m,vx_m_s,vy_m_s,vz_m_s,clock_us" ||
-        !Array.isArray(data.sources) || data.sources.length !== 2 ||
-        !data.sources.every(s => s?.url?.startsWith?.("https://isdc-data.gfz.de/gnss/products/ultra/")
+        !Array.isArray(data.sources) || data.sources.length !== (multi ? 4 : 2) ||
+        !data.sources.every((s, i) => (i < 2 ?
+            s?.url?.startsWith?.("https://isdc-data.gfz.de/gnss/products/ultra/") :
+            s?.url === whuSource(data.start_gps_s-86400-(i-2)*21600))
             && /^[a-f0-9]{64}$/.test(s.sha256)) ||
         !(data.previous_6h?.G?.position_m?.n > 0)) return false;
     const counts = {G: 0, R: 0, E: 0, C: 0};
@@ -29,7 +42,7 @@ function acceptable(data) {
                 if (!(i === 6 && v[i] === null) && !Number.isFinite(v[i])) return false;
         }
     }
-    return counts.G > 0 && Object.keys(counts).every(s => data.coverage[s] === counts[s]);
+    return counts.G > 0 && (!multi || (counts.C && counts.E && counts.R)) && Object.keys(counts).every(s => data.coverage[s] === counts[s]);
 }
 
 async function authorized(request, secret) {
@@ -47,8 +60,11 @@ async function authorized(request, secret) {
 export default {
     async fetch(request, env) {
         const url = new URL(request.url);
+        const version = url.pathname === "/lab/v1/orbits" ? "v1" :
+                        url.pathname === "/lab/v2/orbits" ? "v2" : null;
+        const key = `lab/${version}/latest.json`;
         const write = request.method === "PUT";
-        if (url.protocol !== "https:" || url.pathname !== path || url.search ||
+        if (url.protocol !== "https:" || !version || url.search ||
             (!write && request.method !== "GET") || env.LAB_READ === env.LAB_WRITE ||
             !await authorized(request, write ? env.LAB_WRITE : env.LAB_READ)) return reply(404);
 
@@ -68,7 +84,7 @@ export default {
         let data;
         try {
             data = JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(body));
-            if (!acceptable(data)) return reply(422);
+            if (!acceptable(data, version)) return reply(422);
         } catch {
             return reply(400);
         }

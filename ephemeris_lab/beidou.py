@@ -1,6 +1,6 @@
 """Private v2: exact-epoch WHU BeiDou predictions alongside unmodified GFZ data."""
 import argparse
-from datetime import datetime, timedelta
+from datetime import timedelta
 import ftplib
 import hashlib
 import json
@@ -77,15 +77,6 @@ def extend(v1, fetch=fetch_whu):
             "coverage": {**v1["coverage"], "C": len(series)},
             "previous_6h": {**v1["previous_6h"], **error},
             "states": {**v1["states"], **series}}
-
-
-def reference(day, whu=fetch_whu, gbm=fetch_gbm):
-    """Score a completed WHU prediction day against a later, separate GBM solution."""
-    if day != datetime(day.year, day.month, day.day):
-        raise ValueError("expected GPS midnight")
-    predicted = bds_grid(whu(day-c.DAY), day-c.DAY)[288:]
-    truth = bds_grid(gbm(day), day, "gbm")
-    return [c.residuals(predicted[i:i+72], truth[i:i+72], "C") for i in range(0,288,72)]
 
 
 if __name__ == "__main__":
