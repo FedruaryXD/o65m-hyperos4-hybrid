@@ -486,7 +486,7 @@ async function ensureSchema(db) {
   }
 }
 
-const EPH_UPSTREAM_BASE = "https://download.sxsznb.cn/api/Ephemeris/";
+const EPH_UPSTREAM_BASE = "https://o65m-elpo-lab.kanevincia.workers.dev/v2/elpo/";
 
 async function handleEphemerisProxy(request, url, ctx) {
   const m = url.pathname.match(/^\/api\/ephemeris\/(gps|bds|gal)$/);
@@ -494,39 +494,42 @@ async function handleEphemerisProxy(request, url, ctx) {
     return jsonResp({ error: "INVALID_TYPE", message: "type must be gps, bds, or gal" }, 400);
   }
   const kind = m[1];
+  const isHead = request.method === "HEAD";
   const cache = caches.default;
   const cacheKey = new Request(url.origin + "/api/ephemeris/" + kind, { method: "GET" });
   const cached = await cache.match(cacheKey);
   if (cached) {
-    return cached;
+    return isHead ? new Response(null, { status: cached.status, headers: cached.headers }) : cached;
   }
   try {
     const upResp = await fetch(EPH_UPSTREAM_BASE + kind, {
-      headers: { "User-Agent": "o65m-canopus-ephemeris/1.0" },
+      headers: { "User-Agent": "o65m-canopus-ephemeris/2.0" },
       signal: AbortSignal.timeout(15000),
     });
     if (!upResp.ok) {
-      return jsonResp({ error: "UPSTREAM_ERROR", status: upResp.status }, 502);
+      return jsonResp({ error: "UPSTREAM_ERROR", status: upResp.status }, upResp.status === 410 ? 410 : 502);
     }
     const buf = await upResp.arrayBuffer();
     const len = buf.byteLength;
     if (len < 4032 || len > 131072 || (len % 72) !== 0) {
       return jsonResp({ error: "INVALID_ELPO_SIZE", size: len }, 502);
     }
-    const resp = new Response(buf, {
-      status: 200,
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "Content-Length": String(len),
-        "Cache-Control": "public, max-age=1800",
-        "X-Ephemeris-Kind": kind,
-        ...CORS_HEADERS,
-      },
-    });
+    const respHeaders = {
+      "Content-Type": "application/octet-stream",
+      "Content-Length": String(len),
+      "Cache-Control": "public, max-age=1800",
+      "X-Ephemeris-Kind": kind,
+      ...CORS_HEADERS,
+    };
+    const firstHour = upResp.headers.get("X-ELPO-First-Hour");
+    if (firstHour) respHeaders["X-ELPO-First-Hour"] = firstHour;
+    const etag = upResp.headers.get("ETag");
+    if (etag) respHeaders["ETag"] = etag;
+    const resp = new Response(buf, { status: 200, headers: respHeaders });
     if (ctx && typeof ctx.waitUntil === "function") {
       ctx.waitUntil(cache.put(cacheKey, resp.clone()));
     }
-    return resp;
+    return isHead ? new Response(null, { status: 200, headers: respHeaders }) : resp;
   } catch (err) {
     return jsonResp({ error: "UPSTREAM_FETCH_FAILED", detail: String(err) }, 502);
   }

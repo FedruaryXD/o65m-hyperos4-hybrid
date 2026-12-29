@@ -2,33 +2,36 @@
 #define O65M_EPH_LOCAL_H
 
 /* Private copies are never named *.log or *.txt (the feedback exporter scans those).
- * Missing live files may have a surviving legacy .bak. Preserve both in place. */
+ * Backups stay beside each destination so atomic recovery never crosses volumes. */
 typedef struct {
-    const char *api_slug, *live, *backup, *copy, *saved;
+    const char *api_slug, *live, *backup, *copy, *saved, *label;
 } eph_target_t;
 
-#define EPH_TARGET(key, file) {key, EPH_DIR_PATH "/" file, EPH_DIR_PATH "/" file ".bak", \
-    "/data/canopus/ep_" key ".arh", "/data/canopus/ep_" key "_bak.arh"}
+#define EPH_TARGET(key, file, lbl) {key, EPH_DIR_PATH "/" file, EPH_DIR_PATH "/" file ".bak", \
+    "/data/canopus/ep_" key ".arh", "/data/canopus/ep_" key "_bak.arh", lbl}
 static const eph_target_t s_eph_targets[] = {
-    EPH_TARGET("gps", "elpo_G&R.arh"),
-    EPH_TARGET("bds", "elpo_BD.arh"),
-    EPH_TARGET("gal", "elpo_GAL.arh"),
+    EPH_TARGET("gps", "elpo_G&R.arh", "GPS+GLO"),
+    EPH_TARGET("bds", "elpo_BD.arh",  "北斗"),
+    EPH_TARGET("gal", "elpo_GAL.arh", "伽利略"),
 };
 #undef EPH_TARGET
 
-/* Even an I/O error migrating this preference cannot enable a download. */
-static int eph_disable_legacy_auto(void)
+static uint8_t eph_load_auto_pref(void)
 {
-    char c = 0;
+    char c = '1';
     int fd = EPH_OPEN(EPH_AUTO_CFG_PATH, EPH_O_RDONLY);
-    if (fd >= 0) {
-        int read_ok = canopus_fw_read(fd, &c, 1u) == 1;
-        if (canopus_fw_close(fd) != 0) return 0;
-        if (read_ok && c == '0') return 1;
-    }
-    fd = EPH_OPEN(EPH_AUTO_CFG_PATH, EPH_O_WRONLY | EPH_O_CREAT | EPH_O_TRUNC);
+    if (fd < 0) return 1u; /* default ON */
+    if (canopus_fw_read(fd, &c, 1u) != 1) c = '1';
+    (void)canopus_fw_close(fd);
+    return (c == '0') ? 0u : 1u;
+}
+
+static int eph_save_auto_pref(uint8_t enabled)
+{
+    char c = enabled ? '1' : '0';
+    int fd = EPH_OPEN(EPH_AUTO_CFG_PATH, EPH_O_WRONLY | EPH_O_CREAT | EPH_O_TRUNC);
     if (fd < 0) return 0;
-    int ok = canopus_fw_write(fd, "0", 1u) == 1;
+    int ok = canopus_fw_write(fd, &c, 1u) == 1;
     return canopus_fw_close(fd) == 0 && ok;
 }
 
@@ -47,7 +50,7 @@ static int eph_checksum(const uint32_t *rec)
     return x == 0;
 }
 
-/* Known o65m layouts only. A mismatch is diagnostic, never grounds for deletion. */
+/* Strict AG3335M ELPO layout + full per-record XOR, PRN, and 6h continuity check. */
 static uint8_t eph_check_fd(int fd, unsigned idx, uint32_t now, eph_val_diag_t *v, int full)
 {
     uint8_t sats[64];
@@ -105,17 +108,114 @@ static uint8_t eph_check_fd(int fd, unsigned idx, uint32_t now, eph_val_diag_t *
     return now >= v->gh0 + EPH_VALID_HOURS ? 13 : 0;
 }
 
-static uint8_t eph_inspect(unsigned idx, uint32_t now, uint8_t *rem,
-                           eph_val_diag_t *diag, uint8_t full)
+static uint8_t eph_inspect_path(const char *path, unsigned idx, uint32_t now, uint8_t *rem,
+                                eph_val_diag_t *diag, uint8_t full)
 {
     eph_val_diag_t v;
     gps_memzero(&v, sizeof(v));
-    int fd = EPH_OPEN(s_eph_targets[idx].live, EPH_O_RDONLY);
+    int fd = EPH_OPEN(path, EPH_O_RDONLY);
     v.rc = fd < 0 ? 1 : eph_check_fd(fd, idx, now, &v, full);
     if (fd >= 0 && canopus_fw_close(fd) != 0) v.rc = 4;
     if (diag) *diag = v;
-    *rem = v.rc == 0 ? (uint8_t)(v.gh0 + EPH_VALID_HOURS - now) : 0;
+    if (rem) *rem = v.rc == 0 ? (uint8_t)(v.gh0 + EPH_VALID_HOURS - now) : 0;
     return v.rc == 0;
+}
+
+static uint8_t eph_inspect(unsigned idx, uint32_t now, uint8_t *rem,
+                           eph_val_diag_t *diag, uint8_t full)
+{
+    return eph_inspect_path(s_eph_targets[idx].live, idx, now, rem, diag, full);
+}
+
+enum {
+    EPH_DEC_SKIP             = 0u,
+    EPH_DEC_UPGRADE          = 1u,
+    EPH_DEC_REJECT_DOWNGRADE = 2u,
+    EPH_DEC_REJECT_NOT_READY = 3u,
+};
+
+enum {
+    EPH_RES_ALL_OK   = 0u,
+    EPH_RES_PARTIAL  = 1u,
+    EPH_RES_ALL_SKIP = 2u,
+    EPH_RES_FAIL     = 3u,
+};
+
+typedef struct {
+    uint8_t  valid;
+    uint8_t  rem_h;
+    uint8_t  rc;
+    uint32_t nsat;
+    uint32_t gh0;
+    uint32_t gh_tail;
+} eph_meta_t;
+
+/* Decide whether a fully validated candidate ELPO should replace the live file.
+ * Strictly forbids not-yet-valid future files and remaining-hour downgrades. */
+static uint8_t eph_decide_replace(const eph_meta_t *local, const eph_meta_t *cand, uint32_t cur_gh)
+{
+    if (!cand || !cand->valid) {
+        if (cand && cand->rc == 12u) return EPH_DEC_REJECT_NOT_READY;
+        return EPH_DEC_REJECT_DOWNGRADE;
+    }
+    if (cur_gh >= EPH_MIN_GPS_HOUR && cand->gh0 > cur_gh) {
+        return EPH_DEC_REJECT_NOT_READY;
+    }
+    if (!local || !local->valid) {
+        return EPH_DEC_UPGRADE;
+    }
+    if (cand->rem_h < local->rem_h) {
+        return EPH_DEC_REJECT_DOWNGRADE;
+    }
+    if (cand->gh0 > local->gh0 && cand->rem_h >= local->rem_h) {
+        return EPH_DEC_UPGRADE;
+    }
+    if (cand->nsat > local->nsat && cand->rem_h >= local->rem_h) {
+        return EPH_DEC_UPGRADE;
+    }
+    return EPH_DEC_SKIP;
+}
+
+static uint8_t eph_classify_finish(uint8_t ok, uint8_t skip, uint8_t fail)
+{
+    if (fail == 0u && ok > 0u && skip == 0u) return EPH_RES_ALL_OK;
+    if (fail == 0u && ok == 0u && skip > 0u) return EPH_RES_ALL_SKIP;
+    if (ok > 0u || skip > 0u) return EPH_RES_PARTIAL;
+    return EPH_RES_FAIL;
+}
+
+static int eph_path_state(const char *path)
+{
+    int fd = EPH_OPEN(path, EPH_O_RDONLY);
+    if (fd >= 0) {
+        return canopus_fw_close(fd) == 0 ? 1 : -1;
+    }
+    return gps_read_errno16() == 2 ? 0 : -1;
+}
+
+static int eph_recover(const char *dst, const char *backup)
+{
+    int saved = eph_path_state(backup);
+    if (saved <= 0) return saved;
+    int live = eph_path_state(dst);
+    if (live < 0) return -1;
+    /* Both files exist only after the validated replacement was published. */
+    if (live) return canopus_fw_unlink(backup);
+    return canopus_fw_rename(backup, dst);
+}
+
+/* Single writer. The staged file must have passed eph_check_fd(..., full=1). */
+static int eph_publish(const char *tmp_path, const char *dst, const char *backup)
+{
+    if (eph_recover(dst, backup) != 0) return -1;
+    if (canopus_fw_rename(tmp_path, dst) == 0) return 0;
+    /* NuttX EEXIST (17): preserve live file as backup before moving tmp into place. */
+    if (gps_read_errno16() != 17 || canopus_fw_rename(dst, backup) != 0) return -1;
+    if (canopus_fw_rename(tmp_path, dst) != 0) {
+        return canopus_fw_rename(backup, dst) == 0 ? -1 : -2;
+    }
+    (void)canopus_fw_unlink(backup);
+    return 0;
 }
 
 /* Export raw bytes, including suspect files. Keep the first complete snapshot.

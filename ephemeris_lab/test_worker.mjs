@@ -204,7 +204,24 @@ test("private /lab/v2/elpo endpoints validate binaries, roles, rollback and expi
     assert.equal(got.headers.get("X-ELPO-First-Hour"), String(ghNow));
     assert.deepEqual(new Uint8Array(await got.arrayBuffer()), gpsOk);
 
-    // Expired (>72h) returns 410.
+    // Public read-only /v2/elpo/* serves validated binaries without auth, rejects writes.
+    const pubGet = await worker.fetch(new Request("https://private.invalid/v2/elpo/gps", {method: "GET"}), elpoEnv);
+    assert.equal(pubGet.status, 200);
+    assert.match(pubGet.headers.get("Cache-Control"), /public/);
+    assert.equal(pubGet.headers.get("X-ELPO-First-Hour"), String(ghNow));
+    assert.equal(pubGet.headers.get("Content-Length"), String(gpsOk.byteLength));
+    assert.deepEqual(new Uint8Array(await pubGet.arrayBuffer()), gpsOk);
+
+    const pubHead = await worker.fetch(new Request("https://private.invalid/v2/elpo/gal", {method: "HEAD"}), elpoEnv);
+    assert.equal(pubHead.status, 200);
+    assert.equal(pubHead.headers.get("Content-Length"), String(galOk.byteLength));
+    assert.equal((await pubHead.arrayBuffer()).byteLength, 0);
+
+    const pubPut = await sendBin(write, gpsOk, "/v2/elpo/gps");
+    assert.equal(pubPut.status, 404);
+
+    // Expired (>72h) returns 410 on both private and public routes.
     store.get("lab/v2/elpo/gps.arh").customMetadata.epoch = String(now - 72 * 3600);
     assert.equal((await sendBin(read, undefined, "/lab/v2/elpo/gps")).status, 410);
+    assert.equal((await worker.fetch(new Request("https://private.invalid/v2/elpo/gps"), elpoEnv)).status, 410);
 });

@@ -73,6 +73,8 @@ class TestBuildDocsSite(unittest.TestCase):
             self.assertIn('[星历样本]', worker_js)
             self.assertNotIn('[原厂星历]', worker_js)
             self.assertIn("/api/ephemeris", worker_js)
+            self.assertIn("https://o65m-elpo-lab.kanevincia.workers.dev/v2/elpo/", worker_js)
+            self.assertNotIn("sxsznb.cn", worker_js)
 
 
 if __name__ == "__main__":

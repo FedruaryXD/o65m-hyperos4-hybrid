@@ -5,7 +5,7 @@
 #include "canopus_services.h"
 #include "canopus_ui.h"
 
-#define O65M_CORE_MODULE_VERSION "1.5.27"
+#define O65M_CORE_MODULE_VERSION "1.5.31"
 #define fg_strlen strlen
 #define fg_append_str(b, o, c, v) (snprintf((b) + (o), (c) - (o), "%s", (v)) + (o))
 #define fg_append_u32(b, o, c, v) (snprintf((b) + (o), (c) - (o), "%u", (unsigned)(v)) + (o))
@@ -18,7 +18,11 @@
 #define gps_sync_format_detail(b, c) strcpy(b, "等待 GPS 定位")
 #define eph_sync_format_detail(b, c) strcpy(b, "3/3 · 最短 72h · 米健同步")
 enum { GPS_ST_SEARCHING = 1, GPS_ST_NTP_SYNCING = 2 };
+enum { EPH_ST_IDLE = 0, EPH_ST_RUNNING = 1, EPH_ST_CANCEL = 4 };
 static unsigned g_gps_diag_last_size;
+static struct {
+    unsigned state, auto_enabled;
+} g_eph;
 static struct {
     unsigned conflict_fg, conflict_mvg, tools_open, glass_opts_open;
 } g_core;
@@ -92,5 +96,7 @@ int main(void)
         assert(has_key(&ui.committed, 43) == !g_core.tools_open);
         assert(has_key(&ui.committed, 42) == !!g_core.tools_open);
         assert(has_key(&ui.committed, 40) == !!g_core.tools_open);
+        assert(has_key(&ui.committed, 55) == !!g_core.tools_open);
+        assert(has_key(&ui.committed, 56) == !!g_core.tools_open);
     }
 }

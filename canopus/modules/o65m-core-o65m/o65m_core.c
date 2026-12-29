@@ -45,7 +45,7 @@
 #include "motion_backdrop.h"
 
 #define O65M_CORE_MODULE_ID       "o65m_core"
-#define O65M_CORE_MODULE_VERSION  "1.5.27"
+#define O65M_CORE_MODULE_VERSION  "1.5.31"
 #define O65M_CORE_VER_TMP_PATH    "/tmp/o65m_core_ver.txt"
 #define O65M_CORE_TICK_MS         500u
 
@@ -104,6 +104,9 @@ static void core_on_shared_tick(const struct canopus_context_v1 *ctx,
                                 int32_t timer_id, void *user_data)
 {
     uint8_t prev_gps_st = g_gps.state;
+    uint8_t prev_eph_st = g_eph.state;
+    uint8_t prev_eph_idx = g_eph.cur_idx;
+    uint8_t prev_eph_fb = g_eph.using_fallback;
     uint8_t prev_srec_wl = g_stock_rec.wl_held;
     (void)timer_id;
     (void)user_data;
@@ -113,6 +116,7 @@ static void core_on_shared_tick(const struct canopus_context_v1 *ctx,
     mass_gc_subsys_tick(ctx);
     shot_subsys_tick(ctx);
     gps_sync_subsys_tick(ctx);
+    eph_sync_subsys_tick(ctx);
     stock_rec_subsys_tick(ctx);
     hc_subsys_tick(ctx);
     if (g_core.ui_open) {
@@ -125,6 +129,9 @@ static void core_on_shared_tick(const struct canopus_context_v1 *ctx,
     }
     if (g_core.ui_open && g_core.ui_ctx != (struct canopus_ui_context_v1 *)0) {
         if (prev_gps_st != g_gps.state ||
+            prev_eph_st != g_eph.state ||
+            prev_eph_idx != g_eph.cur_idx ||
+            prev_eph_fb != g_eph.using_fallback ||
             prev_srec_wl != g_stock_rec.wl_held ||
             ((g_gps.state == GPS_ST_SEARCHING || g_gps.state == GPS_ST_NTP_SYNCING) &&
              (g_gps.elapsed_ticks & 1u) == 0u)) {
@@ -303,11 +310,15 @@ static int32_t core_ui_on_event(const struct canopus_context_v1 *ctx,
         gps_sync_toggle(ctx);
     } else if (event->event_id == CORE_EV_NTP_TIME_SYNC) {
         gps_ntp_toggle(ctx);
+    } else if (event->event_id == CORE_EV_EPH_UPDATE) {
+        eph_sync_toggle(ctx);
+    } else if (event->event_id == CORE_EV_EPH_TOGGLE_AUTO) {
+        eph_sync_toggle_auto();
     } else if (event->event_id == CORE_EV_EPH_CHECK) {
         eph_scan_local_status(1u);
         eph_diag_dump_snapshot("check");
-        (void)mvg_show_island("星历只读检查", "如需更新请同步小米运动健康",
-                              3000u, 0x38BDF8u, -1, 0u,
+        (void)mvg_show_island("星历深检完成", "结果已写入 gps_diag.log",
+                              2800u, 0x38BDF8u, -1, 0u,
                               (o65m_mvg_pill_cb_t)0, (void *)0);
     } else if (event->event_id == CORE_EV_EPH_EXPORT) {
         uint8_t count = eph_export_local();
@@ -460,6 +471,7 @@ static int32_t core_deactivate(const struct canopus_context_v1 *ctx)
     }
     hc_subsys_deactivate(ctx);
     stock_rec_subsys_deactivate(ctx);
+    eph_sync_subsys_deactivate(ctx);
     gps_sync_subsys_deactivate(ctx);
     shot_subsys_deactivate(ctx);
     mass_gc_subsys_deactivate(ctx);

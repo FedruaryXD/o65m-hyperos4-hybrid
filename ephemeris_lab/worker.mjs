@@ -6,6 +6,8 @@ const headers = {"Cache-Control": "private, no-store", "Content-Type": "applicat
                  "X-Content-Type-Options": "nosniff"};
 const binHeaders = {"Cache-Control": "private, no-store", "Content-Type": "application/octet-stream",
                     "X-Content-Type-Options": "nosniff"};
+const publicBinHeaders = {"Cache-Control": "public, max-age=1800", "Content-Type": "application/octet-stream",
+                          "X-Content-Type-Options": "nosniff"};
 const reply = status => new Response(null, {status, headers});
 const nowGPS = () => Math.floor(Date.now()/1000) - 315964800 + 18;
 const validTime = t => Number.isSafeInteger(t) && t % 21600 === 0 &&
@@ -226,18 +228,23 @@ async function view(bucket, key, status, state) {
     return reply(503);
 }
 
-async function handleElpo(request, env, kind) {
+async function handleElpo(request, env, kind, isPublic = false) {
     const key = `lab/v2/elpo/${kind}.arh`;
-    if (request.method === "GET") {
-        const obj = await env.LAB.get(key);
+    if (request.method === "GET" || (isPublic && request.method === "HEAD")) {
+        const obj = isPublic && request.method === "HEAD" ? await env.LAB.head(key) : await env.LAB.get(key);
         if (!obj) return reply(404);
         const epoch = Number(obj.customMetadata?.epoch);
         const gh0 = Number(obj.customMetadata?.first_hour);
         if (!Number.isSafeInteger(epoch) || nowGPS() >= epoch + 72 * 3600) return reply(410);
-        return new Response(obj.body, {
-            headers: {...binHeaders, ETag: obj.httpEtag, "X-ELPO-First-Hour": String(gh0)},
-        });
+        const respHeaders = {
+            ...(isPublic ? publicBinHeaders : binHeaders),
+            ETag: obj.httpEtag,
+            "X-ELPO-First-Hour": String(gh0),
+        };
+        if (Number.isSafeInteger(obj.size)) respHeaders["Content-Length"] = String(obj.size);
+        return new Response(request.method === "HEAD" ? null : obj.body, {headers: respHeaders});
     }
+    if (isPublic) return reply(404);
     const size = Number(request.headers.get("Content-Length"));
     if (!Number.isInteger(size) || size <= 0 || size > ELPO_MAX_BYTES ||
         request.headers.get("Content-Type") !== "application/octet-stream" ||
@@ -280,6 +287,12 @@ export default {
     async fetch(request, env) {
         const url = new URL(request.url);
         const write = request.method === "PUT";
+        const publicElpoMatch = /^\/v2\/elpo\/(gps|bds|gal)$/.exec(url.pathname);
+        if (publicElpoMatch) {
+            if (url.protocol !== "https:" || url.search ||
+                (request.method !== "GET" && request.method !== "HEAD")) return reply(404);
+            return handleElpo(request, env, publicElpoMatch[1], true);
+        }
         const elpoMatch = /^\/lab\/v2\/elpo\/(gps|bds|gal)$/.exec(url.pathname);
         if (elpoMatch) {
             if (url.protocol !== "https:" || url.search ||

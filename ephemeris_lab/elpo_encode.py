@@ -181,7 +181,10 @@ def fit_kepler_6h(samples, toe_s, kind="gps"):
     pts = pos_only[::2] if len(pos_only) > 40 else pos_only
     p = _osculating_init_eq(pos_only, toe_s, kind)
     p, _ = _lm_pass(p, [0, 1, 2, 3, 4, 5], pts, toe_s, kind, max_iter=10, lam=1e-3)
-    p, _ = _lm_pass(p, list(range(15)), pts, toe_s, kind, max_iter=20, lam=1e-4)
+    # Near-equatorial GEO orbits (e.g. BDS C01-C05, i0 < ~8.6 deg) have collinear
+    # dn and omdot; fixing omdot=0 avoids opposite-sign drift hitting 16-bit clamps.
+    full_active = [k for k in range(15) if not (abs(p[3]) < 0.15 and k == 8)]
+    p, _ = _lm_pass(p, full_active, pts, toe_s, kind, max_iter=20, lam=1e-4)
     ep = _eq_to_ep(p, toe_s)
 
     # Linear least-squares clock fit: clk(tk) = af0 + af1 * tk

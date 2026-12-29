@@ -17,9 +17,11 @@ enum {
     CORE_EV_SYS_VOL_DOWN5  = 116u,
     CORE_EV_GPS_TIME_SYNC  = 117u,
     CORE_EV_NTP_TIME_SYNC  = 118u,
-    /* Retired 119/120 (network update and auto-renew). Never reuse. */
+    /* Retired 119/120 (legacy sxsznb update and auto-renew). Never reuse. */
     CORE_EV_EPH_CHECK = 133u,
     CORE_EV_EPH_EXPORT = 134u,
+    CORE_EV_EPH_UPDATE = 135u,
+    CORE_EV_EPH_TOGGLE_AUTO = 136u,
     CORE_EV_TOGGLE_STOCK_REC_WL = 121u,
     CORE_EV_GPS_DIAG_SNAP       = 122u,
     CORE_EV_TOGGLE_HONEYCOMB    = 123u,
@@ -98,6 +100,18 @@ static int32_t core_build_tools(const struct canopus_context_v1 *ctx,
                              "采集蜂窝结构诊断",
                              "写入 /data/honeycomb_diag",
                              CORE_EV_HONEYCOMB_DIAG);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = core_add_action(ctx, tree, 55u,
+                             "星历只读深检",
+                             "全量逐条校验 /data/user/gps",
+                             CORE_EV_EPH_CHECK);
+    }
+    if (rc == CANOPUS_UI_OK) {
+        rc = core_add_action(ctx, tree, 56u,
+                             "导出本地星历",
+                             "仅存本机 /data/canopus/",
+                             CORE_EV_EPH_EXPORT);
     }
     if (rc == CANOPUS_UI_OK) {
         rc = core_add_action(ctx, tree, 29u,
@@ -419,11 +433,16 @@ static int32_t core_render_ui(const struct canopus_context_v1 *ctx,
     if (rc == CANOPUS_UI_OK) {
         char eph_detail[64];
         eph_sync_format_detail(eph_detail, sizeof(eph_detail));
-        rc = core_add_action(ctx, tree, 37u, "星历只读检查", eph_detail, CORE_EV_EPH_CHECK);
+        rc = core_add_action(ctx, tree, 37u,
+                             (g_eph.state == EPH_ST_RUNNING || g_eph.state == EPH_ST_CANCEL)
+                                 ? "停止星历更新" : "更新星历 (eSIM/BtNet)",
+                             eph_detail, CORE_EV_EPH_UPDATE);
     }
     if (rc == CANOPUS_UI_OK) {
-        rc = core_add_action(ctx, tree, 38u, "导出本地星历",
-                             "仅存本机 · 不上传、不覆盖原件", CORE_EV_EPH_EXPORT);
+        rc = core_add_switch(ctx, tree, 38u,
+                             "自动续期星历 (eSIM)",
+                             g_eph.auto_enabled ? "余<24h每6h静默续期 · 校验落盘" : "已关闭 · 仅手动更新",
+                             CORE_EV_EPH_TOGGLE_AUTO, g_eph.auto_enabled);
     }
     if (rc == CANOPUS_UI_OK) {
         rc = core_add_action(ctx, tree, 43u, "诊断与演示",
