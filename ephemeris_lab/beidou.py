@@ -24,6 +24,10 @@ def gbm_url(start):
     return f"{BKG}/{week}/GBM0MGXRAP_{start:%Y%j}0000_01D_05M_ORB.SP3.gz"
 
 
+class SourceUnavailable(Exception):
+    """WHU transport outage or a product not yet published."""
+
+
 def fetch_whu(start):
     # Public anonymous FTP, not an authenticated source. No redirects or
     # server-specified passive host. Never pass lab credentials to this client.
@@ -38,9 +42,13 @@ def fetch_whu(start):
                 ftp.login()
                 ftp.retrbinary("RETR " + whu_url(start).split(HOST, 1)[1], consume)
             return bytes(buf)
-        except (OSError, EOFError, ftplib.error_temp):
-            if attempt == 2:
+        except ftplib.error_perm as exc:
+            if not str(exc).startswith("550"):
                 raise
+            raise SourceUnavailable("WHU product unavailable") from exc
+        except (OSError, EOFError, ftplib.error_temp) as exc:
+            if attempt == 2:
+                raise SourceUnavailable("WHU transport unavailable") from exc
             time.sleep(2**attempt)
 
 

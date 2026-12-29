@@ -49,12 +49,17 @@ jobs:
       - name: Align BeiDou with the exact GFZ cycle and compare prior prediction
         id: v2_bundle
         if: github.event_name != 'pull_request'
-        continue-on-error: true
         run: |
-          python3 -m ephemeris_lab.pipeline bundle "$RUNNER_TEMP/orbit-job"
+          rc=0
+          python3 -m ephemeris_lab.pipeline bundle "$RUNNER_TEMP/orbit-job" || rc=$?
+          if [ "$rc" -eq 75 ]; then
+            echo "WHU unavailable, v2 not refreshed. Check previous snapshot expiry." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Store private four-system research JSON
-        if: github.repository == 'xxvinciaxx/o65m-hyperos4-hybrid' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.v2_bundle.outcome == 'success'
-        continue-on-error: true
+        if: github.repository == 'xxvinciaxx/o65m-hyperos4-hybrid' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.v2_bundle.outputs.ready == 'true'
         env:
           URL: ${{ vars.ELPO_LAB_URL }}
           WRITE_KEY: ${{ secrets.ELPO_LAB_WRITE }}

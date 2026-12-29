@@ -37,6 +37,8 @@ class TestPipeline(unittest.TestCase):
                 result = pipeline.bundle(root,base)
             self.assertNotIn("model",base)
             model = result["model"]
+            # Preserve GFZ then WHU order for byte-identical same-epoch retries.
+            self.assertEqual(list(model["previous"]), sorted(result["states"],key=lambda k: ("GREC".index(k[0]),k)))
             self.assertEqual(result["coverage"]["C"],4)
             self.assertEqual(model["coverage"]["C"],3)
             self.assertEqual(model["rejected"],{"C03":"missing_clock"})

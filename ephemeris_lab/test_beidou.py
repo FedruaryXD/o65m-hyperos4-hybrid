@@ -1,6 +1,7 @@
 import gzip
 from datetime import datetime
 import unittest
+from unittest.mock import patch
 
 from . import beidou as b
 from . import compute as c
@@ -18,6 +19,21 @@ def whu_fixture(start, flags=True):
 
 class TestBeiDou(unittest.TestCase):
     day = datetime(2026, 12, 27)
+
+    @patch.object(b.time, "sleep")
+    @patch.object(b.ftplib, "FTP")
+    def test_only_transport_and_missing_file_are_soft_failures(self, ftp, sleep):
+        ftp.side_effect = TimeoutError()
+        with self.assertRaises(b.SourceUnavailable):
+            b.fetch_whu(self.day)
+        self.assertEqual(ftp.call_count, 3)
+        ftp.side_effect = b.ftplib.error_perm("550 File not found")
+        with self.assertRaises(b.SourceUnavailable):
+            b.fetch_whu(self.day)
+        for exc in (ValueError("bad archive"), b.ftplib.error_perm("530 Login incorrect")):
+            ftp.side_effect = exc
+            with self.assertRaises(type(exc)):
+                b.fetch_whu(self.day)
 
     def test_week_boundary(self):
         self.assertIn("/2451/WUM0MGXNRT_20263610000", b.whu_url(self.day))
