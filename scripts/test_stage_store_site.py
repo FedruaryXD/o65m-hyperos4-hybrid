@@ -60,6 +60,43 @@ class ProductionSite(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"feedback"):
             site.compare_live(self.pages,self.url,deployed=True)
 
+    @patch.object(site,"github_assets",return_value=[{"name":site.CATALOG}])
+    @patch.object(site,"download_verified")
+    @patch.object(site,"fetch")
+    def test_strips_quarantined_modules_from_old_catalog_and_allows_predeploy_baseline(self, fetch, download, assets):
+        bad = dict(id="vib_player", filename="vib_player-1.2.0.canopus", size=3,
+                   sha256="b"*64, pages_path="modules/vib_player-1.2.0.canopus",
+                   github_url=f"https://github.com/{self.repo}/releases/download/v1.0.0/vib_player-1.2.0.canopus")
+        self.manifest["modules"] = [self.mod, bad]
+        raw = json.dumps(self.manifest).encode()
+
+        def store(tag, metadata, dest):
+            dest.write_bytes(raw if dest.name == site.CATALOG else b"abc")
+
+        download.side_effect = store
+        prior = site.restore_catalog("v1.0.1", self.repo, self.root, self.pages)
+        self.assertEqual(prior, raw)
+        staged = json.loads((self.pages / "manifest.json").read_text())
+        self.assertEqual([m["id"] for m in staged["modules"]], ["rec_export"])
+        self.assertFalse((self.pages / bad["pages_path"]).exists())
+        downloaded = [call.args[2].name for call in download.call_args_list]
+        self.assertNotIn(bad["filename"], downloaded)
+
+        (self.pages / "ota").mkdir(exist_ok=True, parents=True)
+        (self.pages / "ota/manifest.json").write_bytes(b"ota")
+        (self.pages / "feedback").mkdir(exist_ok=True, parents=True)
+        (self.pages / "feedback/index.html").write_bytes(b"fb")
+
+        # Pre-deploy accepts either the pre-quarantine GitHub catalog or the sanitized one.
+        fetch.side_effect = [raw, b"ota", (self.pages / "manifest.json").read_bytes(), b"ota"]
+        site.compare_live(self.pages, self.url, deployed=False, prior_manifest=prior)
+        site.compare_live(self.pages, self.url, deployed=False, prior_manifest=prior)
+
+        # Post-deploy strictly requires the sanitized manifest (with vib_player removed).
+        fetch.side_effect = [raw, b"ota", b"fb"]
+        with self.assertRaisesRegex(ValueError, "manifest.json"):
+            site.compare_live(self.pages, self.url, deployed=True, prior_manifest=prior)
+
     def test_site_only_routes_to_verify(self):
         self.assertEqual(changed_modules(["scripts/stage_store_site.py","scripts/build_docs_site.py",
                                         ".github/workflows/deploy-docs.yml"]),[])
