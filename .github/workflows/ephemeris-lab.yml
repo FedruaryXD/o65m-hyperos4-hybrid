@@ -1,7 +1,7 @@
 name: Private GNSS orbit lab
 on:
-  push:
-    branches: [codex/elpo-lab-1.5.27]
+  pull_request:
+    branches: [main]
     paths: ['ephemeris_lab/**', '.github/workflows/ephemeris-lab.yml']
   workflow_dispatch:
   schedule:
@@ -9,7 +9,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: elpo-lab
+  group: elpo-lab-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   orbit:
@@ -30,9 +30,10 @@ jobs:
           python3 -m unittest ephemeris_lab.test_compute
           node --test ephemeris_lab/test_worker.mjs
       - name: Compute 24h GPS-time state vectors and evaluate previous prediction
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: python3 ephemeris_lab/compute.py "$RUNNER_TEMP/orbits.json"
       - name: Store private research JSON only
-        if: github.repository == 'xxvinciaxx/o65m-hyperos4-hybrid' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/elpo-lab-1.5.27')
+        if: github.repository == 'xxvinciaxx/o65m-hyperos4-hybrid' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           URL: ${{ vars.ELPO_LAB_URL }}
           WRITE_KEY: ${{ secrets.ELPO_LAB_WRITE }}
