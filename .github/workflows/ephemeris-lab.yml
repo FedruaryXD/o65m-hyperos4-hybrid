@@ -27,10 +27,10 @@ jobs:
           node-version: '22'
       - name: Test parser, clock handling, access isolation and rollback guards
         run: |
-          python3 -m unittest ephemeris_lab.test_compute
+          python3 -m unittest discover -s ephemeris_lab -t .
           node --test ephemeris_lab/test_worker.mjs
       - name: Compute 24h GPS-time state vectors and evaluate previous prediction
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request'
         run: python3 ephemeris_lab/compute.py "$RUNNER_TEMP/orbits.json"
       - name: Store private research JSON only
         if: github.repository == 'xxvinciaxx/o65m-hyperos4-hybrid' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -44,3 +44,22 @@ jobs:
             --request PUT --header "Authorization: Bearer $WRITE_KEY" \
             --header "Content-Type: application/json" --data-binary "@$RUNNER_TEMP/orbits.json" \
             --write-out 'Private lab HTTP %{response_code}\n' "$URL/lab/v1/orbits"
+
+      # Keep the v1 baseline available even if the separate WHU feed is down.
+      - name: Align BeiDou with the exact GFZ cycle and compare prior prediction
+        if: github.event_name != 'pull_request'
+        run: |
+          python3 -m ephemeris_lab.beidou "$RUNNER_TEMP/orbits.json" "$RUNNER_TEMP/v2.json"
+          sha256sum "$RUNNER_TEMP/v2.json"
+      - name: Store private four-system research JSON
+        if: github.repository == 'xxvinciaxx/o65m-hyperos4-hybrid' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          URL: ${{ vars.ELPO_LAB_URL }}
+          WRITE_KEY: ${{ secrets.ELPO_LAB_WRITE }}
+        run: |
+          test -n "$WRITE_KEY"
+          test "$URL" = "https://o65m-elpo-lab.kanevincia.workers.dev"
+          curl --silent --show-error --fail-with-body --max-time 40 --retry 2 \
+            --request PUT --header "Authorization: Bearer $WRITE_KEY" \
+            --header "Content-Type: application/json" --data-binary "@$RUNNER_TEMP/v2.json" \
+            --write-out 'Private lab HTTP %{response_code}\n' "$URL/lab/v2/orbits"
