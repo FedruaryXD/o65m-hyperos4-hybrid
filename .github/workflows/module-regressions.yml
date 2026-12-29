@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "canopus/modules/**"
+      - ".github/workflows/build-release.yml"
+      - "scripts/*release*.py"
       - "scripts/test_*.c"
       - "scripts/test_module_regressions.sh"
       - ".github/workflows/module-regressions.yml"
@@ -26,5 +28,11 @@ jobs:
           ref: feat/o65m
           path: _canopus
           persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install PyYAML
+      - name: Check firmware and module release routing
+        run: python3 -m unittest scripts.test_module_release scripts.test_release_ota
       - name: Run o65m module tests with the Supervisor UI builder
         run: CC=clang bash scripts/test_module_regressions.sh

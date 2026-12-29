@@ -30,10 +30,64 @@ on:
         type: boolean
         default: false
 
+# Serialize releases so two tags cannot deploy stale catalogs over one another.
+concurrency:
+  group: o65m-build-${{ (startsWith(github.ref, 'refs/tags/') || inputs.publish_release) && 'publish' || github.run_id }}
+  cancel-in-progress: false
+
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      previous: ${{ steps.route.outputs.previous }}
+      firmware: ${{ steps.route.outputs.firmware }}
+      modules_only: ${{ steps.route.outputs.modules_only }}
+      changed: ${{ steps.route.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install PyYAML
+      - name: Test release routing and compatibility
+        run: python3 -m unittest scripts.test_module_release scripts.test_release_ota
+      - name: Resolve firmware tag independently of the HRV app version
+        id: release
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.publish_release == true
+        env:
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+        run: |
+          TAG="$REQUESTED_TAG"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then TAG="$GITHUB_REF_NAME"; fi
+          if [[ ! "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+([-+.][A-Za-z0-9.-]+)?$ ]]; then
+            echo "::error::Set release_tag to a firmware tag such as v1.6.3 or dispatch from that tag"
+            exit 1
+          fi
+          if git show-ref --verify --quiet "refs/tags/$TAG" && [[ "$(git rev-list -1 "refs/tags/$TAG")" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::Refusing to replace a release built from another commit"
+            exit 1
+          fi
+          git check-ref-format "refs/tags/$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Compare with published releases
+        id: route
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then args+=(--force-firmware); fi
+          python3 -m scripts.module_release plan --tag "$TAG" "${args[@]}"
+
   build-firmware:
     name: Build 2 HyperOS 4 variants and publish release
-    needs: [build-rpk, build-store-rpk, build-debug-rpk, build-canopus-module]
+    needs: [plan, build-rpk, build-store-rpk, build-debug-rpk, build-canopus-module]
     env:
       TAG: ${{ needs.build-rpk.outputs.release_tag }}
     runs-on: ubuntu-latest
@@ -339,6 +393,7 @@ jobs:
             --release-tag "$TAG" \
             --github-repo "${GITHUB_REPOSITORY}" \
             --pages-base-url "$PAGES_BASE_URL"
+          cp pages_dist/ota/manifest.json release_assets/firmware_ota.json
           ls -lh pages_dist/ pages_dist/user/ pages_dist/dev/ pages_dist/ota/
 
       - name: Check Cloudflare Pages credentials
@@ -375,7 +430,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 scripts/generate_release_notes.py --tag "$TAG" --ota-manifest pages_dist/ota/manifest.json --output release_notes.md
+          python3 scripts/generate_release_notes.py --tag "$TAG" --prev-tag "${{ needs.plan.outputs.firmware }}" --ota-manifest pages_dist/ota/manifest.json --output release_notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release_assets/* --clobber
             gh release edit "$TAG" -F release_notes.md
@@ -384,10 +439,12 @@ jobs:
           fi
 
   build-rpk:
+    needs: plan
+    if: needs.plan.outputs.modules_only == 'false'
     name: Test & Build HRV QuickApp (.rpk)
     runs-on: ubuntu-latest
     outputs:
-      release_tag: ${{ steps.release.outputs.tag }}
+      release_tag: ${{ needs.plan.outputs.tag }}
     permissions:
       contents: read
     steps:
@@ -395,25 +452,6 @@ jobs:
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
-
-      - name: Resolve firmware tag independently of the HRV app version
-        id: release
-        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.publish_release == true
-        env:
-          REQUESTED_TAG: ${{ inputs.release_tag }}
-        run: |
-          TAG="$REQUESTED_TAG"
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then TAG="$GITHUB_REF_NAME"; fi
-          if [[ ! "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+([-+.][A-Za-z0-9.-]+)?$ ]]; then
-            echo "::error::Set release_tag to a firmware tag such as v1.6.3 or dispatch from that tag"
-            exit 1
-          fi
-          if git show-ref --verify --quiet "refs/tags/$TAG" && [[ "$(git rev-list -1 "refs/tags/$TAG")" != "$(git rev-parse HEAD)" ]]; then
-            echo "::error::Refusing to replace a release built from another commit"
-            exit 1
-          fi
-          git check-ref-format "refs/tags/$TAG"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v6
@@ -428,7 +466,7 @@ jobs:
         id: hrv
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.release.outputs.tag }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: python3 -m scripts.reuse_hrv_rpk --tag "$TAG"
 
       - name: Install aiot-toolkit & prepare signing keys
@@ -466,6 +504,8 @@ jobs:
           if-no-files-found: error
 
   build-store-rpk:
+    needs: plan
+    if: needs.plan.outputs.modules_only == 'false'
     name: Test & Build Canopus Store QuickApp (.rpk)
     runs-on: ubuntu-latest
     permissions:
@@ -519,6 +559,8 @@ jobs:
           if-no-files-found: error
 
   build-debug-rpk:
+    needs: plan
+    if: needs.plan.outputs.modules_only == 'false'
     name: Test & Build Debug Bridge QuickApp (.rpk)
     runs-on: ubuntu-latest
     permissions:
@@ -569,6 +611,7 @@ jobs:
           if-no-files-found: error
 
   build-canopus-module:
+    needs: plan
     name: Build Canopus Modules (.canopus)
     runs-on: ubuntu-latest
     permissions:
@@ -616,11 +659,13 @@ jobs:
           "$CANOPUS_BIN" doctor
           mkdir -p _canopus/target/debug out_canopus_supervisor out_canopus
           ln -sf "$CANOPUS_BIN" _canopus/target/debug/canopus
-          (cd _canopus && CANOPUS_TARGET=redmi-watch-5-esim-3.110.078 sh scripts/build_canopus_supervisor.sh)
-          (cd _canopus && python3 scripts/build_i18n_pack.py)
-          cp _canopus/watchfaces/canopus-installer/build/redmi-watch-5-esim-3.110.078/canopus_supervisor.elf out_canopus_supervisor/canopus_supervisor.elf
-          cp _canopus/watchfaces/canopus-installer-prod/redmi-watch-5-esim/canopus_i18n.bin out_canopus_supervisor/canopus_i18n.bin
-          ls -lh out_canopus_supervisor/
+          if [[ "${{ needs.plan.outputs.modules_only }}" == false ]]; then
+            (cd _canopus && CANOPUS_TARGET=redmi-watch-5-esim-3.110.078 sh scripts/build_canopus_supervisor.sh)
+            (cd _canopus && python3 scripts/build_i18n_pack.py)
+            cp _canopus/watchfaces/canopus-installer/build/redmi-watch-5-esim-3.110.078/canopus_supervisor.elf out_canopus_supervisor/canopus_supervisor.elf
+            cp _canopus/watchfaces/canopus-installer-prod/redmi-watch-5-esim/canopus_i18n.bin out_canopus_supervisor/canopus_i18n.bin
+            ls -lh out_canopus_supervisor/
+          fi
           VER=$(python3 -c 'import tomllib; print(tomllib.load(open("canopus/modules/cpu-freq-o65m/Canopus.toml", "rb"))["module"]["version"])')
           "$CANOPUS_BIN" build --manifest canopus/modules/cpu-freq-o65m/Canopus.toml
           "$CANOPUS_BIN" package --manifest canopus/modules/cpu-freq-o65m/Canopus.toml \
@@ -701,6 +746,7 @@ jobs:
           ls -lh out_canopus/
 
       - name: Upload Canopus Supervisor & i18n artifact
+        if: needs.plan.outputs.modules_only == 'false'
         uses: actions/upload-artifact@v6
         with:
           name: canopus-supervisor
@@ -715,6 +761,65 @@ jobs:
           name: canopus-modules
           path: out_canopus/*.canopus
           if-no-files-found: error
+
+  publish-modules:
+    name: Publish changed Canopus modules only
+    needs: [plan, build-canopus-module]
+    if: needs.plan.outputs.modules_only == 'true' && needs.plan.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      FIRMWARE: ${{ needs.plan.outputs.firmware }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v7
+        with:
+          name: canopus-modules
+          path: out_canopus
+      - name: Check Cloudflare Pages credentials
+        id: cf_check
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Cloudflare Pages secrets not set; skipping Pages deploy (GitHub Releases fallback remains active)"
+          fi
+
+      - name: Stage changed modules, complete store and existing firmware downloads
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PREVIOUS: ${{ needs.plan.outputs.previous }}
+          CHANGED: ${{ needs.plan.outputs.changed }}
+          DEPLOY_PAGES: ${{ steps.cf_check.outputs.ready }}
+          PAGES_BASE_URL: ${{ vars.CANOPUS_PAGES_URL || 'https://canopus-store-o65m.pages.dev' }}
+        run: |
+          python3 -m scripts.module_release stage --tag "$TAG"
+          python3 scripts/build_docs_site.py --repo-root . --out-dir pages_dist \
+            --github-repo "$GITHUB_REPOSITORY" --version "$FIRMWARE"
+          (cd release_assets && sha256sum * > SHA256SUMS.txt)
+
+      - name: Publish modules to GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$TAG" release_assets/* --verify-tag --title "$TAG · Canopus" -F release_notes.md
+
+      - name: Deploy static module catalog to Cloudflare Pages
+        if: steps.cf_check.outputs.ready == 'true'
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy pages_dist --project-name=${{ vars.CLOUDFLARE_PAGES_PROJECT || 'canopus-store-o65m' }} --branch=main
 
   build-docker:
     needs: [build-rpk, build-firmware]

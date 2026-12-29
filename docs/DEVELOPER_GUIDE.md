@@ -2,6 +2,13 @@
 
 > 本文档面向固件逆向、Canopus 原生模块开发与 CI/CD 维护者。如果你只想下载固件并日常使用手表，请阅读 [普通用户指南](USER_GUIDE.md)。
 
+## 发布 Canopus 模块更新
+
+- 正常推送稳定标签 `vX.Y.Z` 即可。CI 比较上一次可达、已发布的稳定版与当前提交，覆盖期间的全部提交。仅变更已发布模块及随附文档、测试或发布流程时，自动跳过 RPK、Supervisor、固件、Slim 和 Docker。推送到 main 只做构建验证。
+- 每个变更模块都要更新 `Canopus.toml` 的 `version` 并递增 `version_code`。CI 仍构建和检查整套模块，GitHub 只发布变更的 `.canopus`、完整的 `canopus_manifest.json` 和校验文件。未变模块沿用已发布的文件和下载链接。
+- Pages 部署会替换整个站点，因此模块版复用上一固件版的 `firmware_ota.json` 和原有 OTA 文件。旧版无快照时从线上读取清单，核对标签、文件集、大小和 SHA-256 后才部署。下一次固件发布以同时提供两个全量包的稳定版为基线，跳过模块标签。
+- 固件源码、资源、快应用、共享头文件、固件构建步骤等发生变化时走完整流程。若外部 Canopus SDK 或 Supervisor 有更新，或希望把新版模块预装进 ROM，请在 **Build & Release** 中手动运行完整流程，发布时使用新标签并勾选 `publish_release`。
+
 ## 一、目标硬件与运行环境概览
 
 - **设备代号 / 固件基线**：`miwear.watch.o65m`（REDMI Watch 5 eSIM），目标固件 `3.110.078`（`vela_ap.bin` 基址 `0x605C0000`）。

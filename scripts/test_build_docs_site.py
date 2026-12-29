@@ -45,6 +45,8 @@ class TestBuildDocsSite(unittest.TestCase):
             self.assertIn("0x60D699A0", dev_html)
             self.assertIn("Coding Agent", agent_html)
             self.assertIn("开发计划与进度", road_html)
+            self.assertIn("/releases/tag/v1.2.13", rel_html)
+            self.assertIn("/releases/download/v1.2.13/3.110.078_o65m_os4.zip", rel_html)
             self.assertIn("全量固件包", rel_html)
             self.assertIn("3.110.078_o65m_os4.zip", rel_html)
             self.assertIn("3.110.078_o65m_os4_private.zip", rel_html)

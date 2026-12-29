@@ -1,6 +1,5 @@
 """Release tests cover both the code and resource baseline."""
 import io
-import json
 import random
 import tempfile
 import unittest
@@ -177,9 +176,12 @@ class TestReleaseOta(unittest.TestCase):
                     self.assertEqual(get.call_args.args[0].get_header("Range"), f"bytes=0-{len(raw)-1}")
 
     def test_published_and_reachable_only(self):
-        published = [{"tagName": tag} for tag in ["stock-3.110.078", "v3.0.0", "v2.0.1", "v1.9.9"]]
-        with patch("subprocess.check_output", side_effect=["v2.0.1\nv2.0.0\nv1.9.9\n", json.dumps(published)]):
-            self.assertEqual(ota.previous_release("v2.0.1"), "v1.9.9")
+        images = "\t".join(ota.FULL_IMAGES)
+        published = (f"v3.0.0\t{images}\nv2.0.1\t{images}\nv2.0.0\tcanopus_manifest.json\n"
+                     f"v1.9.9\t{images}\nv1.9.8\t3.110.078_o65m_os4.zip\n")
+        tags = "v2.0.1\nv2.0.0\nv1.9.10\nv1.9.9\nv1.9.8\n"
+        with patch("subprocess.check_output", side_effect=[tags, published]):
+            self.assertEqual(ota.published_stable_releases("v2.0.1"), ["v1.9.9"])
 
     def _make_romfs(self, *, fw_tag=None, fw_variant=None, extra=b""):
         root = ota.parse_romfs(
