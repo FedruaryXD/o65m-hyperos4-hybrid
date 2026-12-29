@@ -220,14 +220,26 @@ def mask_words(words):
 
 
 def decode_kepler(kind, words):
-    """Decode unmasked ELPO Keplerian orbital and clock parameters."""
+    """Decode a wire record, including observed flags and opaque auxiliary bits."""
     u = unmask_words(words)
     svid = u[0] >> 24
     gh = u[0] & 0xFFFFFF
     sqrt_a = u[11] * (2.0 ** -19)
-    healthy = sqrt_a > 1000.0
+    invalid = (u[5] & (1 << 22)) if kind == "bds" else (u[15] & (1 << 30))
+    healthy = sqrt_a > 1000.0 and not invalid
+    metadata = {
+        "seg_idx": u[8] >> 24,
+        "aux": u[15 if kind == "bds" else 16] >> 16,
+    }
+    if kind == "gps" and svid >= 65:
+        nibble = (u[16] >> 12) & 0xF
+        metadata["glonass_channel"] = nibble - 8 if nibble else None
+    elif kind == "gps":
+        metadata["gps_flag29"] = bool(u[15] & (1 << 29))
     if kind == "bds":
         return {
+            **metadata,
+            "bds_flag10": bool(u[15] & (1 << 10)),
             "svid": svid,
             "gps_hour": gh,
             "healthy": healthy,
@@ -257,6 +269,7 @@ def decode_kepler(kind, words):
         af0 = _sN(u[7], 22) * (2.0 ** -31)
         af1 = _s16(u[2] & 0xFFFF) * (2.0 ** -43)
     return {
+        **metadata,
         "svid": svid,
         "gps_hour": gh,
         "healthy": healthy,
@@ -282,31 +295,46 @@ def decode_kepler(kind, words):
     }
 
 
-def encode_kepler(kind, ep, *, seg_idx=0, w15=None, w16=None, glonass_channel=None):
+def encode_kepler(kind, ep, *, seg_idx=None, w15=None, w16=None, glonass_channel=None):
     """Encode Keplerian orbital & clock parameters into a masked 17-word ELPO record."""
     svid = int(ep["svid"])
     gh = int(ep["gps_hour"])
     healthy = bool(ep.get("healthy", True))
+    if seg_idx is None:
+        seg_idx = ep.get("seg_idx", 0)
+    # Stock carries a variable high halfword outside the orbit/clock fields.
+    # Preserve it on edits. For fresh empty slots it changes after day one.
+    aux = ep.get("aux", 2 if healthy else (0xFFFF if seg_idx < 4 else 0))
+    if kind == "bds" and w15 is None:
+        w15 = (aux << 16) | (0x5C1C if ep.get("bds_flag10", True) else 0x581C)
+    if kind != "bds" and w16 is None:
+        w16 = (aux << 16) | 0x15
+        if healthy and kind == "gps" and svid >= 65:
+            if glonass_channel is None:
+                glonass_channel = ep.get("glonass_channel", GLONASS_FDMA_K.get(svid - 64))
+            if glonass_channel is not None:
+                if not -7 <= glonass_channel <= 6:
+                    raise ValueError("GLONASS channel outside -7..6")
+                w16 |= (glonass_channel + 8) << 12
+    if kind == "gps" and w15 is None:
+        w15 = 0x1C if healthy else 0x4000001C
+        if svid <= 32 and ep.get("gps_flag29", not healthy):
+            w15 |= 1 << 29
     w = [0] * 17
     w[0] = ((svid & 0xFF) << 24) | (gh & 0xFFFFFF)
 
     if not healthy:
+        # Empty records keep the file-relative index but clear W8[23:16].
+        w[8] = (seg_idx & 0xFF) << 24
         if kind == "bds":
             w[1] = 0x0A000000
             w[5] = 1 << 22
-            w[8] = ((seg_idx & 0xFF) << 24) | (0xFF << 16)
-            w[15] = 0xFFFF5C1C if w15 is None else w15
+            w[15] = w15
             w[16] = 0 if w16 is None else w16
         else:
             w[1] = 0x00280000
-            w[8] = ((seg_idx & 0xFF) << 24) | (0xFF << 16)
             w[15] = 0x4000001C if w15 is None else w15
-            k_nib = 0
-            if kind == "gps" and svid >= 65:
-                k = glonass_channel if glonass_channel is not None else GLONASS_FDMA_K.get(svid - 64)
-                if k is not None:
-                    k_nib = (k + 8) & 0xF
-            w[16] = (0xFFFF0015 | (k_nib << 12)) if w16 is None else w16
+            w[16] = w16
         return mask_words(w)
 
     toe_s = int(ep.get("toe_s", (gh * 3600) % 604800))
@@ -346,7 +374,7 @@ def encode_kepler(kind, ep, *, seg_idx=0, w15=None, w16=None, glonass_channel=No
         w[5] = (cic_q << 4) | ((cis_q >> 14) & 0xF)
         w[6] = ((cis_q & 0x3FFF) << 18) | crc_q
         w[7] = (1 << 31) | (toe32 << 16) | idot_q
-        w[15] = 0x00025C1C if w15 is None else w15
+        w[15] = w15
         w[16] = (toe32 << 16) if w16 is None else w16
     else:
         crs_q = _clamp_signed(ep.get("crs", 0.0) / (2.0 ** -5), 16)
@@ -368,19 +396,13 @@ def encode_kepler(kind, ep, *, seg_idx=0, w15=None, w16=None, glonass_channel=No
             w[2] = toe16 << 16
             w[7] = (1 << 31) | af0_q
             w[15] = ((af1_q << 8) | 0x1C) if w15 is None else w15
-            w[16] = 0x00020015 if w16 is None else w16
         else:
             af0_q = _clamp_signed(ep.get("af0", 0.0) / (2.0 ** -31), 22)
             af1_q = _clamp_signed(ep.get("af1", 0.0) / (2.0 ** -43), 16)
             w[2] = (toe16 << 16) | af1_q
             w[7] = (1 << 31) | af0_q
-            w[15] = 0x0000001C if w15 is None else w15
-            k_nib = 0
-            if svid >= 65:
-                k = glonass_channel if glonass_channel is not None else GLONASS_FDMA_K.get(svid - 64)
-                if k is not None:
-                    k_nib = (k + 8) & 0xF
-            w[16] = (0x00020015 | (k_nib << 12)) if w16 is None else w16
+            w[15] = w15
+        w[16] = w16
 
     return mask_words(w)
 

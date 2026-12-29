@@ -17,6 +17,9 @@ _MU_SUN = 1.32712440018e20
 _MU_MOON = 4.902800066e12
 _AU = 149597870700.0
 
+# Lab quality limit on the decoded six-hour fit, not a receiver specification.
+_GAL_MAX_FIT_M = 25.0
+
 _STEPS = (1e-3, 1e-7, 1e-7, 1e-7, 1e-7, 1e-7, 1e-11, 1e-11, 1e-11, 1e-8, 1e-8, 1e-2, 1e-2, 1e-8, 1e-8)
 _DIFF9 = (1 / 280, -4 / 105, 1 / 5, -4 / 5, 0.0, 4 / 5, -1 / 5, 4 / 105, -1 / 280)
 
@@ -301,6 +304,39 @@ def _rk4_step(t, s, dt):
     return [s[i] + (dt / 6.0) * (k1[i] + 2 * k2[i] + 2 * k3[i] + k4[i]) for i in range(6)]
 
 
+def _extend_clocks(samples):
+    """Fill only a trailing clock outage, using up to six hours before it.
+
+    SP3 positions can outlast the clocks. Use a contiguous history and bound
+    extrapolation to one ELPO batch. Never treat zero as a missing value.
+    """
+    last = len(samples) - 1
+    while last >= 0 and samples[last][4] is None:
+        last -= 1
+    if last < 0 or last == len(samples) - 1:
+        return samples
+    ref = samples[last][0]
+    tail = []
+    for i in range(last, -1, -1):
+        t, _, _, _, clock = samples[i]
+        if clock is None or t <= ref - 21600:
+            break
+        tail.append((t - ref, clock))
+    if len(tail) < 12:
+        return samples
+    mean_t = sum(t for t, _ in tail) / len(tail)
+    mean_c = sum(c for _, c in tail) / len(tail)
+    variance = sum((t - mean_t) ** 2 for t, _ in tail)
+    if not variance:
+        return samples
+    slope = sum((t - mean_t) * (c - mean_c) for t, c in tail) / variance
+    out = samples[:last + 1]
+    for t, x, y, z, _ in samples[last + 1:]:
+        clock = mean_c + slope * (t - ref - mean_t) if t - ref <= 72 * 3600 else None
+        out.append((t, x, y, z, clock))
+    return out
+
+
 def propagate_orbit(samples, target_end_s, step_s=300.0):
     """Extend an evenly spaced SP3 sample list forward to target_end_s via J2+J4+C22/S22+Sun/Moon RK4."""
     if len(samples) < 9 or samples[-1][0] >= target_end_s:
@@ -313,24 +349,6 @@ def propagate_orbit(samples, target_end_s, step_s=300.0):
     r0 = eci[4]
     v0 = [sum(_DIFF9[j] * eci[j][c] for j in range(9)) / h for c in range(3)]
     st = [r0[0], r0[1], r0[2], v0[0], v0[1], v0[2]]
-
-    # Fit linear clock drift over the last 6 hours of available samples for smooth clock extrapolation.
-    clk_tail = [(t, c) for t, _, _, _, c in samples[-72:] if c is not None]
-    if len(clk_tail) >= 2:
-        t_ref = clk_tail[-1][0]
-        pts = [(t - t_ref, c) for t, c in clk_tail]
-        n = float(len(pts))
-        st_sum = sum(x for x, _ in pts)
-        sc_sum = sum(y for _, y in pts)
-        stt = sum(x * x for x, _ in pts)
-        stc = sum(x * y for x, y in pts)
-        denom = n * stt - st_sum * st_sum
-        c_slope = (n * stc - st_sum * sc_sum) / denom if abs(denom) > 1e-12 else 0.0
-        c_base = (sc_sum - c_slope * st_sum) / n
-    elif len(clk_tail) == 1:
-        t_ref, c_base, c_slope = clk_tail[0][0], clk_tail[0][1], 0.0
-    else:
-        t_ref, c_base, c_slope = t_init, None, 0.0
 
     # Advance from t_init to samples[-1][0] first, then append new points up to target_end_s.
     t_cur = t_init
@@ -345,9 +363,8 @@ def propagate_orbit(samples, target_end_s, step_s=300.0):
         st = _rk4_step(t_cur, st, dt)
         t_cur += dt
         xe, ye, ze = _rot_z(st[0], st[1], st[2], -_gmst_rad(t_cur))
-        clk = None if c_base is None else (c_base + c_slope * (t_cur - t_ref))
-        out.append((t_cur, xe, ye, ze, clk))
-    return out
+        out.append((t_cur, xe, ye, ze, None))
+    return _extend_clocks(out)
 
 
 def _rinex_to_svid(kind, key):
@@ -366,7 +383,7 @@ def _rinex_to_svid(kind, key):
 
 
 def build_container_from_sp3(sp3_data, kind, first_hour, *, svids=None, propagate_72h=True):
-    """Build a validated 72-hour elpo.Container from parsed SP3 data."""
+    """Build a 72-hour ELPO container. Explicit svids override GAL fit screening."""
     if first_hour % 6 != 0:
         raise ValueError("first_hour must be a multiple of 6")
     t_start = first_hour * 3600.0
@@ -391,20 +408,26 @@ def build_container_from_sp3(sp3_data, kind, first_hour, *, svids=None, propagat
 
     # Extend trajectories to 72h if requested.
     extended = {}
-    propagated_svs = 0
+    propagated = set()
+    clock_extensions = []
     for svid in slot_ids:
         samps = by_svid.get(svid)
         if not samps:
             continue
-        if propagate_72h and samps[-1][0] < t_end:
-            samps = propagate_orbit(samps, t_end, step_s=300.0)
-            propagated_svs += 1
+        if propagate_72h:
+            original = samps
+            if samps[-1][0] < t_end:
+                samps = propagate_orbit(samps, t_end, step_s=300.0)
+                propagated.add(svid)
+            else:
+                samps = _extend_clocks(samps)
+            if any(old[4] is None and new[4] is not None for old, new in zip(original, samps)):
+                clock_extensions.append(svid)
         extended[svid] = samps
 
     rows = []
-    fit_rms = []
-    healthy_segs = 0
-    unhealthy_segs = 0
+    residuals = {}
+    excluded = {}
     for seg_idx in range(12):
         gh = first_hour + 6 * seg_idx
         seg_t0 = gh * 3600.0
@@ -419,20 +442,34 @@ def build_container_from_sp3(sp3_data, kind, first_hour, *, svids=None, propagat
                     for t, x, y, z, c in samps
                     if seg_t0 - 1.0 <= t <= seg_t1 + 1.0
                 ]
-            if len(seg_pts) >= 12:
+            if len(seg_pts) >= 12 and sum(pt[4] is not None for pt in seg_pts) >= 2:
                 ep, rms, _ = fit_kepler_6h(seg_pts, toe_s, kind)
                 ep["svid"] = svid
                 ep["gps_hour"] = gh
                 ep["healthy"] = True
-                rows.append(elpo.encode_kepler(kind, ep, seg_idx=seg_idx))
-                fit_rms.append(rms)
-                healthy_segs += 1
+                row = elpo.encode_kepler(kind, ep, seg_idx=seg_idx)
+                rows.append(row)
+                residuals.setdefault(svid, []).append(rms)
+                # A single bitmap covers all 12 windows. Screen the actual
+                # quantized orbit, regardless of PRN or eccentricity.
+                if kind == "gal" and svids is None:
+                    decoded = elpo.decode_kepler(kind, row)
+                    peak = max(math.dist(elpo.eval_kepler_ecef(decoded, pt[0], kind), pt[1:4])
+                               for pt in seg_pts)
+                    if peak > _GAL_MAX_FIT_M:
+                        excluded[svid] = max(excluded.get(svid, 0.0), peak)
             else:
                 rows.append(elpo.encode_kepler(
                     kind, {"svid": svid, "gps_hour": gh, "healthy": False}, seg_idx=seg_idx
                 ))
-                unhealthy_segs += 1
 
+    if excluded:
+        slot_ids = tuple(s for s in slot_ids if s not in excluded)
+        if not slot_ids:
+            raise ValueError(f"no Galileo satellites passed the {_GAL_MAX_FIT_M:g} m fit screen")
+        header = elpo.build_header(kind, slot_ids)
+        rows = [row for row in rows if row[0] >> 24 not in excluded]
+    fit_rms = [rms for s in slot_ids for rms in residuals.get(s, ())]
     container = elpo.Container(kind, header, first_hour, tuple(rows))
     raw = container.encode()
     # Self-verify container integrity.
@@ -443,9 +480,11 @@ def build_container_from_sp3(sp3_data, kind, first_hour, *, svids=None, propagat
         "first_hour": first_hour,
         "size": len(raw),
         "slots": len(slot_ids),
-        "healthy_segments": healthy_segs,
-        "unhealthy_segments": unhealthy_segs,
-        "propagated_svs": propagated_svs,
+        "healthy_segments": len(fit_rms),
+        "unhealthy_segments": len(rows) - len(fit_rms),
+        "excluded_fit_peak_m": {str(s): round(peak, 3) for s, peak in excluded.items()},
+        "extended_sp3_clock_svids": clock_extensions,
+        "propagated_svs": len(propagated.intersection(slot_ids)),
         "fit_rms_p50_m": round(fit_rms[len(fit_rms) // 2], 3) if fit_rms else None,
         "fit_rms_max_m": round(fit_rms[-1], 3) if fit_rms else None,
         "continuity": elpo.audit_continuity(verified),

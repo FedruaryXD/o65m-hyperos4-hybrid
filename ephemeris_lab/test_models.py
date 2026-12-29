@@ -288,3 +288,151 @@ class ELPO(unittest.TestCase):
             self.assertEqual(container.first_hour, first_hour)
             self.assertLess(stats["sp3_audit"]["pos_max_m"], 0.5)
             self.assertLess(stats["sp3_audit"]["clk_max_ns"], 2.0)
+
+    def test_empty_slot_wire_layout(self):
+        for kind, svid, tail in [
+            ("gps", 6, 0x6000001C), ("gps", 68, 0x4000001C),
+            ("gal", 104, 0x4000001C), ("bds", 207, 0x5C1C),
+        ]:
+            for i in range(12):
+                with self.subTest(kind=kind, svid=svid, segment=i):
+                    gh = 411816 + 6 * i
+                    ep = {"svid": svid, "gps_hour": gh, "healthy": False}
+                    row = elpo.encode_kepler(kind, ep, seg_idx=i)
+                    expected = [0] * 17
+                    expected[0] = svid << 24 | gh
+                    expected[8] = i << 24
+                    aux = 0xFFFF0000 if i < 4 else 0
+                    if kind == "bds":
+                        expected[1] = 0x0A000000
+                        expected[5] = 1 << 22
+                        expected[15] = aux | tail
+                    else:
+                        expected[1] = 0x00280000
+                        expected[15] = tail
+                        expected[16] = aux | 0x15
+                    self.assertEqual(elpo.unmask_words(row), tuple(expected))
+                    decoded = elpo.decode_kepler(kind, row)
+                    self.assertFalse(decoded["healthy"])
+                    self.assertEqual(decoded["seg_idx"], i)
+                    self.assertEqual(elpo.encode_kepler(kind, decoded), row)
+                    if svid == 68:
+                        self.assertIsNone(decoded["glonass_channel"])
+
+    def test_stock_tail_metadata_survives_orbit_edits(self):
+        orbit = dict(gps_hour=411828, sqrt_a=5153.7, e=0.001, i0=1.0, w=0.2,
+                     m0=-0.6, om0=0.3, af0=-0.0003, af1=-2.3e-12)
+        for kind, svid, w15, w16 in [
+            ("gps", 3, 0x2000001C, 0x03020015),
+            ("gps", 65, 0x1C, 0xFFFF4015),
+            ("gal", 103, None, 0xA4000015),
+            ("bds", 209, 0x2002581C, None),
+        ]:
+            row = elpo.encode_kepler(kind, dict(orbit, svid=svid), seg_idx=2, w15=w15, w16=w16)
+            ep = elpo.decode_kepler(kind, row)
+            self.assertTrue(ep["healthy"])
+            self.assertEqual(elpo.encode_kepler(kind, ep), row)
+            changed = elpo.encode_kepler(kind, dict(ep, m0=0.25))
+            self.assertEqual([j for j in range(17) if changed[j] != row[j]], [9])
+            plain = list(elpo.unmask_words(row))
+            if kind == "bds":
+                plain[5] |= 1 << 22
+            else:
+                plain[15] |= 1 << 30
+            self.assertFalse(elpo.decode_kepler(kind, elpo.mask_words(plain))["healthy"])
+            if svid == 65:
+                self.assertEqual(ep["glonass_channel"], -4)
+                for channel in range(-7, 7):
+                    updated = elpo.encode_kepler(kind, ep, glonass_channel=channel)
+                    self.assertEqual(updated[16], 0xFFFF0015 | ((channel + 8) << 12))
+                with self.assertRaises(ValueError):
+                    elpo.encode_kepler(kind, ep, glonass_channel=7)
+            if kind == "gal":
+                drift = elpo.encode_kepler(kind, dict(ep, af1=0.0))
+                self.assertEqual(drift[15], 0x1C)
+                self.assertEqual(drift[16], w16)
+
+    def test_trailing_clock_outage(self):
+        from . import elpo_encode
+        start = 411828 * 3600
+        def sample(t, c):
+            return (start + t, 1, 2, 3, c)
+        history = [sample(t, 0.0009415 - 1.46e-12 * t) for t in range(-21600, 0, 300)]
+        outage = [sample(t, None) for t in (0, 21600, 259200)]
+        original = [sample(-22200, None), sample(-21900, -0.00094)] + history + outage
+        extended = elpo_encode._extend_clocks(original)
+        self.assertEqual(extended[:-3], original[:-3])
+        self.assertEqual(original[-3:], outage)
+        self.assertAlmostEqual(extended[-3][4], 0.0009415, places=14)
+        self.assertAlmostEqual(extended[-2][4], 0.0009415 - 1.46e-12 * 21600, places=14)
+        self.assertIsNone(extended[-1][4])
+        gap = history[:-2] + [sample(-600, None)] + history[-1:]
+        for insufficient in (outage, history[:10] + outage, gap + outage):
+            self.assertEqual(elpo_encode._extend_clocks(insufficient), insufficient)
+
+    def test_bds_clock_outage_end_to_end(self):
+        from . import elpo_encode
+        gh = 411828
+        orbit = dict(sqrt_a=5282.7, e=0.0006, i0=0.94, w=0.87, m0=-2.06, om0=-2.83,
+                     idot=0.0, omdot=-7e-9, toe_s=gh * 3600 % 604800)
+        series = [(gh * 3600 + t, *elpo.eval_kepler_ecef(orbit, t, "bds"),
+                   0.0009415 - 1.46e-12 * t if t < 0 else None)
+                  for t in range(-21600, 21601, 300)]
+        product, stats = elpo_encode.build_container_from_sp3({"C34": series}, "bds", gh)
+        self.assertEqual(stats["extended_sp3_clock_svids"], [234])
+        self.assertEqual(stats["sp3_audit"]["clk_samples"], 0)
+        for i, row in enumerate(product.rows):
+            ep = elpo.decode_kepler("bds", row)
+            self.assertTrue(ep["healthy"])
+            self.assertEqual(ep["toe_s"], (gh * 3600 + i * 21600) % 604800)
+            self.assertAlmostEqual(ep["af0"], 0.0009415 - 1.46e-12 * i * 21600, delta=6e-11)
+            self.assertAlmostEqual(ep["af1"], -1.46e-12, delta=5e-16)
+        no_prediction, _ = elpo_encode.build_container_from_sp3(
+            {"C34": series}, "bds", gh, propagate_72h=False)
+        self.assertFalse(elpo.decode_kepler("bds", no_prediction.rows[0])["healthy"])
+
+    def test_overlap_uses_sv_and_hour_including_checksum(self):
+        from . import audit_stock
+        def batch(first_hour, svs):
+            rows = []
+            for i in range(12):
+                for sv in svs:
+                    ep = dict(svid=sv, gps_hour=first_hour + 6*i, sqrt_a=5440.0, e=0.0004,
+                              i0=0.97, w=0.8, m0=1.1, om0=0.2)
+                    rows.append(elpo.encode_kepler("gal", ep, seg_idx=i))
+            return {"gal": elpo.Container("gal", elpo.build_header("gal", svs), first_hour, rows)}
+        left = batch(411816, [102, 103])
+        result = audit_stock.compare(left, batch(411828, [103, 104]))["E"]
+        self.assertEqual(result["records"], 10)
+        self.assertEqual(result["stock_reencoded"], 10)
+        self.assertEqual(result["overall"]["n"], 720)
+        self.assertEqual(result["overall"]["pos_m"], [0, 0, 0])
+        self.assertEqual(result["differing_words"], [0]*8 + [10] + [0]*8 + [10])
+        self.assertEqual(result["xor_or"][8], "0e000000")
+        with self.assertRaisesRegex(ValueError, "no common"):
+            audit_stock.compare(left, batch(411888, [103]))
+
+    def test_clockless_slots_and_galileo_fit_screen(self):
+        from . import elpo_encode
+        gh = 411828
+        orbit = dict(sqrt_a=5289.0, e=0.17, i0=0.85, w=-2.8, m0=-0.36, om0=1.1,
+                     idot=0.0, omdot=-8e-9, toe_s=gh * 3600 % 604800)
+        good = [(gh * 3600 + t, *elpo.eval_kepler_ecef(orbit, t, "gal"), 0.0)
+                for t in range(0, 21601, 300)]
+        bad = list(good)
+        t, x, y, z, c = bad[31]
+        bad[31] = (t, x + 80.0, y, z, c)  # skipped by the fitter's decimation
+        inputs = {"E14": good, "E18": bad, "E02": [(*pt[:4], None) for pt in good]}
+        product, stats = elpo_encode.build_container_from_sp3(inputs, "gal", gh, propagate_72h=False)
+        self.assertEqual(elpo.slots("gal", product.header), (102, 114))
+        self.assertFalse(elpo.decode_kepler("gal", product.rows[0])["healthy"])
+        self.assertTrue(elpo.decode_kepler("gal", product.rows[1])["healthy"])
+        self.assertEqual(stats["healthy_segments"], 1)
+        self.assertEqual(stats["unhealthy_segments"], 23)
+        self.assertGreater(stats["excluded_fit_peak_m"]["118"], 75)
+        self.assertLess(stats["sp3_audit"]["pos_max_m"], 1)
+        with self.assertRaisesRegex(ValueError, "fit screen"):
+            elpo_encode.build_container_from_sp3({"E18": bad}, "gal", gh, propagate_72h=False)
+        explicit, _ = elpo_encode.build_container_from_sp3(
+            inputs, "gal", gh, svids=[118], propagate_72h=False)
+        self.assertEqual(elpo.slots("gal", explicit.header), (118,))
