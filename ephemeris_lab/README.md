@@ -92,3 +92,21 @@ printf 'Authorization: Bearer %s\n' "$(cat "$lab/READ")" |
 ```
 
 Cloudflare Worker 的版本和 GitHub 计算工作流分开部署。更改模型格式时先发布兼容的 Worker，验证测试与权限，再启用默认分支定时写入。正式星历路径在实验域名上始终返回 404。
+
+### 读取与容量
+
+v2 上传与存储保留原始浮点数和完整批次哈希。生成器把 `model` 放在 JSON 末尾，Worker 同步记录模型字节偏移和小型状态摘要。常规 `status` 只读 R2 元数据，`model` 和 `now` 通过 ETag 条件范围请求读取模型。若读取期间批次变化则重新获取索引并重试一次，仍冲突则返回 503。旧对象、非标准排列或过大的状态摘要仍可回退到整包读取。同历元仅允许逐字节相同的原件补建索引，冲突内容返回 409。
+
+应用限制 v1 为 2 MiB、v2 为 4 MiB，达到 80% 在 Actions 告警。WHU 网络故障或文件尚未提供时，计算器返回 75，工作流保留已更新的 v1，跳过 v2 并写入任务摘要。解析、拟合、超限和 R2 写入错误会让任务失败。不可将保留的旧 v2 当成最新的 v1 批次。
+
+### 手表反馈附件离线检查
+
+从同一条反馈的同一批次单独保存 `elpo_gps_gr.arh`、`elpo_bds.arh` 和 `elpo_gal.arh`，在本地运行以下命令。不要把附件提交到仓库或上传到实验桶。
+
+```sh
+python3 -m ephemeris_lab.elpo batch /path/to/feedback-batch
+# 可选，用同历元另一批样本和有时间交集的私有轨道数据做对照
+python3 -m ephemeris_lab.elpo batch /path/to/feedback-batch --compare /path/to/reference --orbits /path/to/bundle.json
+```
+
+缺文件、校验错误或历元不一致会拒绝整批。单个文件仍可分别用 gps、bds、gal 检查。手表导出的是当前磁盘内容，可能包含历史第三方数据。通过结构检查不证明是原厂文件，也不代表轨道和钟差有效。须独立核实来源和最近一次官方同步时间。

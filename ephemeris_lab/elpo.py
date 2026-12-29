@@ -124,17 +124,47 @@ def audit_coverage(product, orbits):
             "overlap_hours":last-first, "uncovered_hours":72-(last-first)}
 
 
+EXPORTS = {"gps":"elpo_gps_gr.arh", "bds":"elpo_bds.arh", "gal":"elpo_gal.arh"}
+
+
+def read_sample(path, kind):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"missing or invalid sample: {path.name}")
+    with path.open("rb") as sample:
+        return inspect(sample.read(SIZE*12*56+1), kind)
+
+
+def report(kind, path, reference=None, orbits=None):
+    if kind == "batch":
+        products = {key:read_sample(path/name,key) for key,name in EXPORTS.items()}
+        if len({obj.first_hour for obj in products.values()}) != 1:
+            raise ValueError("mixed ELPO start epochs")
+    else:
+        products = {kind:read_sample(path,kind)}
+    summaries = {}
+    for key, obj in products.items():
+        record = obj.summary()
+        if reference:
+            ref = reference/EXPORTS[key] if kind == "batch" else reference
+            record["comparison"] = compare(obj,read_sample(ref,key))
+        if orbits is not None:
+            record["coverage"] = audit_coverage(obj,orbits)
+        summaries[key] = record
+    if kind != "batch":
+        return summaries[kind]
+    return dict(first_hour=products["gps"].first_hour, provenance_verified=False,
+                payload_verified=False, samples=summaries)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("kind", choices=("gps","bds","gal"))
+    parser.add_argument("kind", choices=(*EXPORTS,"batch"))
     parser.add_argument("sample", type=Path)
     parser.add_argument("--compare", type=Path)
     parser.add_argument("--orbits", type=Path)
     args = parser.parse_args()
-    product = inspect(args.sample.read_bytes(), args.kind)
-    summary = product.summary()
-    if args.compare:
-        summary["comparison"] = compare(product,inspect(args.compare.read_bytes(),args.kind))
-    if args.orbits:
-        summary["coverage"] = audit_coverage(product,json.loads(args.orbits.read_bytes()))
-    print(json.dumps(summary))
+    try:
+        orbits = json.loads(args.orbits.read_bytes()) if args.orbits else None
+        print(json.dumps(report(args.kind,args.sample,args.compare,orbits)))
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))

@@ -13,15 +13,24 @@ function product(epoch = now) {
         states:{G02:Array(96).fill([26000000,0,0,0,1000,0,null])}};
 }
 const env = {LAB_READ:read, LAB_WRITE:write, LAB:{
-    async head(){return this.obj}, async get(){return this.obj},
+    reads:[],
+    async head(){return this.obj},
+    async get(k,opts) {
+        this.reads.push(opts);
+        if (this.misses > 0) { this.misses--; return {...this.obj,body:undefined}; }
+        if (!opts?.range) return this.obj;
+        assert.equal(opts.onlyIf.etagMatches,this.obj.etag);
+        const {offset,length} = opts.range;
+        return {...this.obj,body:this.obj.body.slice(offset,offset+length)};
+    },
     async put(k,body,opts) {
-        return this.obj = {k, ...opts, body, checksums:{sha256:opts.sha256}, httpEtag:'"test"'};
+        return this.obj = {k, ...opts, body, size:body.byteLength, etag:"test", checksums:{sha256:opts.sha256}, httpEtag:'"test"'};
     }
 }};
 function send(key, value, endpoint=url) {
     const headers = {Authorization:"Bearer "+key, "Content-Type":"application/json"};
     const body = JSON.stringify(value);
-    if (body) headers["Content-Length"] = String(body.length);
+    if (body) headers["Content-Length"] = String(Buffer.byteLength(body));
     return worker.fetch(new Request(endpoint, {headers, method:body ? "PUT" : "GET", body}),env);
 }
 test("deny public and cross-role access, refuse stale, malformed and conflicting products", async () => {
@@ -43,7 +52,7 @@ test("deny public and cross-role access, refuse stale, malformed and conflicting
 
 test("v2 is isolated from v1 and requires both BeiDou cycles", async () => {
     const url2 = url.replace("v1","v2");
-    const v2 = {...product(), schema:"o65m.orbits.lab.v2", bds_source:"WUM0MGXNRT",
+    const v2 = {...product(), note:"北斗", schema:"o65m.orbits.lab.v2", bds_source:"WUM0MGXNRT",
                 bds_transport:"anonymous-ftp", coverage:{G:1,R:1,E:1,C:1}};
     for (const id of ["R01","C01","E01"]) v2.states[id] = v2.states.G02;
     v2.previous_6h.C = v2.previous_6h.G;
@@ -76,12 +85,37 @@ test("v2 is isolated from v1 and requires both BeiDou cycles", async () => {
     const model = url2.replace("orbits","model");
     assert.equal((await send(write,v2,model)).status,404);
     assert.equal((await send("",undefined,status)).status,404);
+    const lab = env.LAB;
+    lab.reads.length = 0;
     assert.deepEqual((await (await send(read,undefined,status)).json()).fitted,v2.coverage);
+    assert.equal(lab.reads.length,0);
     assert.deepEqual(await (await send(read,undefined,model)).json(),v2.model);
     const state = await (await send(read,undefined,url2.replace("orbits","now"))).json();
     assert.deepEqual(state.states.G02,[0,0,0,0]);
     assert.equal(state.watch_compatible,false);
     assert.equal(env.LAB.obj.k,"lab/v2/latest.json");
+    assert.equal(lab.reads.length,2);
+    for (const req of lab.reads)
+        assert.equal(req.range.length, Buffer.byteLength(JSON.stringify(v2.model)));
+    lab.misses = 1;
+    assert.deepEqual(await (await send(read,undefined,model)).json(),v2.model);
+    lab.misses = 2;
+    assert.equal((await send(read,undefined,model)).status,503);
+    // Existing unindexed object: full read until byte-identical reindex.
+    delete lab.obj.customMetadata.offset;
+    delete lab.obj.customMetadata.stats;
+    assert.deepEqual(await (await send(read,undefined,model)).json(),v2.model);
+    assert.equal(lab.reads.at(-1).range,undefined);
+    assert.equal((await send(write,v2,url2)).status,204);
+    assert.ok(lab.obj.customMetadata.offset);
+    assert.equal((await send(write,{...v2,note:"different"},url2)).status,409);
+    assert.deepEqual(await (await send(read,undefined,url2)).json(),v2);
+    lab.obj = undefined;
+    const large = {...v2,note:"a".repeat(2*1024*1024)};
+    assert.equal((await send(write,large,url2)).status,201);
+    assert.equal((await send(write,large,url)).status,413);
+    assert.equal((await send(write,{...v2,note:"a".repeat(4*1024*1024)},url2)).status,413);
+    assert.deepEqual(await (await send(read,undefined,model)).json(),v2.model);
     v2.sources[3] = v2.sources[2];
     assert.equal((await send(write,v2,url2)).status,422);
 });

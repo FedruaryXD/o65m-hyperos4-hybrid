@@ -1,6 +1,7 @@
 // Private research API. Deliberately no firmware endpoints, CDN cache or CORS.
 
-const maxSize = 2 * 1024 * 1024;
+// Application memory guard, independent of R2's object limit.
+const maxSize = version => (version === "v2" ? 4 : 2) * 1024 * 1024;
 const headers = {"Cache-Control": "private, no-store", "Content-Type": "application/json",
                  "X-Content-Type-Options": "nosniff"};
 const reply = status => new Response(null, {status, headers});
@@ -107,6 +108,77 @@ function currentState(m, gps) {
         frame:"ECEF", states, rejected:m.rejected}, {headers});
 }
 
+function summary(batch) {
+    return {coverage:batch.coverage, fitted:batch.model.coverage,
+            rejected:batch.model.rejected, previous_6h:batch.previous_6h};
+}
+
+// The pipeline writes compact JSON with model last. Validate both halves as
+// standalone JSON and keep the original bytes (including float spelling).
+// Unindexed objects and other valid serializations retain the full-read path.
+function decode(body, version) {
+    const text = new TextDecoder("utf-8", {fatal:true}).decode(body);
+    const marker = ',"model":';
+    const split = version === "v2" ? text.lastIndexOf(marker) : -1;
+    if (split > 0 && text.endsWith("}}")) {
+        const tail = text.slice(split + marker.length, -1);
+        try {
+            const data = JSON.parse(text.slice(0,split) + "}");
+            data.model = JSON.parse(tail);
+            const length = new TextEncoder().encode(tail).byteLength;
+            return {data, offset:String(body.byteLength - length - 1)};
+        } catch {
+            // A nested model key need not mark a top-level boundary.
+        }
+    }
+    return {data:JSON.parse(text)};
+}
+
+function metadata(data, offset) {
+    const meta = {epoch:String(data.start_gps_s)};
+    if (offset) {
+        meta.offset = offset;
+        const stats = JSON.stringify(summary(data));
+        // Keep substantial room for other metadata and HTTP header encoding.
+        if (stats.length <= 4096 && /^[ -~]+$/.test(stats)) meta.stats = stats;
+    }
+    return meta;
+}
+
+function statusResponse(stats, obj, epoch, gps) {
+    return Response.json({experimental:true, watch_compatible:false,
+        start_gps_s:epoch, model_end_gps_s:epoch+86100, age_s:gps-epoch,
+        ...stats, etag:obj.httpEtag}, {headers});
+}
+
+async function view(bucket, key, status, state) {
+    // A publisher can replace latest.json between HEAD and GET. Pin the
+    // ranged read to the observed ETag and retry once on a concurrent swap.
+    for (let attempt=0; attempt<2; attempt++) {
+        const head = await bucket.head(key);
+        if (!head) return reply(404);
+        const meta = head.customMetadata, epoch = Number(meta.epoch);
+        if (!validTime(epoch) || nowGPS() > epoch + 86100) return reply(410);
+        if (status && meta.stats)
+            return statusResponse(JSON.parse(meta.stats), head, epoch, nowGPS());
+        const offset = Number(meta.offset);
+        const ranged = !status && Number.isSafeInteger(offset) && offset > 0 && offset < head.size-1;
+        const opts = {onlyIf:{etagMatches:head.etag}};
+        if (ranged) opts.range = {offset, length:head.size-offset-1};
+        const obj = await bucket.get(key, opts);
+        if (!obj?.body) continue;
+        const gps = nowGPS();
+        if (gps > epoch+86100) return reply(410);
+        if (ranged && !state) return new Response(obj.body, {headers});
+        const data = await new Response(obj.body).json();
+        const model = ranged ? data : data.model;
+        if (!model || model.start_gps_s !== epoch) return reply(503);
+        if (status) return statusResponse(summary(data), obj, epoch, gps);
+        return state ? currentState(model, gps) : Response.json(model, {headers});
+    }
+    return reply(503);
+}
+
 async function authorized(request, secret) {
     if (!secret || secret.length < 32) return false;
     const auth = request.headers.get("Authorization");
@@ -135,35 +207,23 @@ export default {
             !await authorized(request, write ? env.LAB_WRITE : env.LAB_READ)) return reply(404);
 
         if (!write) {
+            if (model || status || state) return view(env.LAB, key, status, state);
             const obj = await env.LAB.get(key);
             if (!obj) return reply(404);
             const epoch = Number(obj.customMetadata.epoch);
             if (!validTime(epoch)) return reply(410);
-            if (model || status || state) {
-                const batch = await new Response(obj.body).json();
-                if (!batch.model || batch.start_gps_s !== epoch) return reply(503);
-                if (nowGPS() > epoch + batch.model.last_sample_s) return reply(410);
-                if (state) return currentState(batch.model, nowGPS());
-                return Response.json(model ? batch.model : {
-                    experimental:true, watch_compatible:false,
-                    start_gps_s:epoch, model_end_gps_s:epoch+batch.model.last_sample_s,
-                    age_s:nowGPS()-epoch, coverage:batch.coverage,
-                    fitted:batch.model.coverage, rejected:batch.model.rejected,
-                    previous_6h:batch.previous_6h, etag:obj.httpEtag,
-                },{headers});
-            }
             return new Response(obj.body, {headers: {...headers, ETag: obj.httpEtag}});
         }
 
         const size = Number(request.headers.get("Content-Length"));
-        if (!Number.isInteger(size) || size <= 0 || size > maxSize ||
+        if (!Number.isInteger(size) || size <= 0 || size > maxSize(version) ||
             request.headers.get("Content-Type") !== "application/json" ||
             request.headers.has("Content-Encoding")) return reply(413);
         const body = await request.arrayBuffer();
         if (body.byteLength !== size) return reply(400);
-        let data;
+        let data, offset;
         try {
-            data = JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(body));
+            ({data,offset} = decode(body,version));
             if (!acceptable(data, version)) return reply(422);
         } catch {
             return reply(400);
@@ -171,18 +231,21 @@ export default {
         const epoch = data.start_gps_s;
         const old = await env.LAB.head(key);
         if (old && Number(old.customMetadata.epoch) > epoch) return reply(409);
-        if (old && Number(old.customMetadata.epoch) === epoch) {
-            const hash = await crypto.subtle.digest("SHA-256", body);
+        const sha256 = await crypto.subtle.digest("SHA-256", body);
+        const meta = metadata(data, offset);
+        const sameEpoch = old && Number(old.customMetadata.epoch) === epoch;
+        if (sameEpoch) {
             const previous = old.checksums.sha256;
-            return reply(previous && new Uint8Array(previous).every((b,i) => b === new Uint8Array(hash)[i])
-                         ? 204 : 409);
+            const hash = new Uint8Array(sha256);
+            if (!previous || !new Uint8Array(previous).every((b,i) => b === hash[i])) return reply(409);
+            // Allow a byte-identical replay to add the index to a legacy object.
+            if (!offset || old.customMetadata.offset) return reply(204);
         }
         // One bounded object. Readers see the previous complete batch until the CAS succeeds.
         const saved = await env.LAB.put(key, body, {
             onlyIf: old ? {etagMatches: old.etag} : {etagDoesNotMatch: "*"},
-            customMetadata: {epoch: String(epoch)},
-            sha256: await crypto.subtle.digest("SHA-256", body),
+            customMetadata: meta, sha256,
         });
-        return reply(saved ? 201 : 409);
+        return reply(saved ? (sameEpoch ? 204 : 201) : 409);
     }
 };

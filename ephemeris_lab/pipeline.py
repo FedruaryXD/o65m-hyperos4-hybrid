@@ -119,6 +119,7 @@ def build_model(orbits, folder):
 
 def bundle(folder, first):
     orbits = beidou.extend(first, cached(folder, "whu", beidou.fetch_whu))
+    # Keep model last for exact-byte R2 range reads.
     orbits["model"] = build_model(orbits, folder)
     return orbits
 
@@ -136,8 +137,11 @@ def main():
         print("model",result["model"]["coverage"],"excluded",result["model"]["rejected"])
         print("previous_6h",result["previous_6h"])
     payload = json.dumps(result,allow_nan=False,separators=(",",":")).encode()
-    if len(payload) > 2*1024*1024:
-        raise ValueError("R2 API payload too large")
+    limit = (4 if args.stage == "bundle" else 2)*1024*1024
+    if len(payload) > limit:
+        raise ValueError(f"lab payload {len(payload)} exceeds {limit} bytes")
+    if len(payload)*5 >= limit*4:
+        print(f"::warning::Lab payload uses {len(payload)}/{limit} bytes")
     print(args.stage,result["start_gps_s"],result["coverage"],len(payload),
           hashlib.sha256(payload).hexdigest())
     path = folder/(args.stage+".json")
@@ -147,4 +151,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except beidou.SourceUnavailable as exc:
+        print(f"::warning::{exc}. Keeping previous v2 snapshot.")
+        raise SystemExit(75) from exc

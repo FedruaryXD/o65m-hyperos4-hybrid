@@ -97,6 +97,22 @@ class ELPO(unittest.TestCase):
         with self.assertRaises(ValueError):
             elpo.audit_coverage(obj,data)
 
+    def test_feedback_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            for kind, name in elpo.EXPORTS.items():
+                (path/name).write_bytes(fixture(kind))
+            result = elpo.report("batch",path,path)
+            self.assertFalse(result["provenance_verified"])
+            self.assertEqual(set(result["samples"]),set(elpo.EXPORTS))
+            gal = path/elpo.EXPORTS["gal"]
+            gal.write_bytes(fixture("gal",411828))
+            with self.assertRaisesRegex(ValueError, "mixed"):
+                elpo.report("batch",path)
+            gal.unlink()
+            with self.assertRaisesRegex(ValueError, "missing"):
+                elpo.report("batch",path)
+
     def test_bds_bitmap_upper_bound(self):
         # Max valid BDS SVID in 8-bit W[0] high byte is 254 (bit 53 -> C54; 0xFF is header marker).
         header = (elpo.HEADER["bds"], 1, 0, 0, (1 << 21)) + (0,) * 12  # C01 + C54
