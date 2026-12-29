@@ -110,7 +110,9 @@ def build_model(orbits, folder):
     coverage = {sys:sum(k.startswith(sys) for k in curves) for sys in compute.SYSTEMS}
     if not all(coverage.values()):
         raise ValueError("no usable model for at least one constellation")
-    kept_history = {sv: history[sv] for sv in sorted(orbits["states"]) if sv in history}
+    # quality_history already iterates deterministically. Preserve the original
+    # order so an unchanged same-epoch retry has the same R2 payload digest.
+    kept_history = {sv: score for sv, score in history.items() if sv in orbits["states"]}
     return dict(schema="o65m.fit.lab.v2", experimental=True, watch_compatible=False,
                 start_gps_s=orbits["start_gps_s"], interval_s=21600, segments=4,
                 last_sample_s=86100, mode="prediction", source_hashes=hashes,
