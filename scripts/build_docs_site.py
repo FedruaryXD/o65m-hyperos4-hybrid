@@ -1632,7 +1632,7 @@ def render_releases_page(github_repo: str, ver: str) -> str:
         (
             "极客满血版（HyperOS 4 杂交 · 深度续航治理 + Tileview 优化 + 调试桥）",
             "3.110.078_o65m_os4_private.zip",
-            "在主力版全部低功耗优化基础上叠加 Tileview 零透明混合、激进遥测裁剪、按需唤醒调试桥钩子与骑行心率广播（已恢复原厂 16ms 触控保续航；亮屏升频改由商店独立模块 cpu_freq v2.0.0 按需开启）。",
+            "在主力版全部低功耗优化基础上叠加 Tileview 零透明混合、激进遥测裁剪、按需唤醒调试桥钩子与骑行心率广播（已恢复原厂 16ms 触控保续航；亮屏升频改由商店独立模块 cpu_freq v2.0.1 按需开启）。",
         ),
     ]
     full_cards = []
@@ -1835,7 +1835,7 @@ def build_site(repo_root: Path, out_dir: Path, github_repo: str, version: str | 
           <p>零底层术语，按步骤选对稳定固件、装好模块商店，并了解安全模式自救方案。</p>
           <ul>
             <li>30 秒选固件（公开主力版 <code>os4</code> vs 极客满血版 <code>os4_private</code>）</li>
-            <li>Canopus Store v1.3.0（表端增量 OTA、插件管理与激活诊断）与 <code>o65m_core v1.5.0</code>（60 帧控制中心/超级岛）</li>
+            <li>Canopus Store v1.3.3（表端增量 OTA、插件管理与激活诊断）与 <code>o65m_core v1.5.32</code>（60 帧控制中心/超级岛/蜂窝视图/自托管星历）</li>
             <li>录音机高速导出（手机 Termux 零依赖直收）</li>
             <li>防变砖安全模式与单组件紧急开关</li>
           </ul>

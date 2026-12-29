@@ -2,7 +2,7 @@
 
 > **Scope**: REDMI Watch 5 eSIM (`miwear.watch.o65m`, FW `3.110.078`) **only**. Do not flash on Bluetooth-only or other models.
 >
-> **Target builds**: `3.110.078_o65m_os4.zip` (public daily driver) and `3.110.078_o65m_os4_private.zip` (debug/power-user build).
+> **Target builds (`v2.8.0` baseline)**: `3.110.078_o65m_os4.zip` (public daily driver) and `3.110.078_o65m_os4_private.zip` (debug/power-user build).
 
 ---
 
@@ -11,6 +11,7 @@
 1. **Choose the right package**:
    - First-time install from stock `3.110.078`, cross-variant switch, or recovery: use the **full `.zip`**.
    - Same-variant upgrade with verified code + resource baseline: use `*_code_slim.zip`.
+   - Module-only updates (e.g., `o65m_core v1.5.32`, `sleep_h4 v2.2.3`, `music_player v1.3.5`) do **not** require reflashing firmware—update directly via Canopus Store and reboot.
 2. **Staggered boot & `boot_init`**:
    - Cold-boot the watch. Stock UI appears immediately; Canopus services start staggered (~30–45 s after boot).
    - Verify `/data/app/system/uninstall_app.db` is auto-sanitized by `cpc_boot_init` so the Canopus Store / Manager icons remain visible after reboot.
@@ -22,11 +23,12 @@
 
 ---
 
-## 2. Canopus Store (`v1.2.6`) & On-Watch eSIM OTA Verification
+## 2. Canopus Store (`v1.3.3`) & On-Watch eSIM OTA Verification
 
-1. **Open Canopus Store** (`com.canopus.store.release.*.rpk` `v1.2.6`) and verify:
+1. **Open Canopus Store** (`com.canopus.store.release.*.rpk` `v1.3.3`) and verify:
    - Manifest loads via CN reverse proxy primary (`https://store-cf.luomu-theend.xyz/manifest.json`) with seamless fallback to Cloudflare Pages / GitHub Releases.
    - Installed modules sync (`probed` status) without UI stalls or excessive memory pressure.
+   - Quarantined packages (such as `vib_player v1.2.0`, Feedback #35) are stripped from the live catalog and rejected with `-35` by the updated bridge if staged manually.
 2. **On-Watch eSIM Incremental Firmware OTA**:
    - Open the OTA check card in Store and verify `/ota/manifest.json` resolves the matching variant (`os4` / `os4_private`).
    - Verify battery gate blocks OTA staging when battery `< 30%`.
@@ -45,21 +47,24 @@
 
 ---
 
-## 3. Core Modules Verification
+## 3. Core Modules Verification (`v2.8.0`)
 
 | Module | Version | Key Checks |
 | :--- | :--- | :--- |
-| **`o65m_core`** | `v1.5.0` | HyperOS 4 60 FPS Control Center animation pipeline & pre-rendered watchface blur, 26 Liquid Glass v2.1 tiles (`battery_around.bin` rim fix), Q12 frosted glass, Dynamic Pill rounded-corner clipping (no black ghost pill), NotifyBridge, firmware version label, and 6 h MASS GC. |
+| **`o65m_core`** | `v1.5.32` | HyperOS 4 60 FPS Control Center animation & Liquid Glass v2.1 tiles (`battery_around.bin` rim fix), **interactive brightness Super Island (`#23`)** with 31–255 slider & auto-brightness toggle, **Honeycomb launcher view** with native LVGL scale & rotary crown zoom, **self-hosted eSIM/BtNet 72h ELPO auto-update** (`/api/ephemeris/{gps,bds,gal}` with full XOR/segment/non-downgrade validation & atomic replace), idle power reduction & Liquid Glass backdrop protection, NotifyBridge, and 6 h MASS GC. |
 | **`astrolink`** | `v0.1.5` | Rust module (`resident-after-activation`, ABI 2). Confirm activation succeeds BOTH while Canopus Store QuickApp is open (no `-1104`) and during early boot before QuickApp framework starts (no `-1101`); confirm BLE peer discovery and bidirectional LE CoC messaging work without eSIM drops. |
-| **`vib_player`** | `v1.2.0` | Quarantined for Feedback #35. Do not install or enable this package. Test its rejection with host mocks only. |
-| **`audio_probe`** | `v1.0.0` | Direct `mediad` (`Music` / `InMedia1`) speaker probe. Verify 440 Hz 2 s WAV test tone plays cleanly, hard-float volume slider adjusts gain without distortion, pause/resume works, and exit fades out cleanly. |
-| **`video_player`** | `v2.1.9` | Hantro x170 H.264/AAC hardware playback & File IPC (`iptv_quickapp`), `probesize` network stream stability, clean `flush eos` teardown, and 600 ms replay cooldown. |
+| **`vib_player`** | `v1.2.0` | Quarantined for Feedback #35 (`e_entry = 0`). Do not install or enable this package. Test its rejection (`-35`) with host mocks only. |
+| **`audio_probe`** | `v1.0.3` | Direct `mediad` (`Music` / `InMedia1`) speaker probe with hardened lifecycle/bounds. Verify 440 Hz 2 s WAV test tone plays cleanly, hard-float volume slider adjusts gain without distortion, pause/resume works, and exit fades out cleanly. |
+| **`video_player`** | `v2.3.1` | Hantro x170 H.264/AAC hardware playback & File IPC (`iptv_quickapp v1.0.1`), `probesize` network stream stability, clean `flush eos` teardown, 600 ms replay cooldown, and hardened lifecycle/power hygiene. |
+| **`music_player`** | `v1.3.5` | Native speaker music player. Zero idle timers when stopped; sleep timer persists across track changes and clears on manual stop; hardened lifecycle/bounds. |
+| **`rec_export`** | `v1.7.9` | High-speed `bt-net` HTTP recording upload with breakpoint resume, failed-only retry, diagnostic log export, and user-initiated ELPO feedback sample aliases (never auto-exported on normal uploads). |
 | **`pressure_h4`** | `v1.1.0` | Launches cleanly; reads stock stress history & daily distribution; renders all 4 visual tiers (relax / mild / moderate / severe) + no-data fallback. Zero idle drain when closed. |
-| **`breath_h4`** | `v1.1.0` | Launches cleanly; supports 4-4, 4-7-8, and 5-5 cadences across 1/2/3/5 min; smooth visual animation; Canopus ABI 2 haptic pacing fires on phase transitions (when enabled). |
-| **`sleep_h4`** | `v2.1.0` | Displays stock sleep stages & efficiency, **7-day sleep trend history**, nocturnal HRV window slicing, and 60 s manual HRV trigger. Verify V6 JSONL snapshot is written to `/data/canopus/m.sleep_h4/sleep_hrv_v6_snapshot.jsonl`. |
-| **`cpu_freq`** | `v2.0.0` | Optional `200 / 250 / 333 / 500 MHz` wake `cpufreq_qos`; releases frequency lock on screen off with zero eSIM regressions. |
-| **`scrollbar`** | `v7.0.2` | Native LVGL scrollbar toggle; verify clean disable/unload without dangling timers. |
-| **`ui_boost.wasm`** | CI-tested | Host tests verify 24-byte NuttX `pollfd` layout and blocking wait on `/dev/uorb/screen_status0` (zero wakeups while screen off). |
+| **`breath_h4`** | `v1.1.1` | Launches cleanly; supports 4-4, 4-7-8, and 5-5 cadences across 1/2/3/5 min; smooth visual animation; Canopus ABI 2 haptic pacing fires on phase transitions; hardened lifecycle/bounds. |
+| **`sleep_h4`** | `v2.2.3` | Displays stock sleep stages & efficiency, **7-day sleep trend history**, minute-weighted daily HR/SpO2 (primary sleep preferred over naps), nocturnal HRV window slicing, and 60 s manual HRV trigger. Verify V6 JSONL snapshot is written to `/data/canopus/m.sleep_h4/sleep_hrv_v6_snapshot.jsonl`. |
+| **`cpu_freq`** | `v2.0.1` | Optional `200 / 250 / 333 / 500 MHz` wake `cpufreq_qos`; releases frequency lock on screen off with zero eSIM regressions; hardened lifecycle/bounds. |
+| **`scrollbar`** | `v7.0.3` | Native LVGL scrollbar toggle; verify clean disable/unload without dangling timers. |
+| **`hrv_quickapp`** | `v2.0.14` | QuickApp UI for firmware-bundled `hrv_daemon.wasm`; verifies Liquid Glass backdrop, 60 s hosted countdown pill, and hardened page lifecycle. |
+| **`debug_quickapp`** | `v1.3.4` | On-demand `bt-net` reverse TCP shell controller (`wake`/`sleep`, 10 min lease island) with hardened lifecycle. |
 
 ---
 
@@ -80,7 +85,7 @@ Run locally from the repository root (`python3` stdlib unless noted):
   python3 scripts/rfcomm_console.py --serial /dev/cu.watch probe
   python3 scripts/rfcomm_console.py --bt-addr AA:BB:CC:DD:EE:FF --channel 5 probe
   ```
-- **`scripts/pack_mass_module.py`** — Host-side MASS bundle packager & validator *(note: named `pack_mass_module.py` in this repo)*:
+- **`scripts/pack_mass_module.py`** — Host-side MASS bundle packager & validator:
   ```bash
   python3 scripts/pack_mass_module.py --help
   ```
@@ -92,9 +97,11 @@ Run locally from the repository root (`python3` stdlib unless noted):
   ```bash
   python3 scripts/port_q65_assets.py --help
   ```
-- **Pre-release host check**:
+- **Host unit & preflight checks**:
   ```bash
   python3 scripts/preflight_o65m.py
+  python3 -m unittest scripts.test_build_docs_site -v
+  python3 -m unittest discover -s ephemeris_lab -p 'test_*.py' -v
   ```
 
 ---
@@ -104,13 +111,16 @@ Run locally from the repository root (`python3` stdlib unless noted):
 - [ ] **Boot**: Watch boots cleanly; Canopus Store icon survives reboot (`uninstall_app.db` guard).
 - [ ] **Deep sleep**: Screen-off >= 5 min followed by wake & module launch succeeds (MPU Region 1 `XN=0`/`PXN=0` persists).
 - [ ] **Safe mode**: Abnormal reboot fuse verified (does not brick; skips modules on 3rd boot).
-- [ ] **Store v1.2.6 & eSIM OTA**: CN proxy loads manifest; `< 30%` battery gate blocks OTA; `>= 30%` stages with chunked SHA-256 & atomic rename.
+- [ ] **Store `v1.3.3` & eSIM OTA**: CN proxy loads manifest; `< 30%` battery gate blocks OTA; `>= 30%` stages with chunked SHA-256 & atomic rename; `vib_player` is absent from catalog.
 - [ ] **Store `disable`/`remove`/`mass_install`/`-28`**: Self-management, USTAR bundle install, and crash quarantine recovery all pass.
-- [ ] **Control Center & `o65m_core` v1.5.0**: 26 Liquid Glass v2.1 tiles (`battery_around.bin` rim clean), 60 FPS CC pull-down animation & pre-rendered watchface blur smooth, stock OS 3 widgets intact, zero black ghost pill on Super Island.
-- [ ] **`astrolink` v0.1.5**: Activates cleanly both with Store open (no `-1104`) and on early boot (no `-1101`); BLE discovery/LE CoC messaging stable.
-- [ ] **`audio_probe` v1.0.0**: Speaker output, volume control, pause/resume, and clean fade-out verified.
-- [ ] **`pressure_h4` v1.1.0 / `breath_h4` v1.1.0 / `sleep_h4` v2.1.0**: All H4 health modules render cleanly; `sleep_hrv_v6_snapshot.jsonl` verified.
-- [ ] **Companion tools**: All tools execute without import/runtime errors (`preflight_o65m.py` exits `0`).
+- [ ] **Control Center & `o65m_core v1.5.32`**: 26 Liquid Glass v2.1 tiles (`battery_around.bin` rim clean), 60 FPS CC pull-down animation & pre-rendered watchface blur smooth, stock OS 3 widgets intact, zero black ghost pill on Super Island.
+- [ ] **Interactive Brightness Super Island (`#23`)**: Triggering brightness opens the Super Island slider; dragging maps 31–255 smoothly without flicker, auto-brightness toggle persists and reads back accurately, and timeout/dismiss cleans up cleanly.
+- [ ] **Honeycomb Launcher (`v1.5.32`)**: Enabling Honeycomb renders scaled app icons smoothly; rotary crown zooms cleanly; dragging, launching apps, and toggling Honeycomb off restore stock layout and tap targets.
+- [ ] **Self-Hosted eSIM/BtNet 72h ELPO (`v1.5.31+`)**: Manual or automatic check downloads `/api/ephemeris/{gps,bds,gal}`, passes full XOR/segment/non-downgrade validation, atomically updates `/data/user/gps/elpo_*.arh`, and achieves fast outdoor GNSS cold-start fix (TTFF).
+- [ ] **`astrolink v0.1.5`**: Activates cleanly both with Store open (no `-1104`) and on early boot (no `-1101`); BLE discovery/LE CoC messaging stable.
+- [ ] **`audio_probe v1.0.3` / `music_player v1.3.5` / `video_player v2.3.1`**: Speaker output, volume control, sleep timer, and H.264 playback teardown all pass cleanly.
+- [ ] **`pressure_h4 v1.1.0` / `breath_h4 v1.1.1` / `sleep_h4 v2.2.3`**: All H4 health modules render cleanly; `sleep_hrv_v6_snapshot.jsonl` verified.
+- [ ] **Companion tools**: All host tests and `preflight_o65m.py` exit `0`.
 - [ ] **Connectivity**: eSIM cellular, Bluetooth, and GPS/GNSS remain stable during normal wear.
 
 ---
@@ -150,22 +160,23 @@ When filing an issue at [`https://canopus-store-o65m.pages.dev/feedback/`](https
 
 ---
 
-## 8. Control Center Liquid Glass v2.1 & Stock OS 3 Widgets Verification (`o65m_core v1.5.0`)
+## 8. Control Center Liquid Glass v2.1 & Stock OS 3 Widgets Verification (`o65m_core v1.5.32`)
 
 > **Default release status**: Production `os4` / `os4_private` builds keep **stock OS 3 widgets** for layout stability and apply **HyperOS 4 Liquid Glass v2.1** to all 26 Control Center tiles (including the `battery_around.bin` rim fix). Opt-in Phase 1 OS 4 `.res` widget porting remains available via `scripts/port_os4_widgets.py` (`--port-os4-widgets [--os4-widgets-groups <all|health|weather|media|sports|time>]`).
 
-1. **Control Center 60 FPS Pipeline & Liquid Glass v2.1 (`o65m_core v1.5.0`)**:
+1. **Control Center 60 FPS Pipeline & Liquid Glass v2.1 (`o65m_core v1.5.32`)**:
    - Pull down Control Center from the watchface: verify smooth 60 FPS entrance/exit animation, crisp crystal rim on all 26 tiles, clean `battery_around.bin` ring border, and pre-rendered watchface blur backdrop without frame drops or flicker.
+   - Verify Flashlight white screen, half-pulled Notification Center, Clear All button, and expanded grouped notifications do not trigger corrupted blur backdrops.
 2. **Stock OS 3 Widgets & Super Island Glass**:
-   - Swipe through negative-one-screen widgets (Activity, HR, Weather, Sleep, Media): confirm clean stock OS 3 rendering with zero `112×128` blue block artifacts (`v1.4.13+` disables the `112×128` widget `S:` intercept).
-   - Switch tracks or expand/collapse the Media Super Island: confirm rounded-corner frosted glass clips cleanly with zero residual black pill ghosting.
+   - Swipe through negative-one-screen widgets (Activity, HR, Weather, Sleep, Media): confirm clean stock OS 3 rendering with zero `112×128` blue block artifacts.
+   - Switch tracks, adjust brightness (`#23`), or expand/collapse the Media Super Island: confirm rounded-corner frosted glass clips cleanly with zero residual black pill ghosting.
 3. **Optional Phase 1 OS 4 `.res` Widget Build Checks** (only when built with `--port-os4-widgets`):
    - Verify all 5 groups (`health`, `weather`, `media`, `sports`, `time`), RTL mirroring (Arabic/Hebrew), and light/dark OLED contrast.
 
-## Module regression checks on a watch (pending)
+## 9. On-Watch Hardware Regression Checks (`v2.8.0`)
 
-- Open Core 1.5.23, enter 诊断与演示, go back, then refresh HRV. Repeat with honeycomb enabled and disabled.
-- Drag the launcher, switch apps, reopen it and disable honeycomb. Check icon positions and taps, including after scrolling.
-- Cancel an ephemeris update and tap again before it finishes stopping. Confirm a single download task and check the remaining validity after a failed update.
-- With Music 1.3.4 set a sleep timer, change tracks and stop manually. Start another song after the original deadline. Check that it keeps playing.
-- With Sleep 2.2.2 compare heart rate and oxygen for a day with multiple sleep segments on the summary and history screens.
+- **Core `v1.5.32` UI & Brightness Super Island (`#23`)**: Enter 诊断与演示, go back, refresh HRV (with Honeycomb both on and off). Trigger brightness Super Island, drag slider across 31–255, toggle auto-brightness, and confirm readback matches system settings.
+- **Honeycomb Launcher (`v1.5.32`)**: Enable Honeycomb, rotate crown to test zoom levels, drag launcher, launch apps, reopen launcher, and disable Honeycomb. Verify icon positions and tap targets (including after scrolling).
+- **Self-Hosted eSIM/BtNet 72h ELPO (`v1.5.31+`)**: Trigger ephemeris update over eSIM / BtNet; cancel mid-download and retry to verify single-task guard and rollback safety; then take watch outdoors for cold-start GNSS fix (TTFF) verification.
+- **Music `v1.3.5`**: Set a sleep timer, change tracks, stop manually, and start another song after the original deadline to verify it keeps playing.
+- **Sleep `v2.2.3`**: Compare heart rate and SpO2 for a day with multiple sleep segments on both summary and history screens.
