@@ -246,6 +246,14 @@ a:hover { text-decoration: underline; }
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
   padding: 18px 20px; margin-bottom: 12px; display: flex; gap: 16px; align-items: flex-start;
 }
+.fb-group { margin-bottom: 12px; }
+.fb-group summary {
+  cursor: pointer; padding: 12px 16px; border-radius: 12px; background: var(--surface);
+  border: 1px solid var(--border); font-size: 14px; overflow-wrap: anywhere;
+}
+.fb-group summary .pill { display: inline-block; color: var(--accent); background: var(--accent-soft); }
+.fb-group[open] summary { margin-bottom: 8px; }
+.fb-group[open] .fb-collapsed, .fb-group:not([open]) .fb-expanded { display: none; }
 .vote-btn {
   cursor: pointer; min-width: 58px; padding: 8px 10px; border-radius: 10px;
   border: 1px solid var(--border); background: var(--surface-alt); color: var(--text);
@@ -354,8 +362,7 @@ SITE_JS = """\
 })();
 """
 
-WORKER_JS = """\
-const SCHEMA_SQL = `
+WORKER_JS = r"""const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS feedback_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   kind TEXT NOT NULL CHECK (kind IN ('bug', 'feature', 'question')),
@@ -411,13 +418,12 @@ function jsonResp(data, status = 200) {
   });
 }
 
-async function sha256Hex(text) {
-  const buf = new TextEncoder().encode(text);
+async function sha256Hex(data) {
+  const buf = typeof data === "string" ? new TextEncoder().encode(data) : data;
   const digest = await crypto.subtle.digest("SHA-256", buf);
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, "0"))
-    .join("")
-    .slice(0, 24);
+    .join("");
 }
 
 function sanitizeFilename(raw) {
@@ -484,6 +490,64 @@ async function ensureSchema(db) {
   for (const sql of SCHEMA_INDEX_SQLS) {
     await db.prepare(sql).run();
   }
+}
+
+const INSERT_ATTACHMENT = `INSERT INTO feedback_attachments
+  (id, feedback_id, batch_id, r2_key, filename, category, content_type, size_bytes, source, client_hash)`;
+
+// Explicit feedback_id uploads can also attach watch files to a manual form.
+// Require the auto-generated batch marker as well as a matching watch file.
+const HAS_WATCH_BATCH = `EXISTS (
+  SELECT 1 FROM feedback_attachments a WHERE a.feedback_id = f.id
+    AND a.source = 'watch' AND a.client_hash = f.client_hash AND a.batch_id <> ''
+    AND instr(f.body, '批次号：' || a.batch_id || '｜') > 0
+)`;
+
+async function saveWatchUpload(db, file) {
+  const { id, batchId, r2Key, filename, category, contentType, size, clientHash,
+          firmware, coreVersion, nickname, digest } = file;
+  const baseFw = firmware || "o65m 3.110.078";
+  const fwText = coreVersion ? `${baseFw} / core ${coreVersion}`.slice(0, 64) : baseFw;
+  const verLine = `系统版本：${baseFw}` + (coreVersion ? `｜o65m_core：${coreVersion}` : "");
+  const isSample = category === "ephemeris";
+  const prefix = isSample ? "[星历样本]" : "[手表日志]";
+  const title = `${prefix} 批次 ${batchId}`;
+  const body = isSample
+    ? `通过手表 BleNet 上传的本机 ELPO 星历样本，来源待核实（批次号：${batchId}｜${verLine}）。点击下方附件可直接下载用于同历元比对研究。`
+    : `通过手表 BleNet 一键上传的诊断日志（批次号：${batchId}｜${verLine}）。点击下方附件可直接下载排查；如需补充问题描述，可在上方表单填入批次号关联。`;
+
+  // A batch ID can recur on another watch. Require an actual watch attachment
+  // and pin the cutoff once for every statement in this D1 transaction.
+  const cutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString().slice(0, 19) + "Z";
+  const match = `SELECT f.id FROM feedback_items f
+    WHERE f.client_hash = ? AND f.client_hash <> '' AND f.created_at >= ?
+      AND f.kind = 'bug' AND f.status = 'open' AND f.firmware = ? AND f.title LIKE ?
+      AND ${HAS_WATCH_BATCH}
+    ORDER BY f.created_at DESC, f.id DESC LIMIT 1`;
+  const keys = [clientHash, cutoff, fwText, prefix + "%"];
+  // If no card matched, the conditional insert just created the newest row.
+  // D1 batch serializes these statements, including concurrent first uploads.
+  const target = `COALESCE((${match}), (SELECT MAX(id) FROM feedback_items))`;
+  const duplicate = `SELECT id, feedback_id, category, content_type FROM feedback_attachments
+    WHERE feedback_id = ${target} AND source = 'watch' AND client_hash = ?
+      AND filename = ? AND size_bytes = ? AND instr(r2_key, ?) > 0`;
+  const fileKeys = [...keys, clientHash, filename, size, `/${digest}/`];
+  const marker = `批次号：${batchId}｜`;
+  const note = `\n合并批次：${batchId}。`;
+  const results = await db.batch([
+    db.prepare(`UPDATE feedback_items SET body = body || ?
+                WHERE id = (${match}) AND instr(body, ?) = 0 AND instr(body, ?) = 0`)
+      .bind(note, ...keys, marker, note),
+    db.prepare(`INSERT INTO feedback_items (kind, title, body, firmware, nickname, client_hash)
+                SELECT 'bug', ?, ?, ?, ?, ? WHERE NOT EXISTS (${match})`)
+      .bind(title, body, fwText, nickname || "手表一键上传", clientHash, ...keys),
+    db.prepare(`${INSERT_ATTACHMENT}
+                SELECT ?, ${target}, ?, ?, ?, ?, ?, ?, 'watch', ?
+                WHERE NOT EXISTS (${duplicate})`)
+      .bind(id, ...keys, batchId, r2Key, filename, category, contentType, size, clientHash, ...fileKeys),
+    db.prepare(duplicate).bind(...fileKeys),
+  ]);
+  return results[3].results[0];
 }
 
 const EPH_UPSTREAM_BASE = "https://o65m-elpo-lab.kanevincia.workers.dev/v2/elpo/";
@@ -623,8 +687,8 @@ export default {
           return jsonResp({ error: "FILE_TOO_LARGE", message: "单个文件不能超过 25 MB" }, 413);
         }
 
-        const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-        const clientHash = await sha256Hex(ip + ":o65m");
+        const ip = request.headers.get("CF-Connecting-IP");
+        const clientHash = ip ? (await sha256Hex(ip + ":o65m")).slice(0, 24) : "";
         const recentUploads = await db
           .prepare(
             "SELECT COUNT(*) AS cnt FROM feedback_attachments WHERE client_hash = ? AND created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')"
@@ -720,63 +784,42 @@ export default {
         }
 
         const category = inferCategory(rawCat, filename, contentType);
+        const autoWatch = feedbackId === 0 && source === "watch" && batchId;
         const attId = crypto.randomUUID().replace(/-/g, "");
         const day = new Date().toISOString().slice(0, 10);
-        const r2Key = `uploads/${day}/${attId}_${filename}`;
-
+        // Keep the digest in the existing key so same-sized, changed logs survive.
+        const digest = autoWatch ? await sha256Hex(fileBuf) : "";
+        const r2Key = `uploads/${day}/${digest ? digest + "/" : ""}${attId}_${filename}`;
+        const size = fileBuf.byteLength;
         await bucket.put(r2Key, fileBuf, {
           httpMetadata: { contentType },
           customMetadata: { filename, category, source, batchId, firmware, coreVersion },
         });
 
-        // Auto-group watch BleNet batch uploads into a single feedback card
-        if (feedbackId === 0 && source === "watch" && batchId) {
-          const existing = await db
-            .prepare("SELECT feedback_id FROM feedback_attachments WHERE batch_id = ? AND feedback_id > 0 LIMIT 1")
-            .bind(batchId)
-            .first();
-          if (existing && Number(existing.feedback_id) > 0) {
-            feedbackId = Number(existing.feedback_id);
-          } else {
-            const baseFw = firmware || "o65m 3.110.078";
-            const fwText = coreVersion ? `${baseFw} / core ${coreVersion}`.slice(0, 64) : baseFw.slice(0, 64);
-            const verLine = `系统版本：${baseFw}` + (coreVersion ? `｜o65m_core：${coreVersion}` : "");
-            const nickText = nickname || "手表一键上传";
-            const isElpoSample = category === "ephemeris";
-            const autoTitle = isElpoSample ? `[星历样本] 批次 ${batchId}` : `[手表日志] 批次 ${batchId}`;
-            const autoBody = isElpoSample
-              ? `通过手表 BleNet 上传的本机 ELPO 星历样本，来源待核实（批次号：${batchId}｜${verLine}）。点击下方附件可直接下载用于同历元比对研究。`
-              : `通过手表 BleNet 一键上传的诊断日志（批次号：${batchId}｜${verLine}）。点击下方附件可直接下载排查；如需补充问题描述，可在上方表单填入批次号关联。`;
-            const ins = await db
-              .prepare(
-                "INSERT INTO feedback_items (kind, title, body, firmware, nickname, client_hash) VALUES ('bug', ?, ?, ?, ?, ?)"
-              )
-              .bind(autoTitle, autoBody, fwText, nickText, clientHash)
-              .run();
-            feedbackId = ins.meta ? Number(ins.meta.last_row_id || 0) : 0;
-          }
+        let stored;
+        if (autoWatch) {
+          stored = await saveWatchUpload(db, {
+            id: attId, batchId, r2Key, filename, category, contentType, size, digest,
+            firmware, coreVersion, nickname, clientHash,
+          });
+          if (stored.id !== attId) await bucket.delete(r2Key);
+        } else {
+          await db.prepare(`${INSERT_ATTACHMENT} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+            .bind(attId, feedbackId, batchId, r2Key, filename, category, contentType, size, source, clientHash)
+            .run();
+          stored = { id: attId, feedback_id: feedbackId, category, content_type: contentType };
         }
-
-        await db
-          .prepare(
-            "INSERT INTO feedback_attachments (id, feedback_id, batch_id, r2_key, filename, category, content_type, size_bytes, source, client_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-          )
-          .bind(attId, feedbackId, batchId, r2Key, filename, category, contentType, fileBuf.byteLength, source, clientHash)
-          .run();
 
         return jsonResp(
           {
             ok: true,
-            id: attId,
-            feedback_id: feedbackId,
+            ...stored,
             batch_id: batchId,
             filename,
-            category,
-            content_type: contentType,
-            size_bytes: fileBuf.byteLength,
+            size_bytes: size,
             firmware: firmware || "",
             core_version: coreVersion || "",
-            url: `/api/feedback/files/${attId}`,
+            url: `/api/feedback/files/${stored.id}`,
           },
           201
         );
@@ -798,10 +841,15 @@ export default {
           binds.push(kind);
         }
         const clause = where.length ? "WHERE " + where.join(" AND ") : "";
-        const sql = `SELECT id, kind, title, body, firmware, nickname, status, votes, admin_reply, created_at
-                     FROM feedback_items ${clause} ORDER BY ${sort} LIMIT 100`;
+        const sql = `SELECT id, kind, title, body, firmware, nickname, status, votes, admin_reply, created_at,
+                            CASE WHEN ${HAS_WATCH_BATCH} THEN client_hash END AS watch_client
+                     FROM feedback_items f ${clause} ORDER BY ${sort} LIMIT 100`;
         const { results } = await db.prepare(sql).bind(...binds).all();
-        const items = results || [];
+        // Expose only adjacency, never a stable client identifier.
+        const items = (results || []).map(({ watch_client, ...item }, i) => ({
+          ...item,
+          same_watch_client: !!watch_client && i > 0 && watch_client === results[i - 1].watch_client,
+        }));
 
         if (items.length > 0) {
           const ids = items.map((it) => Number(it.id));
@@ -867,7 +915,7 @@ export default {
         }
 
         const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-        const clientHash = await sha256Hex(ip + ":o65m");
+        const clientHash = (await sha256Hex(ip + ":o65m")).slice(0, 24);
         const recent = await db
           .prepare(
             "SELECT COUNT(*) AS cnt FROM feedback_items WHERE client_hash = ? AND created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')"
@@ -1240,7 +1288,7 @@ def render_feedback_page(github_repo: str) -> str:
         </div>
         <div id="fb-msg" class="fb-msg"></div>
         <div class="fb-watch-tip">
-          ⌚ <strong>手表端一键上传日志：</strong>在手表 Canopus Manager 打开「录音与日志导出」→「一键上传日志到反馈站」，勾选 <strong>崩溃日志 / 耗电日志 / 模块日志</strong> 后即可通过 BleNet 直传至 <code>/api/feedback/upload</code> 并自动汇总到下方反馈墙。
+          ⌚ <strong>手表端一键上传日志：</strong>在手表 Canopus Manager 打开「录音与日志导出」→「一键上传日志到反馈站」，勾选 <strong>崩溃日志 / 耗电日志 / 模块日志</strong> 后即可通过 BleNet 直传至 <code>/api/feedback/upload</code>。同一来源、同一版本的同类上传会在首批提交后 15 分钟内合并到待处理反馈。历史重复批次可点击展开。
         </div>
       </form>
     </section>
@@ -1400,6 +1448,64 @@ def render_feedback_page(github_repo: str) -> str:
       }}).join("") + '</div>';
     }}
 
+    function renderCard(it, voted) {{
+      var isVoted = !!voted[it.id];
+      var fw = it.firmware ? '<span>固件/模块：' + esc(it.firmware) + '</span>' : '';
+      var reply = it.admin_reply ? '<div class="fb-reply"><strong>作者回复：</strong>' + esc(it.admin_reply) + '</div>' : '';
+      var attsHtml = renderAttachments(it.attachments);
+      return '<div class="fb-item">' +
+        '<button class="vote-btn' + (isVoted ? ' voted' : '') + '" data-id="' + it.id + '" type="button">👍<br>' + Number(it.votes || 0) + '</button>' +
+        '<div style="flex:1;min-width:0;">' +
+          '<div class="fb-meta">' +
+            '<span class="pill pill-' + esc(it.kind) + '">' + (kindLabel[it.kind] || esc(it.kind)) + '</span>' +
+            '<span class="pill pill-' + esc(it.status) + '">' + (statusLabel[it.status] || esc(it.status)) + '</span>' +
+            '<span>' + esc(it.nickname) + '</span>' + fw +
+            '<span>' + esc((it.created_at || "").slice(0, 10)) + '</span>' +
+          '</div>' +
+          '<h3 style="margin:0 0 6px;font-size:16.5px;">' + esc(it.title) + '</h3>' +
+          '<p style="margin:0;font-size:14px;color:var(--muted);white-space:pre-wrap;">' + esc(it.body) + '</p>' +
+          attsHtml +
+          reply +
+        '</div></div>';
+    }}
+
+    function watchPrefix(it) {{
+      if (it.kind !== "bug" || !it.firmware) return "";
+      if (it.title.startsWith("[手表日志] 批次 ")) return "[手表日志]";
+      if (it.title.startsWith("[星历样本] 批次 ")) return "[星历样本]";
+      return "";
+    }}
+
+    function renderGroups(items, voted) {{
+      var groups = [];
+      items.forEach(function (it) {{
+        var prev = groups[groups.length - 1];
+        var prefix = watchPrefix(it);
+        var time = Date.parse(it.created_at);
+        // Bound the entire group even when the list is sorted by votes.
+        if (prefix && it.same_watch_client && prev && prev.prefix === prefix &&
+            prev.first.firmware === it.firmware && prev.first.status === it.status &&
+            Math.max(prev.end, time) - Math.min(prev.start, time) <= 15 * 60 * 1000) {{
+          prev.start = Math.min(prev.start, time);
+          prev.end = Math.max(prev.end, time);
+          prev.cards.push(it);
+        }} else {{
+          groups.push({{ first: it, prefix: prefix, start: time, end: time, cards: [it] }});
+        }}
+      }});
+      return groups.map(function (group) {{
+        var cards = group.cards.map(function (it) {{ return renderCard(it, voted); }}).join("");
+        if (group.cards.length === 1) return cards;
+        var total = group.cards.reduce(function (n, it) {{ return n + it.attachments.length; }}, 0);
+        var label = group.prefix === "[星历样本]" ? "批重复星历样本" : "批重复日志";
+        return '<details class="fb-group"><summary>' + group.prefix + ' ' + esc(group.first.firmware) +
+          ' · ' + esc(group.first.created_at.slice(0, 10)) + ' <span class="pill">' +
+          '<span class="fb-collapsed">已折叠 ' + group.cards.length + ' ' + label + '</span>' +
+          '<span class="fb-expanded">收起 ' + group.cards.length + ' 批</span>' +
+          ' · 共 ' + total + ' 个附件</span></summary>' + cards + '</details>';
+      }}).join("");
+    }}
+
     function loadList() {{
       var qs = "?sort=" + encodeURIComponent(curSort) + (curStatus ? "&status=" + encodeURIComponent(curStatus) : "");
       fetch("/api/feedback" + qs)
@@ -1414,27 +1520,7 @@ def render_feedback_page(github_repo: str) -> str:
             listEl.innerHTML = '<div class="fb-panel"><p style="margin:0;color:var(--muted);">暂时还没有这一分类的反馈，快来当第一个提交想法的人吧！</p></div>';
             return;
           }}
-          var voted = votedSet();
-          listEl.innerHTML = items.map(function (it) {{
-            var isVoted = !!voted[it.id];
-            var fw = it.firmware ? '<span>固件/模块：' + esc(it.firmware) + '</span>' : '';
-            var reply = it.admin_reply ? '<div class="fb-reply"><strong>作者回复：</strong>' + esc(it.admin_reply) + '</div>' : '';
-            var attsHtml = renderAttachments(it.attachments);
-            return '<div class="fb-item">' +
-              '<button class="vote-btn' + (isVoted ? ' voted' : '') + '" data-id="' + it.id + '" type="button">👍<br>' + Number(it.votes || 0) + '</button>' +
-              '<div style="flex:1;min-width:0;">' +
-                '<div class="fb-meta">' +
-                  '<span class="pill pill-' + esc(it.kind) + '">' + (kindLabel[it.kind] || esc(it.kind)) + '</span>' +
-                  '<span class="pill pill-' + esc(it.status) + '">' + (statusLabel[it.status] || esc(it.status)) + '</span>' +
-                  '<span>' + esc(it.nickname) + '</span>' + fw +
-                  '<span>' + esc((it.created_at || "").slice(0, 10)) + '</span>' +
-                '</div>' +
-                '<h3 style="margin:0 0 6px;font-size:16.5px;">' + esc(it.title) + '</h3>' +
-                '<p style="margin:0;font-size:14px;color:var(--muted);white-space:pre-wrap;">' + esc(it.body) + '</p>' +
-                attsHtml +
-                reply +
-              '</div></div>';
-          }}).join("");
+          listEl.innerHTML = renderGroups(items, votedSet());
 
           listEl.querySelectorAll(".vote-btn").forEach(function (btn) {{
             btn.addEventListener("click", function () {{

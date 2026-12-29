@@ -8,6 +8,10 @@
 
 ## 独立更新反馈站
 
+手表批次按 `client_hash`、固件和核心版本、标题前缀匹配，仅合并创建后 15 分钟内仍为 `open` 的手表反馈。`client_hash` 由请求 IP 派生，共用出口的手表可能归入同组。D1 沿用原表，新增附件的 R2 键包含内容 SHA-256，以区分同名同大小的不同文件。历史卡片只在页面折叠。
+
+本地运行 `python3 -m unittest scripts.test_build_docs_site -v`。安装 Node.js 22.13 或更高版本后，该命令还会用内存 SQLite 和模拟 R2 测试生成的 Worker。可单独运行 `node --test scripts/test_feedback_worker.mjs`。
+
 更新 `scripts/build_docs_site.py`、`scripts/stage_store_site.py`、文档或部署工作流后，合并至 `main` 会触发 `Deploy Docs to Cloudflare Pages`。也可在 Actions 选择 `main` 手动重跑。独立文档站和商店正式站分别部署，均无需打标签。
 
 正式站与发版共用发布队列。任务从已发布清单还原各模块对应版本的文件，另从最近的完整固件版本恢复 OTA 清单和本站托管的增量包。部署前核对线上两份清单，部署后再核对反馈页。遇到缺件、哈希或版本冲突时先检查最近一次发版和 Pages 部署结果。不要将仅含文档的目录部署到正式商店。

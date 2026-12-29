@@ -1,3 +1,5 @@
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,6 +8,38 @@ from scripts.build_docs_site import build_site
 
 
 class TestBuildDocsSite(unittest.TestCase):
+    def test_feedback_watch_groups(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            build_site(repo_root, out, "owner/project", "v1.2.13")
+            page = (out / "feedback/index.html").read_text(encoding="utf-8")
+            css = (out / "assets/site.css").read_text(encoding="utf-8")
+            worker = (out / "_worker.js").read_text(encoding="utf-8")
+
+        self.assertIn('<details class="fb-group"><summary>', page)
+        self.assertIn("批重复日志", page)
+        self.assertIn("个附件", page)
+        self.assertIn(".fb-group[open] .fb-collapsed", css)
+        self.assertIn("15 分钟", page)
+        for script in (worker, page):
+            self.assertIn("15 * 60 * 1000", script)
+            self.assertIn("same_watch_client", script)
+        self.assertNotIn("client_hash", page)
+        self.assertNotRegex(worker, r"(?i)\b(?:ALTER|DROP) TABLE\b")
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required to execute the generated Worker")
+    def test_feedback_worker(self) -> None:
+        version = subprocess.check_output(["node", "-p", "process.versions.node"], text=True)
+        if tuple(map(int, version.strip().split(".")[:2])) < (22, 13):
+            self.skipTest("node:sqlite requires Node 22.13+ without flags")
+        result = subprocess.run(
+            ["node", "--test", "scripts/test_feedback_worker.mjs"],
+            cwd=Path(__file__).resolve().parents[1],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_build_site_preserves_store_files_and_renders_all_pages(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as td:
