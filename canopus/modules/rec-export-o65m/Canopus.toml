@@ -2,8 +2,8 @@ schema = 1
 
 [module]
 id = "rec_export"
-version = "1.7.8"
-version_code = 27
+version = "1.7.9"
+version_code = 28
 kind = "target"
 language = "c"
 lifecycle = "removable"

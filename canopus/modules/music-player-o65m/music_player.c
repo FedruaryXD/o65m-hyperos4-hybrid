@@ -1,5 +1,5 @@
 /*
- * music_player.c (v1.3.4) — Native Speaker Music Player for REDMI Watch 5 eSIM (o65m)
+ * music_player.c (v1.3.5) — Native Speaker Music Player for REDMI Watch 5 eSIM (o65m)
  *
  * Target: miwear.watch.o65m FW 3.110.078 (XRING T1 Cortex-M55 / NuttX FLAT)
  *
@@ -48,7 +48,7 @@
 #include <stdint.h>
 
 #define MP_MODULE_ID       "music_player"
-#define MP_MODULE_VERSION  "1.3.4"
+#define MP_MODULE_VERSION  "1.3.5"
 #define MP_CFG_FILE        "player_cfg.bin"
 #define MP_SYNC_CFG_FILE   "sync_url.txt"
 #define MP_SYNC_TMP_PATH   "/data/canopus/mp_sync.tmp"

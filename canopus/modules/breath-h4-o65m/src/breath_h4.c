@@ -15,7 +15,7 @@
 #include "breath_engine.h"
 
 #define BREATH_H4_MODULE_ID      "breath_h4"
-#define BREATH_H4_MODULE_VERSION "1.1.0"
+#define BREATH_H4_MODULE_VERSION "1.1.1"
 
 #define PATH_RES_LAUNCH "/data/canopus/m.breath_h4/breath_launcher.bin"
 #define PATH_RES_HERO   "/data/canopus/m.breath_h4/breath_hero.bin"

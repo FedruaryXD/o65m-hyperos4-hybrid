@@ -26,7 +26,7 @@
 #include "../../motion-vg-o65m/o65m_motion_vg.h"
 
 #define SLEEP_H4_MODULE_ID      "sleep_h4"
-#define SLEEP_H4_MODULE_VERSION "2.2.2"
+#define SLEEP_H4_MODULE_VERSION "2.2.3"
 
 /* Verified NuttX VFS open() flag on o65m (NOT Linux). */
 #define NUTTX_O_RDONLY 0x0001

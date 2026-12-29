@@ -2,13 +2,13 @@ schema = 1
 
 [module]
 id = "video_player"
-version = "2.3.0"
-version_code = 44
+version = "2.3.1"
+version_code = 45
 kind = "target"
 language = "c"
 lifecycle = "removable"
 canopus_abi = "2"
-description = "Canopus local /data/video player frontend + hardware H.264/AAC video playback service v2.3.0 for QuickApps (File IPC, 1536B CDN URLs, custom HTTP Referer/UA/Cookie/Headers & reconnect via lvx_video_set_src_opt, fullscreen/embedded overlay, seek/volume/HUD, watchdog) for REDMI Watch 5 eSIM (o65m 3.110.078)"
+description = "Canopus local /data/video player frontend + hardware H.264/AAC video playback service v2.3.1 for QuickApps (File IPC, 1536B CDN URLs, custom HTTP Referer/UA/Cookie/Headers & reconnect via lvx_video_set_src_opt, fullscreen/embedded overlay, seek/volume/HUD, watchdog) for REDMI Watch 5 eSIM (o65m 3.110.078)"
 
 [build]
 sources = ["video_player.c"]

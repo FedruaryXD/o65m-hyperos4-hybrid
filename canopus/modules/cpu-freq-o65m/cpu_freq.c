@@ -20,7 +20,7 @@
 #include "canopus_veneer.h"
 
 #define CPU_FREQ_MODULE_ID      "cpu_freq"
-#define CPU_FREQ_MODULE_VERSION "2.0.0"
+#define CPU_FREQ_MODULE_VERSION "2.0.1"
 
 /* Verified NuttX VFS open() flags on o65m (NOT Linux values). */
 #define NUTTX_O_RDONLY 0x0001

@@ -34,7 +34,7 @@
 #include <stdint.h>
 
 #define REC_MODULE_ID        "rec_export"
-#define REC_MODULE_VERSION   "1.7.6"
+#define REC_MODULE_VERSION   "1.7.9"
 #define REC_FEEDBACK_URL     "https://canopus-store-o65m.pages.dev/api/feedback/upload"
 #define REC_FW_VERSION_PATH   "/quickapp/.fw_version"
 #define REC_FW_ROM_REV_PATH   "/quickapp/.rom_rev"

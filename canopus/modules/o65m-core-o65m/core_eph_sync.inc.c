@@ -1,6 +1,6 @@
 /*
  * core_eph_sync.inc.c — Safe eSIM / BtNet A-GNSS Ephemeris (AG3335M ELPO)
- *                       Direct Updater & Local Validator (o65m_core v1.5.31)
+ *                       Direct Updater & Local Validator (o65m_core v1.5.32)
  *
  * Downloads self-synthesized 72h ELPO binaries (GFZ + WHU SP3 -> Cloudflare R2)
  * via CN reverse proxy (primary) or Cloudflare Pages (fallback) into

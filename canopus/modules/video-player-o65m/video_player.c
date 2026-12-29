@@ -24,7 +24,7 @@
 #include "../o65m-core-o65m/o65m_motion_vg.h"
 
 #define VP_MODULE_ID      "video_player"
-#define VP_MODULE_VERSION "2.3.0"
+#define VP_MODULE_VERSION "2.3.1"
 
 #ifndef CANOPUS_TARGET_ID
 #define CANOPUS_TARGET_ID "redmi-watch-5-esim-3.110.078"

@@ -51,7 +51,7 @@
 #include "canopus_ui.h"
 
 #define SB_MODULE_ID      "scrollbar"
-#define SB_MODULE_VERSION "7.0.2"
+#define SB_MODULE_VERSION "7.0.3"
 
 #ifndef CANOPUS_TARGET_ID
 #define CANOPUS_TARGET_ID "redmi-watch-5-esim-3.110.078"
