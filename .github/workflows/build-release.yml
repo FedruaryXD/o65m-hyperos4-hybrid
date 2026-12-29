@@ -33,7 +33,7 @@ on:
 # Serialize releases so two tags cannot deploy stale catalogs over one another.
 concurrency:
   group: o65m-build-${{ (startsWith(github.ref, 'refs/tags/') || inputs.publish_release) && 'publish' || github.run_id }}
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   plan:
