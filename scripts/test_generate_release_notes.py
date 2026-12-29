@@ -85,7 +85,7 @@ class TestGenerateReleaseNotes(unittest.TestCase):
             tag="v2.1.15",
             repo_root=REPO_ROOT,
             prev_tag="v2.1.14",
-            changed_files=[grn.SHARED_H4_HEADER],
+            changed_files=["canopus/modules/h4_health_ui.h"],
             commits=[("1234567", "refactor(h4): update shared UI header")],
         )
         for mod_id in ("sleep_h4", "pressure_h4", "breath_h4"):

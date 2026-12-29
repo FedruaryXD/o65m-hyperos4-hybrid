@@ -44,7 +44,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       previous: ${{ steps.route.outputs.previous }}
       firmware: ${{ steps.route.outputs.firmware }}
-      modules_only: ${{ steps.route.outputs.modules_only }}
+      mode: ${{ steps.route.outputs.mode }}
       changed: ${{ steps.route.outputs.changed }}
     steps:
       - uses: actions/checkout@v5
@@ -78,12 +78,17 @@ jobs:
       - name: Compare with published releases
         id: route
         env:
+          PUSH_BEFORE: ${{ github.event.before }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.release.outputs.tag }}
         run: |
           args=()
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then args+=(--force-firmware); fi
           python3 -m scripts.module_release plan --tag "$TAG" "${args[@]}"
+
+      - name: Check QuickApps without packaging
+        if: steps.route.outputs.mode == 'verify'
+        run: node --test */test/*.test.mjs
 
   build-firmware:
     name: Build 2 HyperOS 4 variants and publish release
@@ -440,7 +445,7 @@ jobs:
 
   build-rpk:
     needs: plan
-    if: needs.plan.outputs.modules_only == 'false'
+    if: needs.plan.outputs.mode == 'firmware'
     name: Test & Build HRV QuickApp (.rpk)
     runs-on: ubuntu-latest
     outputs:
@@ -505,7 +510,7 @@ jobs:
 
   build-store-rpk:
     needs: plan
-    if: needs.plan.outputs.modules_only == 'false'
+    if: needs.plan.outputs.mode == 'firmware'
     name: Test & Build Canopus Store QuickApp (.rpk)
     runs-on: ubuntu-latest
     permissions:
@@ -560,7 +565,7 @@ jobs:
 
   build-debug-rpk:
     needs: plan
-    if: needs.plan.outputs.modules_only == 'false'
+    if: needs.plan.outputs.mode == 'firmware'
     name: Test & Build Debug Bridge QuickApp (.rpk)
     runs-on: ubuntu-latest
     permissions:
@@ -612,6 +617,7 @@ jobs:
 
   build-canopus-module:
     needs: plan
+    if: needs.plan.outputs.mode == 'modules' || needs.plan.outputs.mode == 'firmware'
     name: Build Canopus Modules (.canopus)
     runs-on: ubuntu-latest
     permissions:
@@ -659,7 +665,7 @@ jobs:
           "$CANOPUS_BIN" doctor
           mkdir -p _canopus/target/debug out_canopus_supervisor out_canopus
           ln -sf "$CANOPUS_BIN" _canopus/target/debug/canopus
-          if [[ "${{ needs.plan.outputs.modules_only }}" == false ]]; then
+          if [[ "${{ needs.plan.outputs.mode }}" == firmware ]]; then
             (cd _canopus && CANOPUS_TARGET=redmi-watch-5-esim-3.110.078 sh scripts/build_canopus_supervisor.sh)
             (cd _canopus && python3 scripts/build_i18n_pack.py)
             cp _canopus/watchfaces/canopus-installer/build/redmi-watch-5-esim-3.110.078/canopus_supervisor.elf out_canopus_supervisor/canopus_supervisor.elf
@@ -746,7 +752,7 @@ jobs:
           ls -lh out_canopus/
 
       - name: Upload Canopus Supervisor & i18n artifact
-        if: needs.plan.outputs.modules_only == 'false'
+        if: needs.plan.outputs.mode == 'firmware'
         uses: actions/upload-artifact@v6
         with:
           name: canopus-supervisor
@@ -765,7 +771,7 @@ jobs:
   publish-modules:
     name: Publish changed Canopus modules only
     needs: [plan, build-canopus-module]
-    if: needs.plan.outputs.modules_only == 'true' && needs.plan.outputs.tag != ''
+    if: needs.plan.outputs.mode == 'modules' && needs.plan.outputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -795,6 +801,7 @@ jobs:
           fi
 
       - name: Stage changed modules, complete store and existing firmware downloads
+        id: stage
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PREVIOUS: ${{ needs.plan.outputs.previous }}
@@ -805,12 +812,13 @@ jobs:
           python3 -m scripts.module_release stage --tag "$TAG"
           python3 scripts/build_docs_site.py --repo-root . --out-dir pages_dist \
             --github-repo "$GITHUB_REPOSITORY" --version "$FIRMWARE"
-          (cd release_assets && sha256sum * > SHA256SUMS.txt)
 
       - name: Publish modules to GitHub
+        if: steps.stage.outputs.resume == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          (cd release_assets && sha256sum * > SHA256SUMS.txt)
           gh release create "$TAG" release_assets/* --verify-tag --title "$TAG · Canopus" -F release_notes.md
 
       - name: Deploy static module catalog to Cloudflare Pages

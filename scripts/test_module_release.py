@@ -22,11 +22,78 @@ class Routing(unittest.TestCase):
         self.assertEqual(release.changed_modules(files),
                          ["music-player-o65m", "o65m-core-o65m", "sleep-h4-o65m"])
         for path in ["scripts/build_hybrid_private.py", "tools/o65m-pack/src/main.rs",
-                     "canopus/modules/h4_health_ui.h", "canopus_store/src/manifest.json",
+                     "canopus_store/src/manifest.json",
                      "debug_bridge/cpc_boot_init.c", "new/unknown"]:
             with self.subTest(path=path):
-                self.assertFalse(release.changed_modules(files + [path]))
-        self.assertFalse(release.changed_modules(["README.md"]))
+                self.assertIsNone(release.changed_modules(files + [path]))
+        self.assertEqual(release.changed_modules([
+            "README.md", "canopus_store/README.md", "hrv_quickapp/test/hrv_dsp.test.mjs",
+            "scripts/test_core_settings.c", "rec_export_server/test_rec_server.py",
+        ]), [])
+
+    def test_modules_follow_shared_headers_and_distinguish_same_basename(self):
+        cases = {
+            "o65m-core-o65m/o65m_motion_vg.h": ["music-player-o65m", "o65m-core-o65m", "video-player-o65m"],
+            "motion-vg-o65m/o65m_motion_vg.h": ["sleep-h4-o65m"],
+            "h4_health_ui.h": ["breath-h4-o65m", "pressure-h4-o65m", "sleep-h4-o65m"],
+            "o65m-core-o65m/core_settings.inc.c": ["o65m-core-o65m"],
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                self.assertEqual(release.changed_modules(["canopus/modules/" + path]), expected)
+
+    def test_transitive_includes_and_cycles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "canopus/modules"
+            source = base / "video-player-o65m/player.c"
+            source.parent.mkdir(parents=True)
+            source.write_text('#include "../a.h"')
+            (base / "a.h").write_text('# include "b.h"')
+            (base / "b.h").write_text('#include "a.h"')
+            self.assertEqual(release.module_consumers(root)["canopus/modules/b.h"], {"video-player-o65m"})
+
+    @patch("scripts.module_release.published_history")
+    @patch("scripts.module_release.subprocess.check_output")
+    def test_verify_only_push_vs_complete_tag_range(self, diff, history):
+        before = "1" * 40
+        diff.return_value = "docs/USER_GUIDE.md\0scripts/test_module_release.py\0"
+        self.assertEqual(release.plan("", False, before)["mode"], "verify")
+        self.assertEqual(diff.call_args.args[0][-2:], [before, "HEAD"])
+        history.assert_not_called()
+        history.return_value = {"v2.7.1": release.FULL_IMAGES | {release.CATALOG}}
+        self.assertEqual(release.plan("v2.7.2", False, before)["mode"], "verify")
+        diff.return_value += "canopus/modules/sleep-h4-o65m/Canopus.toml\0"
+        self.assertEqual(release.plan("v2.7.2", False, before)["mode"], "modules")
+        self.assertEqual(diff.call_args.args[0][-2:], ["v2.7.1", "HEAD"])
+        diff.return_value += "assets/new.bin\0"
+        self.assertEqual(release.plan("v2.7.2", False, before)["mode"], "firmware")
+
+    def test_workflow_only_push_still_checks_firmware_inputs(self):
+        before = "1" * 40
+        original = Path(release.WORKFLOW).read_text()
+        for old, expected in [(original, "verify"),
+                              (original.replace("--preinstall-module", "--other-flag"), "firmware")]:
+            with self.subTest(mode=expected), patch.object(
+                    release.subprocess, "check_output", side_effect=[release.WORKFLOW + "\0", old]), patch.object(
+                        release, "published_history", return_value={}):
+                self.assertEqual(release.plan("", False, before)["mode"], expected)
+
+    def test_workflow_gates(self):
+        import yaml
+
+        jobs = yaml.safe_load(Path(release.WORKFLOW).read_text())["jobs"]
+        for job in ("build-rpk", "build-store-rpk", "build-debug-rpk"):
+            self.assertEqual(jobs[job]["if"], "needs.plan.outputs.mode == 'firmware'")
+        self.assertIn("build-rpk", jobs["build-firmware"]["needs"])
+        self.assertIn("build-firmware", jobs["build-docker"]["needs"])
+        self.assertEqual(jobs["build-canopus-module"]["if"],
+                         "needs.plan.outputs.mode == 'modules' || needs.plan.outputs.mode == 'firmware'")
+        publish = jobs["publish-modules"]
+        self.assertEqual(publish["if"], "needs.plan.outputs.mode == 'modules' && needs.plan.outputs.tag != ''")
+        create = next(step for step in publish["steps"] if "gh release create" in step.get("run", ""))
+        self.assertEqual(create["if"], "steps.stage.outputs.resume == 'false'")
+        self.assertNotIn("--clobber", create["run"])
 
     def test_firmware_flags_cannot_be_hidden_by_workflow_changes(self):
         workflow = Path(release.WORKFLOW).read_text()
@@ -42,13 +109,13 @@ class Routing(unittest.TestCase):
         }
         diff.return_value = "canopus/modules/o65m-core-o65m/Canopus.toml\0"
         self.assertEqual(release.plan("v2.7.4", False), dict(
-            previous="v2.7.3", firmware="v2.7.1", modules_only="true", changed="o65m_core"))
+            previous="v2.7.3", firmware="v2.7.1", mode="modules", changed="o65m_core"))
         self.assertEqual(diff.call_args.args[0][-2:], ["v2.7.3", "HEAD"])
-        self.assertEqual(release.plan("", False)["modules_only"], "true")
-        self.assertEqual(release.plan("v2.7.4", True)["modules_only"], "false")
-        self.assertEqual(release.plan("v2.7.4-rc", False)["modules_only"], "false")
+        self.assertEqual(release.plan("", False)["mode"], "modules")
+        self.assertEqual(release.plan("v2.7.4", True)["mode"], "firmware")
+        self.assertEqual(release.plan("v2.7.4-rc", False)["mode"], "firmware")
         history.return_value = {"v2.7.3": {release.CATALOG}}
-        self.assertEqual(release.plan("v2.7.4", False)["modules_only"], "false")
+        self.assertEqual(release.plan("v2.7.4", False)["mode"], "firmware")
 
 
 class Publication(unittest.TestCase):
@@ -117,6 +184,56 @@ class Publication(unittest.TestCase):
     def test_stale_version_code_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "version_code"):
             self.stage(version_code=1)
+
+    def test_resume_only_for_current_release_and_matching_commit(self):
+        for remote, current, latest, expected in [
+            ("abc", "abc", "v2.7.2", False),
+            ("abc", "abc", "v2.7.3", True),
+            ("abc", "abc", "v2.7.4", None),
+            ("abc", "moved", "v2.7.3", None),
+        ]:
+            with self.subTest(latest=latest, current=current), patch.object(
+                    release.subprocess, "check_output", side_effect=[remote, current, latest]):
+                if expected is None:
+                    with self.assertRaises(ValueError):
+                        release.should_resume("v2.7.3", "v2.7.2")
+                else:
+                    self.assertIs(release.should_resume("v2.7.3", "v2.7.2"), expected)
+
+    def resume(self, *, corrupt=False, extra=False):
+        # Simulate GitHub succeeding before the first Pages deploy fails.
+        changed = "sleep_h4-2.0.1.canopus"
+        entry = dict(id="sleep_h4", filename=changed, version="2.0.1", version_code=2,
+                     size=len(self.original), sha256=self.digest, pages_path=f"modules/{changed}",
+                     github_url=f"https://github.com/org/repo/releases/download/v2.7.3/{changed}")
+        published = dict(schema=1, target="watch", release_tag="v2.7.3", updated_at="original", modules=[entry])
+        self.files = {release.CATALOG: json.dumps(published).encode(), "SHA256SUMS.txt": b"",
+                      changed: b"tampered" if corrupt else self.original}
+        if extra:
+            self.files["firmware.zip"] = b"unexpected"
+        binary = self.root / changed
+        binary.write_bytes(b"different rebuild")
+        item = dict(entry, sha256="different")
+        rebuilt = dict(published, updated_at="rebuilt", modules=[item])
+        cache = self.root / "cache"
+        cache.mkdir()
+        with patch.object(release, "build_manifest", return_value=(rebuilt, [(item, binary)])):
+            release.stage_catalog("v2.7.3", "v2.7.2", {"sleep_h4"}, "org/repo", "",
+                                  self.root, self.out, self.pages, cache, resume=True)
+        self.assertFalse(self.out.exists())
+        self.assertEqual(json.loads((self.pages / "manifest.json").read_bytes()), published)
+        self.assertEqual((self.pages / entry["pages_path"]).read_bytes(), self.original)
+
+    def test_resume_uses_published_bytes_even_when_rebuild_differs(self):
+        self.resume()
+
+    def test_resume_rejects_corrupt_asset(self):
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            self.resume(corrupt=True)
+
+    def test_resume_rejects_non_module_release(self):
+        with self.assertRaisesRegex(ValueError, "Existing release"):
+            self.resume(extra=True)
 
     def test_ota_snapshot_round_trip(self):
         release.restore_ota("v2.7.1", "", self.pages)
