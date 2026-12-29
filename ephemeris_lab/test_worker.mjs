@@ -15,7 +15,7 @@ function product(epoch = now) {
 const env = {LAB_READ:read, LAB_WRITE:write, LAB:{
     async head(){return this.obj}, async get(){return this.obj},
     async put(k,body,opts) {
-        return this.obj = {...opts, body, checksums:{sha256:opts.sha256}, httpEtag:'"test"'};
+        return this.obj = {k, ...opts, body, checksums:{sha256:opts.sha256}, httpEtag:'"test"'};
     }
 }};
 function send(key, value, endpoint=url) {
@@ -39,4 +39,49 @@ test("deny public and cross-role access, refuse stale, malformed and conflicting
     assert.deepEqual(await ok.json(),product());
     env.LAB.obj.customMetadata.epoch = String(now-86400);
     assert.equal((await send(read)).status,410);
+});
+
+test("v2 is isolated from v1 and requires both BeiDou cycles", async () => {
+    const url2 = url.replace("v1","v2");
+    const v2 = {...product(), schema:"o65m.orbits.lab.v2", bds_source:"WUM0MGXNRT",
+                bds_transport:"anonymous-ftp", coverage:{G:1,R:1,E:1,C:1}};
+    for (const id of ["R01","C01","E01"]) v2.states[id] = v2.states.G02;
+    v2.previous_6h.C = v2.previous_6h.G;
+    for (const t of [now-86400,now-108000]) {
+        const dt = new Date(Date.UTC(1980,0,6)+1000*t);
+        const yyyy = dt.getUTCFullYear();
+        const ddd = String(1+Math.floor((dt-Date.UTC(yyyy,0,1))/86400000)).padStart(3,"0");
+        const stamp = yyyy+ddd+dt.toISOString().slice(11,13)+"00";
+        v2.sources.push({url:"ftp://igs.gnsswhu.cn/pub/gnss/products/mgex/"+Math.floor(t/604800)+
+            "/WUM0MGXNRT_"+stamp+"_02D_05M_ORB.SP3.gz",sha256:"b".repeat(64)});
+    }
+    assert.equal((await send(write,v2)).status,422);
+    assert.equal((await send(write,product(),url2)).status,422);
+    assert.equal((await send(write,v2,url2)).status,422);
+    const block = {last_sample_s:21600, xyz_m:Array(3).fill(Array(15).fill(0)), clock_us:[0,0,0],
+                   holdout_ns:0.1, holdout_m:0.01};
+    v2.model = {schema:"o65m.fit.lab.v2", experimental:true,watch_compatible:false,
+        start_gps_s:now, interval_s:21600, segments:4, mode:"prediction", last_sample_s:86100,
+        source_hashes:{gfz:"a".repeat(64),whu:"b".repeat(64)}, fits:{}, rejected:{},
+        coverage:v2.coverage, previous:{}};
+    for (const sv of Object.keys(v2.states)) {
+        v2.model.fits[sv] = [block,block,block,{...block,last_sample_s:21300}];
+        v2.model.previous[sv] = {samples:72,clock_ns:1,pos_m:0.1};
+    }
+    v2.model.previous.C01.clock_ns = 1e6;
+    assert.equal((await send(write,v2,url2)).status,422);
+    v2.model.previous.C01.clock_ns = 1;
+    assert.equal((await send(write,v2,url2)).status,201);
+    const status = url2.replace("orbits","status");
+    const model = url2.replace("orbits","model");
+    assert.equal((await send(write,v2,model)).status,404);
+    assert.equal((await send("",undefined,status)).status,404);
+    assert.deepEqual((await (await send(read,undefined,status)).json()).fitted,v2.coverage);
+    assert.deepEqual(await (await send(read,undefined,model)).json(),v2.model);
+    const state = await (await send(read,undefined,url2.replace("orbits","now"))).json();
+    assert.deepEqual(state.states.G02,[0,0,0,0]);
+    assert.equal(state.watch_compatible,false);
+    assert.equal(env.LAB.obj.k,"lab/v2/latest.json");
+    v2.sources[3] = v2.sources[2];
+    assert.equal((await send(write,v2,url2)).status,422);
 });
