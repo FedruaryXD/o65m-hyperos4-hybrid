@@ -20,6 +20,7 @@ import hashlib
 import json
 import shutil
 import sys
+import tarfile
 from pathlib import Path
 
 try:
@@ -109,6 +110,27 @@ MODULE_DISPLAY_META: dict[str, dict[str, object]] = {
     },
 }
 
+# Feedback #35. Require an explicit review of a rebuilt o65m entry before relisting.
+QUARANTINED_MODULE_IDS = {"vib_player"}
+
+
+def check_o65m_entry(package: Path) -> None:
+    """Stock insmod calls textalloc + e_entry, even when .init_array is valid."""
+    path = "artifacts/redmi-watch-5-esim-3.110.078/module.elf"
+    with tarfile.open(package, "r:") as archive:
+        entries = [m for m in archive if m.name.removeprefix("./") == path]
+        if len(entries) != 1 or not entries[0].isfile():
+            raise ValueError(f"{package}: expected one regular {path}")
+        with archive.extractfile(entries[0]) as elf:
+            header = elf.read(52)
+    if (len(header) != 52 or header[:6] != b"\x7fELF\x01\x01"
+            or header[16:20] != b"\x01\x00\x28\x00"):
+        raise ValueError(f"{package}: expected ELF32 little-endian ARM ET_REL")
+    entry = int.from_bytes(header[24:28], "little")
+    if not entry & 1:
+        raise ValueError(f"{package}: unsafe o65m e_entry={entry:#x}, expected Thumb module_initialize")
+
+
 # Retired modules kept in-repo for archival reference only (never published to store).
 DEPRECATED_MODULE_IDS: set[str] = {"hrv_engine", "frosted_glass", "motion_vg", "notify_bridge", "vglite_demo"}
 
@@ -183,6 +205,9 @@ def build_manifest(
         raw_desc = str(mod.get("description", "")).strip()
         if not mod_id or not version:
             continue
+        if mod_id in QUARANTINED_MODULE_IDS:
+            print(f"warning: skipping quarantined {mod_id} (Feedback #35)", file=sys.stderr)
+            continue
         if mod_id in DEPRECATED_MODULE_IDS:
             continue
 
@@ -232,6 +257,9 @@ def write_pages_bundle(
     items: list[tuple[dict, Path]],
     external_res_dir: Path | None = None,
 ) -> list[str]:
+    # A docs-only rebuild can restore a prior catalog without calling build_manifest.
+    if any(item["id"] in QUARANTINED_MODULE_IDS for item in manifest["modules"]):
+        raise ValueError("Cannot republish a quarantined module from an old catalog")
     modules_out = pages_dir / "modules"
     modules_out.mkdir(parents=True, exist_ok=True)
 

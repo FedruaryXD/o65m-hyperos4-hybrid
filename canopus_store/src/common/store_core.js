@@ -330,6 +330,9 @@ export function describeBridgeResult(statusObj) {
   const state = Number(statusObj.module_state || 0)
   if (activation === -28) return '加载时异常重启，已隔离停用 (-28)'
   const msg = String(statusObj.last_msg || '').trim()
+  if (rc === -35 && (msg === 'unpack_failed' || msg === 'mass_unpack_failed')) {
+    return '模块入口与手表固件不兼容，已阻止安装'
+  }
   if ((msg === 'module_status' || sup === -105) && (Number(statusObj.module_flags) & 2)) {
     return '已有待切换版本，请重启后检查'
   }

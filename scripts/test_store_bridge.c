@@ -443,6 +443,18 @@ static void assert_no_extracted_files(void) {
     }
 }
 
+/* ELF32/ARM ET_REL header with a Thumb entry, like music_player. */
+static const uint8_t elf_data[52] = {
+    0x7f, 'E', 'L', 'F', 1, 1, 1, [16] = 1, [18] = 40, [20] = 1,
+    [24] = 0x15, [25] = 1, [40] = 52
+};
+
+static void assert_elf_file(const char *path) {
+    int idx = find_vfile(path);
+    assert(idx >= 0 && vfiles[idx].len == sizeof(elf_data));
+    assert(memcmp(vfiles[idx].data, elf_data, sizeof(elf_data)) == 0);
+}
+
 static void test_mass_install(void) {
     const char *manifest_v1 =
         "{\n"
@@ -451,17 +463,16 @@ static void test_mass_install(void) {
         "  \"file_count\": 3,\n"
         "  \"files\": [\n"
         "    {\"kind\": \"resource\", \"name\": \"icon.bin\", \"rel_path\": \"m.demo_mod/icon.bin\", \"sha256\": \"aa\", \"size\": 8},\n"
-        "    {\"kind\": \"elf\", \"name\": \"module.elf\", \"rel_path\": \"m.demo_mod/module.elf\", \"sha256\": \"bb\", \"size\": 11},\n"
+        "    {\"kind\": \"elf\", \"name\": \"module.elf\", \"rel_path\": \"m.demo_mod/module.elf\", \"sha256\": \"bb\", \"size\": 52},\n"
         "    {\"kind\": \"cmi\", \"name\": \"" TARGET_ID ".cmi\", \"rel_path\": \"m.demo_mod/" TARGET_ID ".cmi\", \"sha256\": \"cc\", \"size\": 9}\n"
         "  ],\n"
         "  \"module_id\": \"demo_mod\",\n"
         "  \"schema\": 1,\n"
         "  \"staging_dir\": \"/data/mass\",\n"
         "  \"target_id\": \"" TARGET_ID "\",\n"
-        "  \"total_bytes\": 28,\n"
+        "  \"total_bytes\": 69,\n"
         "  \"version\": \"1.2.3\"\n"
         "}\n";
-    const char *elf_data = "ELF_PAYLOAD";
     const char *cmi_data = "CMI_BYTES";
     const char *icon_data = "ICONDATA";
     const char *shasums = "aa  m.demo_mod/icon.bin\n";
@@ -510,8 +521,9 @@ static void test_mass_install(void) {
                            (const uint8_t *)store_files_in, (uint32_t)strlen(store_files_in));
     off = append_tar_entry(archive, off, sizeof(archive), "m.demo_mod/icon.bin", '0',
                            (const uint8_t *)icon_data, (uint32_t)strlen(icon_data));
+    uint32_t entry_off = off + 512u + 24u;
     off = append_tar_entry(archive, off, sizeof(archive), "m.demo_mod/module.elf", '0',
-                           (const uint8_t *)elf_data, (uint32_t)strlen(elf_data));
+                           elf_data, sizeof(elf_data));
     off = append_tar_entry(archive, off, sizeof(archive), "m.demo_mod/" TARGET_ID ".cmi", '0',
                            (const uint8_t *)cmi_data, (uint32_t)strlen(cmi_data));
     archive_len = finish_tar(archive, off, sizeof(archive));
@@ -522,14 +534,21 @@ static void test_mass_install(void) {
     results[CMD_ACTIVATE] = RESULT_COMPLETED;
     results[CMD_NATIVE_STAGE] = RESULT_COMPLETED;
     cmd_input = "mass_install demo_mod-1.2.3.mass.tar\n";
+    archive[entry_off] &= 0xfeu; /* even nonzero e_entry */
+    process_install_cmd();
+    assert(command_count == 0 && strstr(g_json_buf, "mass_unpack_failed"));
+    assert(strstr(g_json_buf, "\"last_rc\":-35"));
+    assert_no_extracted_files();
+    archive[entry_off] |= 1u;
+    reset_vfs();
     process_install_cmd();
 
-    assert_vfile_eq(CANOPUS_DIR "/m.demo_mod/module.elf", elf_data);
+    assert_elf_file(CANOPUS_DIR "/m.demo_mod/module.elf");
     assert_vfile_eq(CANOPUS_DIR "/m.demo_mod/" TARGET_ID ".cmi", cmi_data);
     assert_vfile_eq(CANOPUS_DIR "/m.demo_mod/icon.bin", icon_data);
     assert_vfile_eq(CANOPUS_DIR "/m.demo_mod/.store_files",
                     "icon.bin\nmodule.elf\n" TARGET_ID ".cmi\n");
-    assert_vfile_eq(INBOX_DIR "demo_mod.ko.next", elf_data);
+    assert_elf_file(INBOX_DIR "demo_mod.ko.next");
     assert_vfile_eq(INBOX_DIR "demo_mod.cmi.next", cmi_data);
 
     assert(command_count == 5);
@@ -556,7 +575,7 @@ static void test_mass_install(void) {
     off = append_tar_entry(archive, off, sizeof(archive), "manifest.json", '0',
                            (const uint8_t *)manifest_v1, (uint32_t)strlen(manifest_v1));
     off = append_tar_entry(archive, off, sizeof(archive), "m.demo_mod/module.elf", '0',
-                           (const uint8_t *)elf_data, (uint32_t)strlen(elf_data));
+                           elf_data, sizeof(elf_data));
     off = append_tar_entry(archive, off, sizeof(archive), "../evil", '0',
                            (const uint8_t *)"BAD", 3u);
     archive_len = finish_tar(archive, off, sizeof(archive));
@@ -575,7 +594,7 @@ static void test_mass_install(void) {
     off = append_tar_entry(archive, off, sizeof(archive), "manifest.json", '0',
                            (const uint8_t *)manifest_v1, (uint32_t)strlen(manifest_v1));
     off = append_tar_entry(archive, off, sizeof(archive), "m.other_mod/module.elf", '0',
-                           (const uint8_t *)elf_data, (uint32_t)strlen(elf_data));
+                           elf_data, sizeof(elf_data));
     archive_len = finish_tar(archive, off, sizeof(archive));
 
     command_count = 0;
@@ -766,7 +785,9 @@ static void test_preinstalled_modules(void) {
     memset(pkg_tar, 0, sizeof(pkg_tar));
     strcpy((char *)pkg_tar, TAR_ELF_PATH);
     strcpy((char *)pkg_tar + 1024, TAR_CMI_PATH);
-    pkg_tar[124] = pkg_tar[1024 + 124] = '1';
+    strcpy((char *)pkg_tar + 124, "64"); /* octal 52 bytes */
+    memcpy(pkg_tar + 512, elf_data, sizeof(elf_data));
+    pkg_tar[1024 + 124] = '1';
 
     vfiles[1].used = 1;
     c_strcpy_n(vfiles[1].path, sizeof(vfiles[1].path), "/quickapp/preinstall_o65m_core.canopus");
@@ -829,10 +850,18 @@ int main(void) {
     assert(prune_missing_installed());
     assert(find_installed_idx("motion_vg") < 0);
 
-    /* Two one-byte tar members and a zero block. */
+    /* An ELF header, a one-byte receipt and a zero block. */
     strcpy((char *)archive, TAR_ELF_PATH);
     strcpy((char *)archive + 1024, TAR_CMI_PATH);
-    archive[124] = archive[1024 + 124] = '1';
+    strcpy((char *)archive + 124, "64");
+    memcpy(archive + 512, elf_data, sizeof(elf_data));
+    archive[1024 + 124] = '1';
+    assert(!has_thumb_entry(elf_data, 24u));
+    memset(archive + 512 + 24, 0, 4); /* VibMusic 1.2.0 */
+    assert(extract_canopus_pkg(STAGE_DIR "o65m_core.canopus", "o65m_core",
+                               INBOX_DIR "test.ko.next", INBOX_DIR "test.cmi.next") == ERR_ELF_ENTRY);
+    assert(was_unlinked(INBOX_DIR "test.ko.next"));
+    memcpy(archive + 512, elf_data, sizeof(elf_data));
     static char valid_install_cmd[256];
     {
         struct bridge_sha256_ctx sc;

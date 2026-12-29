@@ -24,7 +24,7 @@
 | 通知超级岛排版（反馈 #15） | `o65m_core v1.5.14`（无固件改动） | 已准备补丁 | 收窄展开态通知正文左右显示范围至 `iw - 48`（`24px` 边距），动态同步 `pill_sub_label` 宽度消除横向溢出与左右滑动 |
 | 控制中心与动效管线 | `o65m_core v1.5.0` + HyperOS 4 Liquid Glass v2.1 | 已完成 | 重绘 26 枚控制中心水晶液态玻璃瓦片（含 `battery_around.bin` 边框修复），`o65m_core v1.5.0` 复刻 HyperOS 4 60 FPS 控制中心动画管线与表盘预渲染毛玻璃；禁用有缺陷的 `112×128` 卡片 `S:` 拦截、消除超级岛黑色残留重影，默认稳定保留原厂 OS 3 负一屏小组件 |
 | Canopus 生态与商店 | Supervisor + Native Manager + `canopus_store v1.2.6` | 已发布 | 目标配置升级 `cortex-m55` / `armv8.1-m.main`，193 项符号 100% 通过 Draft7 Schema 校验；Store 新增国内反代优先源（`store-cf.luomu-theend.xyz`）、**表端 eSIM 增量固件 OTA**（30% 电量门禁 + 桥接端分片 SHA-256 + 原子重命名）、禁用/卸载/`uninstall_app.db` 保护与 USTAR `mass_install` |
-| 影音、音频与蓝牙通信 | `video_player v2.1.9` + `music_player v1.3.4` + `rec_export v1.3.0` + `vib_player v1.2.0` + `audio_probe v1.0.0` + `astrolink v0.1.5` | 已完成 | Hantro x170 硬解 + VG-Lite 渲染 + File IPC；`music_player v1.3.4` 修复待机常驻 `500 ms` 定时器与重复 VFS 读取耗电（无固件变更）；`rec_export` 100 KB/s 断点续传与 `/proxy` TLS 卸载；新增 `vib_player`、`audio_probe` 与 `astrolink v0.1.5` |
+| 影音、音频与蓝牙通信 | `video_player v2.1.9` + `music_player v1.3.4` + `rec_export v1.3.0` + `audio_probe v1.0.0` + `astrolink v0.1.5` | 已完成 | Hantro x170 硬解 + VG-Lite 渲染 + File IPC；`music_player v1.3.4` 修复待机常驻 `500 ms` 定时器与重复 VFS 读取耗电（无固件变更）；`rec_export` 100 KB/s 断点续传与 `/proxy` TLS 卸载；新增 `audio_probe` 与 `astrolink v0.1.5` |
 | 性能与体验 | `cpu_freq v2.0.0` + `scrollbar v7.0.2` + `ui_boost.wasm` | 已发布 | 亮屏持续/动态调频迁入原生模块；`ui_boost.wasm` 接入 CI 构建并新增宿主 C 单测；优化 `ui_boost`/`scrollbar`/`o65m_core`/`video_player` 轮询开销 |
 | 健康监测套件 | `sleep_h4 v2.2.2` + `pressure_h4 v1.1.0` + `breath_h4 v1.1.0` + HRV 开放导出与看板 | 已发布 | `sleep_h4 v2.2.2` 支持 7 天睡眠趋势与 V6 JSONL 快照导出；`scripts/hrv_open_export.py` 与 `scripts/hrv_dashboard.py`（及 `hrv_export_server.py`）完整解析并可视化 `sleepSnapshots`；同步发布 `pressure_h4 v1.1.0` 与 `breath_h4 v1.1.0` |
 | 资产与动效工具链 | `port_q65_assets.py` + `port_hyperos4_assets.py` + `liquid_glass_control_center.py` + `svg2vmot.py` | 已完成 | 纯 Python LZ4→RLE 表盘转码与 `q65` RPK 移植；控制中心液态玻璃瓦片生成器；`grasslte` 可选 `os40anim`/音效/科学计算器 RPK 开关；`svg2vmot.py` 三次贝塞尔缓动与 `--inspect` 二进制校验 |
@@ -38,7 +38,7 @@
 1. **HyperOS 4 控制中心 60 FPS 管线与液态玻璃 v2.1 验收**：刷入新版固件并升级 `o65m_core v1.5.0`，检查 26 枚水晶瓦片与 `battery_around.bin` 边框显示、下拉控制中心 60 FPS 动画流畅度与表盘预渲染毛玻璃背景，确认负一屏原厂 OS 3 小组件正常无花屏。
 2. **`astrolink v0.1.5` 激活与 BLE LE CoC 通信实测**：验证开机早启及打开模块商店期间激活 `astrolink` 不再触发 `-1104` / `-1101`，并与手机端建立稳定的双向 L2CAP LE CoC 通信。
 3. **`canopus_store v1.2.6` 表端 eSIM 增量 OTA 验收**：测试国内反代源（`store-cf.luomu-theend.xyz`）拉取 `/ota/manifest.json`、低于 30% 电量拦截提示、下载后桥接端分片 SHA-256 校验与原子落盘流程。
-4. **`vib_player v1.2.0` 与 `audio_probe v1.0.0` 扬声器实机验证**：验证 `audio_probe` 440 Hz 2 秒测试音、硬浮点音量调节与淡出退出，以及 `vib_player` 本地曲库播放、封面、LRC 歌词与手机插件导歌。
+4. **VibMusic 恢复分发前的验证**（反馈 #35）请勿安装 `vib_player v1.2.0`。等待上游修复加载入口和回调栈后，使用新版本验证本地曲库播放、封面、LRC 歌词与手机导歌。扬声器可单独使用 `audio_probe v1.0.0` 测试。
 5. **多模块并发启动与 `-28` 崩溃隔离 / 深睡 MPU 持久化**：同时启用多模块验证 `/data/canopus/load.<id>.dirty` 隔离恢复、锁屏深睡 >= 5 min 唤醒后 `RLAR.PXN=0` 持久化，以及夜间待机功耗曲线。
 6. **`sleep_h4 v2.2.2` V6 JSONL 导出与 `mass_install` / RFCOMM SPP 实机链路**：验证佩戴过夜 7 天趋势导出、离线 `.mass` 推送安装与 `o65m_core` 超级岛交互。
 

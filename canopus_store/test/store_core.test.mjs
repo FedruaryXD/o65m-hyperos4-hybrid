@@ -30,6 +30,13 @@ import {
   buildOtaClearCommand,
 } from '../src/common/store_core.js'
 
+test('rejects incompatible module entries for store and offline installs', () => {
+  for (const last_msg of ['unpack_failed', 'mass_unpack_failed']) {
+    assert.equal(describeBridgeResult({ last_ok: false, last_rc: -35, last_msg }),
+      '模块入口与手表固件不兼容，已阻止安装')
+  }
+})
+
 test('sha256Hex matches FIPS 180-4 test vectors', () => {
   assert.equal(
     sha256Hex(''),

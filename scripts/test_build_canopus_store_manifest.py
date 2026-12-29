@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import tarfile
 from pathlib import Path
 import tempfile
 import unittest
@@ -64,6 +66,34 @@ class TestCanopusStoreManifest(unittest.TestCase):
             (root / "o65m_core-1.2.0.canopus").write_bytes(b"old")
             self.assertIsNone(store_manifest.find_module_binary(root, "o65m_core", "1.3.1"))
 
+    def test_vibmusic_120_is_quarantined(self):
+        path = REPO_ROOT / "canopus/modules/vib-player-o65m/vib_player-1.2.0.canopus"
+        with self.assertRaisesRegex(ValueError, "e_entry=0x0"):
+            store_manifest.check_o65m_entry(path)
+        self.assertIn("vib_player", store_manifest.QUARANTINED_MODULE_IDS)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "quarantined"):
+                store_manifest.write_pages_bundle(
+                    Path(tmp), {"modules": [{"id": "vib_player"}]}, [])
+
+    def test_o65m_entry_header(self):
+        header = bytearray(52)
+        header[:6] = b"\x7fELF\x01\x01"
+        header[16:20] = b"\x01\x00\x28\x00"
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "demo.canopus"
+            for entry in (0x114, 0x115):
+                header[24:28] = entry.to_bytes(4, "little")
+                with tarfile.open(pkg, "w") as archive:
+                    item = tarfile.TarInfo("artifacts/redmi-watch-5-esim-3.110.078/module.elf")
+                    item.size = len(header)
+                    archive.addfile(item, io.BytesIO(header))
+                if entry == 0x115:
+                    store_manifest.check_o65m_entry(pkg)
+                else:
+                    with self.assertRaisesRegex(ValueError, "e_entry=0x114"):
+                        store_manifest.check_o65m_entry(pkg)
+
     def test_build_manifest_and_write_pages_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -81,7 +111,7 @@ class TestCanopusStoreManifest(unittest.TestCase):
                 fname = f"{mod_id}-{ver}.canopus"
                 payload = f"MOCK-CANOPUS-{mod_id}-{ver}".encode("utf-8")
                 (modules_dir / fname).write_bytes(payload)
-                if mod_id not in store_manifest.DEPRECATED_MODULE_IDS:
+                if mod_id not in store_manifest.DEPRECATED_MODULE_IDS | store_manifest.QUARANTINED_MODULE_IDS:
                     expected_files[mod_id] = payload
 
             manifest, items = store_manifest.build_manifest(

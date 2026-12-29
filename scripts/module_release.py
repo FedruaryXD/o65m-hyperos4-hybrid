@@ -11,7 +11,7 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-from scripts.build_canopus_store_manifest import build_manifest, write_pages_bundle
+from scripts.build_canopus_store_manifest import QUARANTINED_MODULE_IDS, build_manifest, write_pages_bundle
 from scripts.generate_release_notes import PUBLISHED_MODULE_DIRS, module_consumers
 from scripts.release_ota import (
     FULL_IMAGES, STABLE_TAG_RE, download_verified, github_assets, published_history,
@@ -273,6 +273,11 @@ def stage_catalog(tag: str, previous: str, changed: set[str], repo: str, pages_u
     prior = {m["id"]: m for m in old["modules"]}
     if len(prior) != len(old["modules"]):
         raise ValueError("Incomplete or unexpected set of module builds")
+    # Retire quarantined binaries when carrying forward the previous catalog.
+    # A resume must preserve the already published catalog byte-for-byte.
+    if not resume:
+        for mid in QUARANTINED_MODULE_IDS:
+            prior.pop(mid, None)
     if resume:
         if not changed <= prior.keys():
             raise ValueError("Incomplete or unexpected set of module builds")

@@ -51,7 +51,7 @@
 | :--- | :--- | :--- |
 | **`o65m_core`** | `v1.5.0` | HyperOS 4 60 FPS Control Center animation pipeline & pre-rendered watchface blur, 26 Liquid Glass v2.1 tiles (`battery_around.bin` rim fix), Q12 frosted glass, Dynamic Pill rounded-corner clipping (no black ghost pill), NotifyBridge, firmware version label, and 6 h MASS GC. |
 | **`astrolink`** | `v0.1.5` | Rust module (`resident-after-activation`, ABI 2). Confirm activation succeeds BOTH while Canopus Store QuickApp is open (no `-1104`) and during early boot before QuickApp framework starts (no `-1101`); confirm BLE peer discovery and bidirectional LE CoC messaging work without eSIM drops. |
-| **`vib_player`** | `v1.1.0` | Rust local speaker music player (`mediad`). Verify local library scan, playlists, cover art, LRC lyrics, companion transfer, and speaker playback (VHAP-to-WAV + MP3/M4A/AAC/OGG/OPUS/WAV/FLAC（支持自动扫描 `/data` 音频文件）). |
+| **`vib_player`** | `v1.2.0` | Quarantined for Feedback #35. Do not install or enable this package. Test its rejection with host mocks only. |
 | **`audio_probe`** | `v1.0.0` | Direct `mediad` (`Music` / `InMedia1`) speaker probe. Verify 440 Hz 2 s WAV test tone plays cleanly, hard-float volume slider adjusts gain without distortion, pause/resume works, and exit fades out cleanly. |
 | **`video_player`** | `v2.1.9` | Hantro x170 H.264/AAC hardware playback & File IPC (`iptv_quickapp`), `probesize` network stream stability, clean `flush eos` teardown, and 600 ms replay cooldown. |
 | **`pressure_h4`** | `v1.1.0` | Launches cleanly; reads stock stress history & daily distribution; renders all 4 visual tiers (relax / mild / moderate / severe) + no-data fallback. Zero idle drain when closed. |
@@ -108,7 +108,7 @@ Run locally from the repository root (`python3` stdlib unless noted):
 - [ ] **Store `disable`/`remove`/`mass_install`/`-28`**: Self-management, USTAR bundle install, and crash quarantine recovery all pass.
 - [ ] **Control Center & `o65m_core` v1.5.0**: 26 Liquid Glass v2.1 tiles (`battery_around.bin` rim clean), 60 FPS CC pull-down animation & pre-rendered watchface blur smooth, stock OS 3 widgets intact, zero black ghost pill on Super Island.
 - [ ] **`astrolink` v0.1.5**: Activates cleanly both with Store open (no `-1104`) and on early boot (no `-1101`); BLE discovery/LE CoC messaging stable.
-- [ ] **`vib_player` v1.2.0 & `audio_probe` v1.0.0**: Speaker output, volume control, pause/resume, and clean fade-out verified.
+- [ ] **`audio_probe` v1.0.0**: Speaker output, volume control, pause/resume, and clean fade-out verified.
 - [ ] **`pressure_h4` v1.1.0 / `breath_h4` v1.1.0 / `sleep_h4` v2.1.0**: All H4 health modules render cleanly; `sleep_hrv_v6_snapshot.jsonl` verified.
 - [ ] **Companion tools**: All tools execute without import/runtime errors (`preflight_o65m.py` exits `0`).
 - [ ] **Connectivity**: eSIM cellular, Bluetooth, and GPS/GNSS remain stable during normal wear.

@@ -693,7 +693,17 @@ static int skip_bytes(int fd, uint32_t len) {
     return 0;
 }
 
-static int copy_exact_to_file(int sfd, const char *dst, uint32_t len) {
+/* o65m insmod calls textalloc + e_entry directly for ET_REL. An even
+ * address faults before the module can register (Feedback #35). */
+#define ERR_ELF_ENTRY (-35)
+static int has_thumb_entry(const uint8_t *elf, uint32_t size) {
+    return size >= 52u && get_u32le(elf) == 0x464c457fu &&
+           elf[4] == 1u && elf[5] == 1u && /* ELF32, little endian */
+           get_u16le(elf + 16) == 1u && get_u16le(elf + 18) == 40u &&
+           (elf[24] & 1u) != 0u;
+}
+
+static int copy_exact_to_file(int sfd, const char *dst, uint32_t len, int is_elf) {
     uint32_t mode = 0666u;
     int dfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, &mode);
     if (dfd < 0) return -11;
@@ -703,6 +713,11 @@ static int copy_exact_to_file(int sfd, const char *dst, uint32_t len) {
         if (read_exact(sfd, g_copy_buf, chunk) != (int)chunk) {
             close(dfd);
             return -12;
+        }
+        if (is_elf && rem == len && !has_thumb_entry(g_copy_buf, chunk)) {
+            close(dfd);
+            unlink(dst);
+            return ERR_ELF_ENTRY;
         }
         uint32_t off = 0;
         while (off < chunk) {
@@ -840,7 +855,7 @@ static int extract_canopus_pkg(const char *pkg_path,
         }
 
         if (out_path) {
-            int cr = copy_exact_to_file(sfd, out_path, fsize);
+            int cr = copy_exact_to_file(sfd, out_path, fsize, out_path == ko_dst);
             if (cr < 0) {
                 err = cr;
                 break;
@@ -1207,7 +1222,16 @@ static int extract_mass_bundle(const char *bundle_path,
             break;
         }
         total_payload += fsize;
-        if (c_streq(base, "module.elf")) got_elf = 1;
+        if (c_streq(base, "module.elf")) {
+            /* Reject before pass 2 can overwrite an installed module's resources. */
+            if (fsize < 52u || read_exact(sfd, g_copy_buf, 52u) != 52 ||
+                !has_thumb_entry(g_copy_buf, 52u)) {
+                err = ERR_ELF_ENTRY;
+                break;
+            }
+            fsize -= 52u;
+            got_elf = 1;
+        }
         if (c_streq(base, TARGET_ID ".cmi")) got_cmi = 1;
 
         if (skip_bytes(sfd, fsize + pad) < 0) {
@@ -1268,7 +1292,7 @@ static int extract_mass_bundle(const char *bundle_path,
             uint32_t dp = append_str(dst_path, 0u, sizeof(dst_path), mod_dir);
             dp = append_str(dst_path, dp, sizeof(dst_path), "/");
             append_str(dst_path, dp, sizeof(dst_path), base);
-            int cr = copy_exact_to_file(sfd, dst_path, fsize);
+            int cr = copy_exact_to_file(sfd, dst_path, fsize, c_streq(base, "module.elf"));
             if (cr < 0) {
                 err = cr;
                 break;

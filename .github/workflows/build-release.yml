@@ -370,8 +370,6 @@ jobs:
           test -f "release_assets/audio_probe-${AUDIO_PROBE_VER}.canopus"
           MUSIC_PLAYER_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("canopus/modules/music-player-o65m/Canopus.toml", "rb"))["module"]["version"])')
           test -f "release_assets/music_player-${MUSIC_PLAYER_VER}.canopus"
-          VIB_PLAYER_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("canopus/modules/vib-player-o65m/Canopus.toml", "rb"))["module"]["version"])')
-          test -f "release_assets/vib_player-${VIB_PLAYER_VER}.canopus"
 
       - name: Build Canopus Store manifest & Cloudflare Pages bundle
         if: env.TAG != ''
@@ -779,12 +777,13 @@ jobs:
               --output "out_canopus/music_player-${MUSIC_PLAYER_VER}.canopus"
             "$CANOPUS_BIN" package verify "out_canopus/music_player-${MUSIC_PLAYER_VER}.canopus"
           fi
-          if should_build vib_player; then
-            VIB_PLAYER_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("canopus/modules/vib-player-o65m/Canopus.toml", "rb"))["module"]["version"])')
-            cp "canopus/modules/vib-player-o65m/vib_player-${VIB_PLAYER_VER}.canopus" \
-              "out_canopus/vib_player-${VIB_PLAYER_VER}.canopus"
-            "$CANOPUS_BIN" package verify "out_canopus/vib_player-${VIB_PLAYER_VER}.canopus"
-          fi
+          # Stock o65m insmod ignores .init_array for ET_REL (Feedback #35).
+          python3 - <<'PY'
+          from pathlib import Path
+          from scripts.build_canopus_store_manifest import check_o65m_entry
+          for package in Path("out_canopus").glob("*.canopus"):
+              check_o65m_entry(package)
+          PY
           ls -lh out_canopus/
 
       - name: Upload Canopus Supervisor & i18n artifact

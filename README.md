@@ -20,14 +20,14 @@
 - **2 款 HyperOS 4 杂交固件 + 液态玻璃控制中心**：仅保留 **`os4`（公开主力版）** 与 **`os4_private`（极客满血版）** 两款，全线标配全量 HyperOS 4 视听与原生 App 资源（含 **829 枚全量零解压热图标 + 255 KB 字体缓存 + 内置 2.97 MiB 精简 OS 4 呼吸动画 + 26 枚 HyperOS 4 Liquid Glass v2.1 控制中心水晶玻璃瓦片与 `battery_around.bin` 边框修复**，负一屏稳定保留原厂 OS 3 小组件）、上游 Canopus Supervisor + 多语言包（`canopus_i18n.bin`）、低功耗 24h HRV 后台与完整 GNSS 修复，并提供 `< 25 MiB` 的 `*_code_slim.zip` 同档增量包。
 - **超越原厂的 `o65m_core v1.5.0` 核心引擎与快应用 SDK**：四合一原生引擎集齐 **HyperOS 4 60 FPS 控制中心动画管线与表盘预渲染毛玻璃背景、Q12 实时液态玻璃（零残影圆角裁切）、VelaMotion 60 FPS VG-Lite 矢量动效、超级岛 2.0 声明式交互浮窗（支持进度条、双快捷按钮与媒体活态岛）、软墓碑/分层后台租约、当前固件发布标签/变体识别、隐藏原生截屏与 6 小时传输残留自动 GC**，并配套官方 `o65m_core_sdk.js` 及三款自研快应用参考样例。
 - **全链路深度续航治理**：Canopus Supervisor 升级事件驱动低功耗定时器，解除原 10 ms 定时器锁死 XRing AP `10.1 ms` 深睡门槛；固件全线关闭 `offline_log`、静音 `dvfs_cpufreq_notifier` 调频日志、设置 `OFONO_RIL_TRACE=0`，移除固件级快应用后台保活/8 ms 触控轮询，并由独立模块 `cpu_freq v2.0.0`（原生 `cpufreq_qos`，100% eSIM 安全）承接按需亮屏调频。
-- **影音、音频与扩展生态**：内置硬件视频播放服务（`video_player v2.1.9`，支持本地 MP4、IPTV 与在线直播流畅播放）、录音机直连手机 Termux 高速导出（`rec_export v1.3.0`，提速 5–8 倍支持断点续传），以及社区测试模块 **`astrolink v0.1.5`**（BLE L2CAP LE CoC 蓝牙直连通信）、**`vib_player v1.2.0`**（本地扬声器音乐播放器）与 **`audio_probe v1.0.0`**（`mediad` 纯音频扬声器探针）。
+- **影音、音频与扩展生态**：内置硬件视频播放服务（`video_player v2.1.9`，支持本地 MP4、IPTV 与在线直播流畅播放）、录音机直连手机 Termux 高速导出（`rec_export v1.3.0`，提速 5–8 倍支持断点续传），以及社区测试模块 **`astrolink v0.1.5`**（BLE L2CAP LE CoC 蓝牙直连通信）、**`music_player v1.3.4`**（本地扬声器音乐播放器）与 **`audio_probe v1.0.0`**（`mediad` 纯音频扬声器探针）。
 - **防变砖安全模式**：内置开机错峰启动、单模块崩溃面包屑隔离（`-28`）与三连异常重启自动熔断，遇到插件冲突会自动退回纯净原厂系统开机，不会变砖；`cpc_boot_init` 开机自动清理 `/data/app/system/uninstall_app.db` 防止商店/管理器图标被误删。
 
 ### 近期突破（`v2.2.0 ~ v2.2.8`）
 
 - **HyperOS 4 控制中心 60 FPS 管线与液态玻璃 v2.1**：重绘 26 枚控制中心水晶边框瓦片（含 `battery_around.bin` 边框修复），`o65m_core v1.5.0` 复刻 HyperOS 4 控制中心 60 FPS 动画与表盘预渲染毛玻璃背景，同时保留稳定的原厂 OS 3 负一屏小组件并彻底修复 `v1.4.13` 小部件卡片花屏与超级岛黑色残留重影。
 - **表端 eSIM 增量固件 OTA 与国内加速源**：`canopus_store v1.2.4 ~ v1.2.6` 接入 `store-cf.luomu-theend.xyz` 国内反代优先源与表端增量 OTA（30% 电量门禁、`reqId` 防竞态、桥接端分片 SHA-256 校验与原子重命名，并优化商店 UI 内存与重绘开销）。
-- **Rust 原生模块与音频生态落地**：`astrolink v0.1.5`（修复激活期 `-1104` / `-1101` 拦截）、`vib_player v1.2.0`（移植自 vibplayer 的 o65m 扬声器本地音乐播放器）与 `audio_probe v1.0.0`（`mediad` 纯音频管线实机探针）均已接入 Canopus Store 与 CI 构建。
+- **Rust 原生模块与音频生态落地**：`astrolink v0.1.5`（修复激活期 `-1104` / `-1101` 拦截）与 `audio_probe v1.0.0`（`mediad` 纯音频管线实机探针）均已接入 Canopus Store 与 CI 构建。**请勿安装 VibMusic 1.2.0**，该预编译包可能引发重启，已暂停分发（[反馈 #35](analysis/VIB_PLAYER_120_REBOOT_AUDIT.md)）。
 - **HyperOS 4 原生健康前端矩阵**：`sleep_h4 v2.2.2`（近 7 日睡眠趋势 + V6 JSONL 快照导出）、`pressure_h4 v1.1.0`（压力/情绪四档视觉）与 `breath_h4 v1.1.0`（三种呼吸节奏与 ABI 2 触觉引导）。
 - **开发者工具链与验证基线**：完成 MPU 深睡唤醒 `RLAR.PXN=0` 持久化静态审计（[analysis/O65M-MPU-DEEPSLEEP-AUDIT.md](analysis/O65M-MPU-DEEPSLEEP-AUDIT.md)），提供 `MASS` 离线打包推送（`scripts/pack_mass_module.py` / `scripts/push_mass_module.py`）、蓝牙 RFCOMM SPP 控制台（`scripts/rfcomm_console.py`）、`q65` 表盘 LZ4→RLE 转码与单命令发布前体检 `scripts/preflight_o65m.py`。
 
@@ -40,7 +40,7 @@
 | **空间与资源效率** | 应用/表盘上限 20 个，预留 350 MB，`breath.res` 臃肿占 19.25 MiB | 资源分区独立 | 上限扩至 **256 个**、释放预留至 32 MB；通过 EGMI 索引去重与无损裁剪将 OS 4 `breath.res` 压至 **2.97 MiB**（狂省 16.28 MiB），并内置 **6 小时传输残留自动 GC** |
 | **快应用后台与生态** | 仅原厂音乐有 60s 后台槽位，普通快应用退后台即死，无 `@system.notification` | 同样对第三方快应用严格封闭 | **超越原厂 OS 4**：Canopus 原生 C/Rust 插件生态（11 款商店发布模块）+ 表端 eSIM 增量 OTA + 官方 `o65m_core_sdk.js` **软墓碑 / 16 槽零功耗托管后台 / 限时租约**，兼顾多任务与续航 |
 | **健康与专业数据** | 仅基础心率/压力，无开放 HRV 原始记录 | 封闭生态，不支持导出至专业训练平台 | 内置低功耗独立沙箱 **`hrv_daemon.wasm`**（默认节能单路 PPG / 睡眠 30m · 清醒 60m + 息屏 `screen_status0` `poll()` 零唤醒，可切双路融合）与 HyperOS 4 健康前端三件套（`sleep_h4 v2.2.2` / `pressure_h4 v1.1.0` / `breath_h4 v1.1.0`），配套 Docker 趋势看板一键导出 **Intervals.icu / Apple Health / Health Connect** |
-| **定位、影音与实用性** | 第三方快应用 GPS 丢帧/海拔锁死；蓝牙导录音极慢；无硬件视频播放 | 同平台受限，无第三方硬件视频服务 | 彻底修复 GNSS 静止/海拔/EPO；内置 **Hantro x170 硬件视频播放服务**（`video_player v2.1.9`，本地 MP4 / IPTV / B 站流媒体）、**`rec_export v1.3.0` 高速录音导出**（提速 5–8 倍，支持断点续传）及 **`vib_player v1.2.0` / `astrolink v0.1.5`** 扩展能力 |
+| **定位、影音与实用性** | 第三方快应用 GPS 丢帧/海拔锁死；蓝牙导录音极慢；无硬件视频播放 | 同平台受限，无第三方硬件视频服务 | 彻底修复 GNSS 静止/海拔/EPO；内置 **Hantro x170 硬件视频播放服务**（`video_player v2.1.9`，本地 MP4 / IPTV / B 站流媒体）、**`rec_export v1.3.0` 高速录音导出**（提速 5–8 倍，支持断点续传）及 **`music_player v1.3.4` / `astrolink v0.1.5`** 扩展能力 |
 
 ## 按身份选择入口
 

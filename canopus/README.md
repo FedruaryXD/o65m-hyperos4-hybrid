@@ -39,7 +39,7 @@ All 11 published modules are built/verified in `.github/workflows/build-release.
 - `breath_h4` `v1.1.0` (`canopus/modules/breath-h4-o65m/`): HyperOS 4 native guided breathing app with ABI 2 haptics
 - `astrolink` `v0.1.3` (`canopus/modules/astrolink-o65m/`, Rust): Companion BLE discovery & bidirectional L2CAP LE CoC link (`resident-after-activation`, fixed `-1104`/`-1101` activation guards)
 - `audio_probe` `v1.0.0` (`canopus/modules/audio-probe-o65m/`): Direct `mediad` (`Music` / `InMedia1`) speaker audio pipeline probe with built-in 440 Hz 2 s WAV test tone
-- `vib_player` `v1.2.0` (`canopus/modules/vib-player-o65m/`, Rust): Local speaker music player ported from vibplayer (library, playlists, covers, LRC lyrics, VHAP-to-WAV + MP3/M4A/AAC/OGG/OPUS/WAV/FLAC（支持自动扫描 `/data` 音频文件） via `mediad`)
+- **Do not install `vib_player` 1.2.0.** The archived prebuilt can cause a reboot during load. See the [Feedback #35 audit](../analysis/VIB_PLAYER_120_REBOOT_AUDIT.md).
 
 ### Archived / Reference Modules (5, not published to Store)
 - `hrv_engine` (`v2.1.2`), `frosted_glass` (`v1.1.1`), `motion_vg` (`v0.5.1`), `notify_bridge` (`v0.1.1`), `vglite_demo` (`v1.0.3`): Superseded by `o65m_core` / pre-baked `hrv_daemon.wasm`, kept in-repo for archival reference only.

@@ -176,13 +176,15 @@ class Publication(unittest.TestCase):
             self.addCleanup(mock.stop)
             setattr(self, name, mock.start())
 
-    def stage(self, version_code=2):
+    def stage(self, version_code=2, quarantined=False):
         url = "https://github.com/org/repo/releases/download/v2.7.1/music_player-1.0.0.canopus"
         self.files["music_player-1.0.0.canopus"] = self.original
         old = dict(schema=1, target="watch", release_tag="v2.7.2", modules=[
             dict(id="music_player", version="1.0.0", version_code=1, size=len(self.original),
                  filename="music_player-1.0.0.canopus", sha256=self.digest, github_url=url),
             dict(id="sleep_h4", version="2.0.0", version_code=1)])
+        if quarantined:
+            old["modules"].append(dict(id="vib_player", version="1.2.0", version_code=27))
         self.files[release.CATALOG] = json.dumps(old).encode()
         new = dict(schema=1, target="watch", release_tag="v2.7.3", modules=[
             dict(id="sleep_h4", version="2.0.1", version_code=version_code,
@@ -208,6 +210,11 @@ class Publication(unittest.TestCase):
         self.assertEqual((self.pages / "modules" / item["filename"]).read_bytes(), self.original)
         self.assertEqual(item["sha256"], self.digest)
         self.assertEqual(self.download_verified.call_args.args[0], "v2.7.1")
+
+    def test_selective_release_drops_quarantined_prior_package(self):
+        self.stage(quarantined=True)
+        catalog = json.loads((self.out / release.CATALOG).read_bytes())
+        self.assertEqual({m["id"] for m in catalog["modules"]}, {"music_player", "sleep_h4"})
 
     def test_stale_version_code_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "version_code"):
