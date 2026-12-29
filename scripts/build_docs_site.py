@@ -711,7 +711,7 @@ export default {
         const contentType = inferContentType(filename, rawFileCT);
         if (!isAllowedUpload(filename, contentType)) {
           return jsonResp(
-            { error: "UNSUPPORTED_FILE_TYPE", message: "仅支持日志 (.log/.txt/.json/.zip/.gz/.dmp/.dirty 等) 及图片 (.png/.jpg/.webp/.gif)" },
+            { error: "UNSUPPORTED_FILE_TYPE", message: "仅支持星历 (.arh)、日志 (.log/.txt/.json/.zip/.gz/.dmp/.dirty 等) 及图片 (.png/.jpg/.webp/.gif)" },
             400
           );
         }
@@ -739,10 +739,10 @@ export default {
             const fwText = coreVersion ? `${baseFw} / core ${coreVersion}`.slice(0, 64) : baseFw.slice(0, 64);
             const verLine = `系统版本：${baseFw}` + (coreVersion ? `｜o65m_core：${coreVersion}` : "");
             const nickText = nickname || "手表一键上传";
-            const isElpoOnly = category === "ephemeris";
-            const autoTitle = isElpoOnly ? `[原厂星历] 批次 ${batchId}` : `[手表日志] 批次 ${batchId}`;
-            const autoBody = isElpoOnly
-              ? `通过手表 BleNet 一键收集上传的原厂 ELPO 星历样本（批次号：${batchId}｜${verLine}）。点击下方附件可直接下载用于同历元比对研究。`
+            const isElpoSample = category === "ephemeris";
+            const autoTitle = isElpoSample ? `[星历样本] 批次 ${batchId}` : `[手表日志] 批次 ${batchId}`;
+            const autoBody = isElpoSample
+              ? `通过手表 BleNet 上传的本机 ELPO 星历样本，来源待核实（批次号：${batchId}｜${verLine}）。点击下方附件可直接下载用于同历元比对研究。`
               : `通过手表 BleNet 一键上传的诊断日志（批次号：${batchId}｜${verLine}）。点击下方附件可直接下载排查；如需补充问题描述，可在上方表单填入批次号关联。`;
             const ins = await db
               .prepare(
@@ -1224,10 +1224,10 @@ def render_feedback_page(github_repo: str) -> str:
         </div>
         <div class="fb-upload-box" id="fb-dropzone">
           <div class="fb-upload-row">
-            <label class="fb-upload-btn" for="fb-file-input">📎 上传日志或截图（单文件 ≤ 25 MB）</label>
-            <input id="fb-file-input" type="file" multiple style="display:none;" accept="image/*,.log,.txt,.json,.csv,.zip,.gz,.tar,.tgz,.dmp,.bin,.dirty,.out,.err">
+            <label class="fb-upload-btn" for="fb-file-input">📎 上传日志、星历或截图（单文件 ≤ 25 MB）</label>
+            <input id="fb-file-input" type="file" multiple style="display:none;" accept="image/*,.log,.txt,.json,.csv,.zip,.gz,.tar,.tgz,.dmp,.bin,.arh,.dirty,.out,.err">
             <input id="fb-batch" class="field-input" type="text" maxlength="48" style="max-width:240px;padding:7px 10px;font-size:13px;" placeholder="关联手表批次号（选填，如 w_179...）">
-            <span id="fb-up-stat" style="font-size:12.5px;color:var(--muted);">支持图片及崩溃/耗电/模块日志，最多附带 10 个文件</span>
+            <span id="fb-up-stat" style="font-size:12.5px;color:var(--muted);">支持图片、ELPO 星历 (.arh) 及崩溃/耗电/模块日志，最多附带 10 个文件</span>
           </div>
           <div id="fb-up-list" class="fb-upload-list"></div>
         </div>
@@ -1275,7 +1275,7 @@ def render_feedback_page(github_repo: str) -> str:
     var upStatEl = document.getElementById("fb-up-stat");
     var kindLabel = {{ bug: "🐛 Bug", feature: "✨ 许愿", question: "❓ 求助" }};
     var statusLabel = {{ open: "待处理", in_progress: "处理中", done: "已完成", wontfix: "暂不计划" }};
-    var catLabel = {{ crash: "崩溃", power: "耗电", canopus: "模块", image: "图片", log: "日志", other: "附件" }};
+    var catLabel = {{ crash: "崩溃", power: "耗电", canopus: "模块", ephemeris: "星历", image: "图片", log: "日志", other: "附件" }};
 
     function esc(s) {{
       return String(s || "").replace(/[&<>"']/g, function (c) {{
@@ -1506,7 +1506,7 @@ def render_feedback_page(github_repo: str) -> str:
             form.reset();
             uploadedAtts = [];
             renderUploadedChips();
-            upStatEl.textContent = "支持图片及崩溃/耗电/模块日志，最多附带 10 个文件";
+            upStatEl.textContent = "支持图片、ELPO 星历 (.arh) 及崩溃/耗电/模块日志，最多附带 10 个文件";
             upStatEl.style.color = "var(--muted)";
             loadList();
           }} else {{

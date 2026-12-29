@@ -808,6 +808,22 @@ static int rec_build_path(char *out, uint32_t cap, const char *name)
         pos = rec_append_str(out, pos, cap, leaf);
         return pos + 1u < cap;
     }
+    /* Feedback-only aliases must never resolve for recorder operations. */
+    if (rec_starts_with(name, LOG_PFX_ELPO)) {
+        return 0;
+    }
+    pos = rec_append_str(out, pos, cap, REC_DIR_PATH);
+    pos = rec_append_str(out, pos, cap, "/");
+    pos = rec_append_str(out, pos, cap, name);
+    return pos + 1u < cap;
+}
+
+static int rec_build_push_path(char *out, uint32_t cap, const char *name, int feedback)
+{
+    uint32_t pos = 0u;
+    if (!feedback || !rec_starts_with(name, LOG_PFX_ELPO)) {
+        return rec_build_path(out, cap, name);
+    }
     if (rec_streq(name, "elpo_gps_gr.arh")) {
         pos = rec_append_str(out, pos, cap, ELPO_GPS_GR_PATH);
         return pos + 1u < cap;
@@ -820,10 +836,12 @@ static int rec_build_path(char *out, uint32_t cap, const char *name)
         pos = rec_append_str(out, pos, cap, ELPO_GAL_PATH);
         return pos + 1u < cap;
     }
-    pos = rec_append_str(out, pos, cap, REC_DIR_PATH);
-    pos = rec_append_str(out, pos, cap, "/");
-    pos = rec_append_str(out, pos, cap, name);
-    return pos + 1u < cap;
+    return 0;
+}
+
+static int rec_elpo_size_ok(uint32_t sz)
+{
+    return sz >= 72u && sz <= REC_ELPO_MAX_BYTES && (sz % 72u) == 0u;
 }
 
 static uint32_t rec_file_size(const char *path)
@@ -1059,15 +1077,15 @@ static void rec_enum_logs_masked(uint8_t mask, rec_log_enum_cb_t cb, void *ud)
     if (mask & REC_FB_MASK_ELPO) {
         uint32_t sz;
         sz = rec_file_size(ELPO_GPS_GR_PATH);
-        if (sz >= 72u && sz <= REC_ELPO_MAX_BYTES && (sz % 72u) == 0u) {
+        if (rec_elpo_size_ok(sz)) {
             cb("elpo_gps_gr.arh", sz, ud);
         }
         sz = rec_file_size(ELPO_BDS_PATH);
-        if (sz >= 72u && sz <= REC_ELPO_MAX_BYTES && (sz % 72u) == 0u) {
+        if (rec_elpo_size_ok(sz)) {
             cb("elpo_bds.arh", sz, ud);
         }
         sz = rec_file_size(ELPO_GAL_PATH);
-        if (sz >= 72u && sz <= REC_ELPO_MAX_BYTES && (sz % 72u) == 0u) {
+        if (rec_elpo_size_ok(sz)) {
             cb("elpo_gal.arh", sz, ud);
         }
     }
@@ -1700,14 +1718,15 @@ static void rec_start_next_push(void)
 
     while (g_rec.push_index < g_rec.push_total) {
         fname = g_rec.push_queue[g_rec.push_index];
-        if (!rec_build_path(g_rec.curl_src_path, (uint32_t)sizeof(g_rec.curl_src_path), fname)) {
+        if (!rec_build_push_path(g_rec.curl_src_path, (uint32_t)sizeof(g_rec.curl_src_path),
+                                 fname, g_rec.push_is_feedback)) {
             g_rec.push_fail++;
             if (!g_rec.push_is_feedback) rec_fail_add(fname);
             g_rec.push_index++;
             continue;
         }
         fsz = rec_file_size(g_rec.curl_src_path);
-        if (fsz == 0u) {
+        if (fsz == 0u || (rec_starts_with(fname, LOG_PFX_ELPO) && !rec_elpo_size_ok(fsz))) {
             g_rec.push_fail++;
             if (!g_rec.push_is_feedback) rec_fail_add(fname);
             g_rec.push_index++;
@@ -3442,7 +3461,7 @@ static int32_t render_feedback_ui(const struct canopus_context_v1 *ctx,
     rec_fmt_cat_summary(g_rec.ui_fb_canopus_sub, (uint32_t)sizeof(g_rec.ui_fb_canopus_sub),
                         g_rec.scan_canopus_count, g_rec.scan_canopus_bytes, "/data/canopus 暂无模块日志");
     rec_fmt_cat_summary(g_rec.ui_fb_elpo_sub, (uint32_t)sizeof(g_rec.ui_fb_elpo_sub),
-                        g_rec.scan_elpo_count, g_rec.scan_elpo_bytes, "/data/user/gps 暂无原厂星历");
+                        g_rec.scan_elpo_count, g_rec.scan_elpo_bytes, "/data/user/gps 暂无本机星历");
 
     running = (g_rec.push_state == REC_PUSH_RUNNING || g_rec.curl_pid > 0) ? 1u : 0u;
     g_rec.ui_stat_buf[0] = '\0';
@@ -3522,7 +3541,7 @@ static int32_t render_feedback_ui(const struct canopus_context_v1 *ctx,
     }
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_switch_row_props_v1 sw_e = {
-            sizeof(sw_e), "原厂星历 (ELPO)", rec_strlen("原厂星历 (ELPO)"),
+            sizeof(sw_e), "本机星历 (ELPO)", rec_strlen("本机星历 (ELPO)"),
             g_rec.ui_fb_elpo_sub, rec_strlen(g_rec.ui_fb_elpo_sub),
             EV_FB_TOGGLE_ELPO, (uint8_t)((g_rec.fb_sel_mask & REC_FB_MASK_ELPO) ? 1u : 0u), 1u
         };
@@ -3859,11 +3878,11 @@ static int32_t render_ui(const struct canopus_context_v1 *ctx,
     }
     rec_fmt_cat_summary(g_rec.ui_fb_elpo_sub, (uint32_t)sizeof(g_rec.ui_fb_elpo_sub),
                         g_rec.scan_elpo_count, g_rec.scan_elpo_bytes,
-                        "/data/user/gps 暂无原厂星历");
+                        "/data/user/gps 暂无本机星历");
     if (rc == CANOPUS_UI_OK) {
         struct canopus_ui_action_row_props_v1 act_elpo = {
             sizeof(act_elpo),
-            "原厂星历收集上传 (BleNet)", rec_strlen("原厂星历收集上传 (BleNet)"),
+            "上传星历至反馈站", rec_strlen("上传星历至反馈站"),
             g_rec.ui_fb_elpo_sub, rec_strlen(g_rec.ui_fb_elpo_sub),
             EV_FB_UPLOAD_ELPO,
             (g_rec.scan_elpo_count > 0u && g_rec.push_state != REC_PUSH_RUNNING && g_rec.curl_pid <= 0) ? 1u : 0u
