@@ -1,6 +1,8 @@
 """Regression tests for independent store and firmware releases. No network required."""
 import hashlib
 import json
+import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -99,6 +101,26 @@ class Routing(unittest.TestCase):
         workflow = Path(release.WORKFLOW).read_text()
         altered = workflow.replace("--preinstall-module", "--changed-module")
         self.assertNotEqual(release.firmware_recipe(workflow), release.firmware_recipe(altered))
+        altered_module = workflow.replace("CANOPUS_WERROR=1", "CANOPUS_WERROR=0")
+        self.assertNotEqual(release.firmware_recipe(workflow), release.firmware_recipe(altered_module))
+        altered_target = workflow.replace("thumbv8m.main-none-eabi", "thumbv7em-none-eabi")
+        self.assertNotEqual(release.firmware_recipe(workflow), release.firmware_recipe(altered_target))
+
+    def test_selective_canopus_build_covers_all_modules_and_valid_bash(self):
+        import yaml
+
+        steps = yaml.safe_load(Path(release.WORKFLOW).read_text())["jobs"]["build-canopus-module"]["steps"]
+        rust = next(s for s in steps if s.get("name") == "Install Rust toolchain")
+        self.assertEqual(rust.get("if"), release.RUST_TOOLCHAIN_IF)
+        build = next(s for s in steps if s.get("name", "").startswith("Build canopus-cli"))
+        self.assertEqual(build.get("env"), release.SELECTIVE_BUILD_ENV)
+        guards = set(re.findall(r"^if should_build ([a-z0-9_]+); then$", build["run"], flags=re.MULTILINE))
+        self.assertEqual(guards, set(release.MODULES.values()))
+        # Every symbol copy must remain outside selective guards so cross-module symbols stay available.
+        self.assertIn("cp canopus/modules/video-player-o65m/symbols/*.json", build["run"])
+        self.assertIn("cp canopus/modules/o65m-core-o65m/symbols/*.json", build["run"])
+        self.assertIn("cp canopus/modules/audio-probe-o65m/symbols/*.json", build["run"])
+        subprocess.run(["bash", "-n"], input=build["run"], text=True, check=True)
 
     @patch("scripts.module_release.published_history")
     @patch("scripts.module_release.subprocess.check_output")
@@ -234,6 +256,106 @@ class Publication(unittest.TestCase):
     def test_resume_rejects_non_module_release(self):
         with self.assertRaisesRegex(ValueError, "Existing release"):
             self.resume(extra=True)
+
+    def test_selective_builds_stage_without_rebuilding_unchanged_modules(self):
+        repo_root = self.root / "repo"
+        for folder, mod_id, ver, code in [
+            ("music-player-o65m", "music_player", "1.3.4", 9),
+            ("sleep-h4-o65m", "sleep_h4", "2.2.3", 12),
+        ]:
+            toml_path = repo_root / "canopus" / "modules" / folder / "Canopus.toml"
+            toml_path.parent.mkdir(parents=True)
+            toml_path.write_text(
+                f'[module]\nid = "{mod_id}"\nversion = "{ver}"\nversion_code = {code}\ndescription = "test"\n'
+            )
+
+        music_url = "https://github.com/org/repo/releases/download/v2.7.1/music_player-1.3.4.canopus"
+        self.files["music_player-1.3.4.canopus"] = self.original
+        old = dict(
+            schema=1, target="redmi-watch-5-esim-3.110.078", release_tag="v2.7.1",
+            modules=[
+                dict(id="music_player", version="1.3.4", version_code=9, size=len(self.original),
+                     filename="music_player-1.3.4.canopus", sha256=self.digest,
+                     pages_path="modules/music_player-1.3.4.canopus", github_url=music_url),
+                dict(id="sleep_h4", version="2.2.2", version_code=11, size=len(self.original),
+                     filename="sleep_h4-2.2.2.canopus", sha256=self.digest,
+                     pages_path="modules/sleep_h4-2.2.2.canopus",
+                     github_url="https://github.com/org/repo/releases/download/v2.7.1/sleep_h4-2.2.2.canopus"),
+            ],
+        )
+        self.files[release.CATALOG] = json.dumps(old).encode()
+
+        builds = self.root / "selective_builds"
+        builds.mkdir()
+        new_sleep = b"new-sleep-package"
+        (builds / "sleep_h4-2.2.3.canopus").write_bytes(new_sleep)
+        cache = self.root / "selective_cache"
+        cache.mkdir()
+
+        updates = release.stage_catalog(
+            "v2.7.2", "v2.7.1", {"sleep_h4"}, "org/repo", "https://example.pages.dev",
+            builds, self.out, self.pages, cache, repo_root=repo_root,
+        )
+        self.assertEqual(updates, ["- `sleep_h4` → `2.2.3`"])
+        self.assertEqual({p.name for p in self.out.iterdir()}, {release.CATALOG, "sleep_h4-2.2.3.canopus"})
+        store = json.loads((self.pages / "manifest.json").read_bytes())
+        by_id = {m["id"]: m for m in store["modules"]}
+        self.assertEqual(set(by_id), {"music_player", "sleep_h4"})
+        self.assertEqual(by_id["music_player"]["github_url"], music_url)
+        self.assertEqual(by_id["music_player"]["sha256"], self.digest)
+        self.assertEqual((self.pages / "modules" / "music_player-1.3.4.canopus").read_bytes(), self.original)
+        self.assertEqual((self.pages / "modules" / "sleep_h4-2.2.3.canopus").read_bytes(), new_sleep)
+
+        # Missing changed build fails fast.
+        empty_builds = self.root / "empty_builds"
+        empty_builds.mkdir()
+        cache2 = self.root / "cache2"
+        cache2.mkdir()
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            release.stage_catalog(
+                "v2.7.2", "v2.7.1", {"sleep_h4"}, "org/repo", "https://example.pages.dev",
+                empty_builds, self.root / "rel2", self.root / "pages2", cache2,
+                repo_root=repo_root,
+            )
+
+        # Resume succeeds even with an empty builds directory.
+        published = json.loads((self.out / release.CATALOG).read_bytes())
+        v272_files = {
+            release.CATALOG: (self.out / release.CATALOG).read_bytes(),
+            "SHA256SUMS.txt": b"",
+            "sleep_h4-2.2.3.canopus": new_sleep,
+        }
+        self.files = dict(v272_files, **{"music_player-1.3.4.canopus": self.original})
+        resume_pages = self.root / "resume_pages"
+        resume_cache = self.root / "resume_cache"
+        resume_cache.mkdir()
+        with patch.object(
+            release, "github_assets",
+            side_effect=lambda _t: [
+                dict(name=k, size=len(v), digest="sha256:" + hashlib.sha256(v).hexdigest())
+                for k, v in v272_files.items()
+            ],
+        ):
+            release.stage_catalog(
+                "v2.7.2", "v2.7.1", {"sleep_h4"}, "org/repo", "https://example.pages.dev",
+                empty_builds, self.root / "resume_rel", resume_pages, resume_cache,
+                resume=True, repo_root=repo_root,
+            )
+        self.assertEqual(json.loads((resume_pages / "manifest.json").read_bytes()), published)
+        self.assertEqual((resume_pages / "modules" / "sleep_h4-2.2.3.canopus").read_bytes(), new_sleep)
+
+        # Bumping an unchanged module's version_code without rebuilding it is rejected.
+        (repo_root / "canopus" / "modules" / "music-player-o65m" / "Canopus.toml").write_text(
+            '[module]\nid = "music_player"\nversion = "1.3.4"\nversion_code = 10\ndescription = "test"\n'
+        )
+        self.files[release.CATALOG] = json.dumps(old).encode()
+        cache3 = self.root / "cache3"
+        cache3.mkdir()
+        with self.assertRaisesRegex(ValueError, "Unexpected version change"):
+            release.stage_catalog(
+                "v2.7.2", "v2.7.1", {"sleep_h4"}, "org/repo", "https://example.pages.dev",
+                builds, self.root / "rel3", self.root / "pages3", cache3, repo_root=repo_root,
+            )
 
     def test_ota_snapshot_round_trip(self):
         release.restore_ota("v2.7.1", "", self.pages)

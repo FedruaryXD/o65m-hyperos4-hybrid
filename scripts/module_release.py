@@ -49,6 +49,76 @@ def changed_modules(paths: list[str]) -> list[str] | None:
     return sorted(folders)
 
 
+RUST_TOOLCHAIN_IF = (
+    "needs.plan.outputs.mode == 'firmware' || "
+    "contains(format(',{0},', needs.plan.outputs.changed), ',astrolink,')"
+)
+RUSTC_VERSION_STEP = {
+    "name": "Record Rust compiler version",
+    "id": "rustc",
+    "run": 'echo "version=$(rustc -V | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"',
+}
+SELECTIVE_BUILD_ENV = {
+    "BUILD_MODE": "${{ needs.plan.outputs.mode }}",
+    "CHANGED_MODULES": "${{ needs.plan.outputs.changed }}",
+}
+SHOULD_BUILD_HELPER = (
+    "should_build() {\n"
+    '  [[ "$BUILD_MODE" == firmware || ",$CHANGED_MODULES," == *",$1,"* ]]\n'
+    "}\n"
+)
+
+
+def _unwrap_selective_build(script: str) -> str:
+    """Unwrap mode/module guards that are unconditionally true during firmware builds."""
+    script = script.replace(SHOULD_BUILD_HELPER, "")
+    known_ids = set(MODULES.values())
+    lines = script.splitlines(keepends=True)
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        is_fw_guard = line in (
+            'if [[ "${{ needs.plan.outputs.modules_only }}" == false ]]; then\n',
+            'if [[ "${{ needs.plan.outputs.mode }}" == firmware ]]; then\n',
+            'if [[ "$BUILD_MODE" == firmware ]]; then\n',
+        )
+        mod_match = re.fullmatch(r"if should_build ([a-z0-9_]+); then\n", line)
+        if is_fw_guard or (mod_match and mod_match[1] in known_ids):
+            body: list[str] = []
+            heredoc: str | None = None
+            j = i + 1
+            while j < len(lines):
+                cur = lines[j]
+                if heredoc is not None:
+                    body.append(cur)
+                    if cur.rstrip("\r\n") == heredoc:
+                        heredoc = None
+                    j += 1
+                    continue
+                if cur == "fi\n":
+                    out.extend(body)
+                    i = j + 1
+                    break
+                if not cur.startswith("  "):
+                    out.append(line)
+                    i += 1
+                    break
+                dedented = cur[2:]
+                body.append(dedented)
+                hd = re.search(r"<<\s*'([A-Za-z0-9_]+)'\s*$", dedented)
+                if hd:
+                    heredoc = hd[1]
+                j += 1
+            else:
+                out.append(line)
+                i += 1
+            continue
+        out.append(line)
+        i += 1
+    return "".join(out)
+
+
 def firmware_recipe(workflow: str) -> list[dict]:
     """Only allow CI changes alongside modules if the firmware build inputs stay intact."""
     import yaml
@@ -64,16 +134,25 @@ def firmware_recipe(workflow: str) -> list[dict]:
                 break  # packaging, release notes, and deployment follow image creation
             if name.startswith(("Resolve firmware tag", "Test module settings", "Upload Canopus Supervisor")):
                 continue
+            if job == "build-canopus-module" and step == RUSTC_VERSION_STEP:
+                continue
+            if job == "build-canopus-module" and name == "Install Rust toolchain":
+                if step.get("if") == RUST_TOOLCHAIN_IF:
+                    step.pop("if")
+            if job == "build-canopus-module" and name == "Cache Canopus CLI cargo build":
+                cfg = step.get("with", {})
+                if isinstance(cfg.get("key"), str):
+                    cfg["key"] = cfg["key"].replace("${{ steps.rustc.outputs.version }}-", "")
+                if isinstance(cfg.get("restore-keys"), str):
+                    cfg["restore-keys"] = cfg["restore-keys"].replace(
+                        "${{ runner.os }}-canopus-cli-${{ steps.rustc.outputs.version }}-\n", ""
+                    )
             if name.startswith("Reuse the signed HRV"):
                 step["env"].pop("TAG", None)
             if name.startswith("Build canopus-cli"):
-                # Ignore only the conditional around the existing Supervisor build.
-                step["run"] = re.sub(
-                    r'^if \[\[ "\$\{\{ needs.plan.outputs\.(?:modules_only \}\}" == false|mode \}\}" == firmware) \]\]; then\n'
-                    r'((?:  .*\n)+)fi\n',
-                    lambda m: re.sub("^  ", "", m[1], flags=re.MULTILINE),
-                    step["run"], flags=re.MULTILINE,
-                )
+                if step.get("env") == SELECTIVE_BUILD_ENV:
+                    step.pop("env")
+                step["run"] = _unwrap_selective_build(step["run"])
             recipe.append(step)
     return recipe
 
@@ -178,29 +257,70 @@ def should_resume(tag: str, previous: str) -> bool:
 
 def stage_catalog(tag: str, previous: str, changed: set[str], repo: str, pages_url: str,
                   builds: Path, release: Path, pages: Path, cache: Path,
-                  *, resume: bool = False) -> list[str]:
+                  *, resume: bool = False, repo_root: Path = Path(".")) -> list[str]:
     """Publish only changed files. Preserve byte identity and original URLs for all others."""
     # Once the release exists, its verified catalog is authoritative. A rerun
     # can produce different bytes for the same version and must never publish those.
+    if not changed:
+        raise ValueError("Incomplete or unexpected set of module builds")
     base = tag if resume else previous
     assets = {a["name"]: a for a in github_assets(base)}
     download_verified(base, assets[CATALOG], cache / CATALOG)
     old = json.loads((cache / CATALOG).read_bytes())
-    manifest, items = build_manifest(Path("."), builds, tag, repo, pages_url)
-    if old["release_tag"] != base or old["schema"] != 1 or old["target"] != manifest["target"]:
+    if old["release_tag"] != base or old["schema"] != 1:
         raise ValueError("Unexpected previous module catalog")
     prior = {m["id"]: m for m in old["modules"]}
-    ids = {m["id"] for m, _ in items}
-    expected = set(prior) if resume else prior.keys() | changed
-    if (not changed or not changed <= ids or ids != expected or len(items) != len(ids)
-            or len(prior) != len(old["modules"])):
+    if len(prior) != len(old["modules"]):
         raise ValueError("Incomplete or unexpected set of module builds")
-
     if resume:
-        names = {item["filename"] for item, _ in items if item["id"] in changed}
+        if not changed <= prior.keys():
+            raise ValueError("Incomplete or unexpected set of module builds")
+        names = {prior[mid]["filename"] for mid in changed}
         if set(assets) != names | {CATALOG, "SHA256SUMS.txt"}:
             raise ValueError("Existing release does not match the planned module update")
-    else:
+
+    # Selective builds only populate `builds` with changed modules. Reconstruct a
+    # complete input directory using verified prior binaries for unchanged modules
+    # (or all modules when resuming Pages), so build_manifest checks every
+    # Canopus.toml version without rebuilding untouched packages.
+    prefix = f"https://github.com/{repo}/releases/download/"
+    catalog_dir = cache / "catalog"
+    catalog_dir.mkdir()
+    preserved: dict[str, Path] = {}
+    for mid, before in prior.items():
+        if mid in changed and not resume:
+            continue
+        filename = before["filename"]
+        url = before["github_url"]
+        source = url.removeprefix(prefix).split("/")[0]
+        if (not STABLE_TAG_RE.fullmatch(source) or url != f"{prefix}{source}/{filename}"
+                or not re.fullmatch(r"[a-z0-9_]+-\d+\.\d+\.\d+\.canopus", filename)):
+            raise ValueError(f"Invalid module source for {mid}")
+        if (source == tag) != (mid in changed):
+            raise ValueError(f"Unexpected release tag for {mid}")
+        meta = {"digest": "sha256:" + before["sha256"], "size": before["size"]}
+        if source == tag and any(assets[filename][k] != v for k, v in meta.items()):
+            raise ValueError(f"Published asset conflicts with catalog for {mid}")
+        binary = cache / filename
+        download_verified(source, meta, binary)
+        preserved[mid] = binary
+        shutil.copy2(binary, catalog_dir / filename)
+    if not resume:
+        for path in sorted(builds.glob("*.canopus")):
+            if path.name.split("-", 1)[0] in changed:
+                dst = catalog_dir / path.name
+                if not dst.exists():
+                    shutil.copy2(path, dst)
+
+    manifest, items = build_manifest(repo_root, catalog_dir, tag, repo, pages_url)
+    if old["target"] != manifest["target"]:
+        raise ValueError("Unexpected previous module catalog")
+    ids = {m["id"] for m, _ in items}
+    expected = set(prior) if resume else prior.keys() | changed
+    if not changed <= ids or ids != expected or len(items) != len(ids):
+        raise ValueError("Incomplete or unexpected set of module builds")
+
+    if not resume:
         stale = [item["id"] for item, _ in items if item["id"] in changed & prior.keys()
                  and (item["version_code"] <= prior[item["id"]]["version_code"]
                       or item["version"] == prior[item["id"]]["version"])]
@@ -218,25 +338,11 @@ def stage_catalog(tag: str, previous: str, changed: set[str], repo: str, pages_u
         else:
             if any(before[k] != item[k] for k in ("version", "version_code", "filename")):
                 raise ValueError(f"Unexpected version change for {mid}")
-            # A rebuild of the same version can have different bytes. Carry the
-            # original tag across any number of intervening module releases.
-            prefix = f"https://github.com/{repo}/releases/download/"
-            url = before["github_url"]
-            source = url.removeprefix(prefix).split("/")[0]
-            if (not STABLE_TAG_RE.fullmatch(source) or url != f"{prefix}{source}/{binary.name}"
-                    or not re.fullmatch(r"[a-z0-9_]+-\d+\.\d+\.\d+\.canopus", binary.name)):
-                raise ValueError(f"Invalid module source for {mid}")
-            if (source == tag) != (mid in changed):
-                raise ValueError(f"Unexpected release tag for {mid}")
-            meta = {"digest": "sha256:" + before["sha256"], "size": before["size"]}
-            if source == tag and any(assets[binary.name][k] != v for k, v in meta.items()):
-                raise ValueError(f"Published asset conflicts with catalog for {mid}")
             if resume and before["pages_path"] != item["pages_path"]:
                 raise ValueError(f"Unexpected Pages path for {mid}")
             if not resume:
                 item.update({k: before[k] for k in ("size", "sha256", "github_url")})
-            binary = cache / binary.name
-            download_verified(source, meta, binary)
+            binary = preserved[mid]
         sources.append((item, binary))
     write_pages_bundle(pages, old if resume else manifest, sources)
     if not resume:
