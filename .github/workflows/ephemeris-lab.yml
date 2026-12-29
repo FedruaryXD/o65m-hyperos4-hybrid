@@ -1,0 +1,45 @@
+name: Private GNSS orbit lab
+on:
+  push:
+    branches: [codex/elpo-lab-1.5.27]
+    paths: ['ephemeris_lab/**', '.github/workflows/ephemeris-lab.yml']
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4,10,16,22 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: elpo-lab
+  cancel-in-progress: false
+jobs:
+  orbit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - name: Test parser, clock handling, access isolation and rollback guards
+        run: |
+          python3 -m unittest ephemeris_lab.test_compute
+          node --test ephemeris_lab/test_worker.mjs
+      - name: Compute 24h GPS-time state vectors and evaluate previous prediction
+        run: python3 ephemeris_lab/compute.py "$RUNNER_TEMP/orbits.json"
+      - name: Store private research JSON only
+        if: github.repository == 'xxvinciaxx/o65m-hyperos4-hybrid' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/elpo-lab-1.5.27')
+        env:
+          URL: ${{ vars.ELPO_LAB_URL }}
+          WRITE_KEY: ${{ secrets.ELPO_LAB_WRITE }}
+        run: |
+          test -n "$WRITE_KEY"
+          test "$URL" = "https://o65m-elpo-lab.kanevincia.workers.dev"
+          curl --silent --show-error --fail-with-body --max-time 40 --retry 2 \
+            --request PUT --header "Authorization: Bearer $WRITE_KEY" \
+            --header "Content-Type: application/json" --data-binary "@$RUNNER_TEMP/orbits.json" \
+            --write-out 'Private lab HTTP %{response_code}\n' "$URL/lab/v1/orbits"
