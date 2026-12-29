@@ -122,6 +122,7 @@ export default {
     modules: [],
     pollTimer: null,
     probeTimer: null,
+    actionPollTimer: null,
     probedOnce: false,
     pageVisible: false,
   },
@@ -129,6 +130,7 @@ export default {
   onShow() {
     this.pageVisible = true
     o65mCore.consumePendingAction(router, { routes: ['pages/index', 'pages/settings'] })
+    this.startActionPoll()
     o65mCore.restoreTombstone({ consume: true }).then((snap) => {
       if (!this.pageVisible || !snap || !snap.state) return
       if (!this.statusMsg && !this.busyId && snap.state.statusMsg) this.statusMsg = snap.state.statusMsg
@@ -174,8 +176,28 @@ export default {
     })
   },
 
+  startActionPoll() {
+    this.stopActionPoll()
+    if (!this.pageVisible) return
+    this.actionPollTimer = setInterval(() => {
+      if (!this.pageVisible) {
+        this.stopActionPoll()
+        return
+      }
+      o65mCore.consumePendingAction(router, { routes: ['pages/index', 'pages/settings'] })
+    }, 450)
+  },
+
+  stopActionPoll() {
+    if (this.actionPollTimer) {
+      clearInterval(this.actionPollTimer)
+      this.actionPollTimer = null
+    }
+  },
+
   onDestroy() {
     this.pageVisible = false
+    this.stopActionPoll()
     this.stopBridgePoll()
   },
 
@@ -663,6 +685,7 @@ export default {
     this.pageVisible = false
     o65mCore.cancelPageEffects()
     const busyId = this.awaitingResult ? this.busyId : ''
+    this.stopActionPoll()
     this.stopBridgePoll()
     o65mCore.saveTombstone(
       { statusMsg: this.statusMsg, busyId, busyRequest: this.busyRequest, busyAction: this.busyAction },

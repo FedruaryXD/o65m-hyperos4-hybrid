@@ -132,26 +132,51 @@ export default {
     otaReleaseTag: '',
     otaPollTimer: null,
     otaClearTimer: null,
+    actionPollTimer: null,
+  },
+
+  startActionPoll() {
+    this.stopActionPoll()
+    if (!this.pageVisible) return
+    this.actionPollTimer = setInterval(() => {
+      if (!this.pageVisible) {
+        this.stopActionPoll()
+        return
+      }
+      o65mCore.consumePendingAction(null, { currentUri: 'pages/settings', routes: ['pages/index', 'pages/settings'] }).then((act) => {
+        if (this.pageVisible && act && act.uri === 'pages/index') router.back()
+      })
+    }, 450)
+  },
+
+  stopActionPoll() {
+    if (this.actionPollTimer) {
+      clearInterval(this.actionPollTimer)
+      this.actionPollTimer = null
+    }
   },
 
   onHide() {
     this.pageVisible = false
     this.glassBgUri = ''
+    this.stopActionPoll()
     this.stopOtaPoll()
     o65mCore.cancelPageEffects()
   },
 
   onDestroy() {
     this.pageVisible = false
+    this.stopActionPoll()
     this.stopOtaPoll()
   },
 
   onShow() {
     this.pageVisible = true
     this.refreshBridgeOtaState()
-    o65mCore.consumePendingAction(null, { currentUri: 'pages/settings' }).then((act) => {
+    o65mCore.consumePendingAction(null, { currentUri: 'pages/settings', routes: ['pages/index', 'pages/settings'] }).then((act) => {
       if (this.pageVisible && act && act.uri === 'pages/index') router.back()
     })
+    this.startActionPoll()
   },
 
   onGlassBgError() {

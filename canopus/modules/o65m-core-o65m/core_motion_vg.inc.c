@@ -6,6 +6,7 @@
 #define MVG_MODULE_VERSION          "0.4.0"
 #define MVG_NUTTX_O_RDONLY_NONBLOCK 0x0041
 #define MVG_NO_EVENTS_PATH          "/data/no_motion_events"
+#define MVG_ENABLE_EVENTS_PATH      "/data/enable_motion_events"
 #define MVG_HR_ALERT_BPM            150u
 #define MVG_HR_ALERT_COOLDOWN_MS    120000u
 
@@ -171,6 +172,7 @@
 #define MVG_PILL_BLUR_W                384u
 #define MVG_PILL_BLUR_H                300u
 #define MVG_LABEL_LONG_WRAP            0u
+#define MVG_LABEL_LONG_CLIP            4u
 #define MVG_MEDIA_CMD_PLAY             1u
 #define MVG_MEDIA_CMD_PAUSE            2u
 #define MVG_MEDIA_CMD_PREV             5u
@@ -1055,9 +1057,16 @@ static void mvg_island_apply_layout(int32_t w, int32_t h, int32_t y)
                 CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(g_mvg.pill_label, MVG_ALIGN_TOP_LEFT, 56, 16);
             }
         }
+        if ((geom_changed || child_align_changed) && g_mvg.pill_label) {
+            int32_t right_pad = (g_mvg.pill_is_media_mode || g_mvg.pill_has_secondary) ? 54 : 18;
+            int32_t lw = iw - 56 - right_pad;
+            if (lw < 24) lw = 24;
+            CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                g_mvg.pill_label, MVG_STYLE_WIDTH, (uint32_t)lw, 0u);
+        }
         mvg_obj_set_visible(g_mvg.pill_body_scroll, g_mvg.pill_sub_buf[0] != '\0');
         if (g_mvg.pill_body_scroll) {
-            int32_t sw = (iw > 48) ? (iw - 48) : 200;
+            int32_t sw = (iw > 48) ? (iw - 48) : 24;
             if (!local_media_prog && show_prog && scroll_h > 40) scroll_h = 38;
             CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(g_mvg.pill_body_scroll, sw, scroll_h);
             CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(g_mvg.pill_body_scroll, MVG_ALIGN_TOP_LEFT, 24, scroll_y);
@@ -1095,6 +1104,13 @@ static void mvg_island_apply_layout(int32_t w, int32_t h, int32_t y)
             if (g_mvg.pill_label) {
                 CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(g_mvg.pill_label, MVG_ALIGN_LEFT_MID, 50, y_off);
             }
+        }
+        if ((geom_changed || child_align_changed) && g_mvg.pill_label) {
+            int32_t right_pad = (r > 24) ? 22 : 18;
+            int32_t lw = iw - 50 - right_pad;
+            if (lw < 24) lw = 24;
+            CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                g_mvg.pill_label, MVG_STYLE_WIDTH, (uint32_t)lw, 0u);
         }
         mvg_obj_set_visible(g_mvg.pill_body_scroll, 0);
         mvg_obj_set_visible(g_mvg.pill_btn_pri, 0);
@@ -1847,6 +1863,8 @@ static int32_t mvg_show_island_ex(const char *banner_text, const char *expanded_
     g_mvg.pill_label = lbl;
     CALL_FW(fn_lvx_style_apply_t, FW_LVX_STYLE_APPLY)(lbl, (const void *)(uintptr_t)CORE_STYLE_CJK_24, 255u, 0u);
     CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(lbl, MVG_STYLE_TEXT_COLOR, 0xFFFFFFu, 0u);
+    CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(lbl, MVG_STYLE_WIDTH, 34u, 0u);
+    CALL_FW(fn_lv_label_set_long_mode_t, FW_LV_LABEL_SET_LONG_MODE)(lbl, MVG_LABEL_LONG_CLIP);
     CALL_FW(fn_lv_label_set_text_t, FW_LV_LABEL_SET_TEXT)(lbl, g_mvg.pill_title_buf);
 
     /* 6. Scrollable body container + wrapped full-text label (shown in Expanded Card) */
@@ -4026,7 +4044,7 @@ static void mvg_subsys_ensure_init(const struct canopus_context_v1 *ctx)
         g_mvg.prev_charging      = -1;
         g_mvg.screen_on          = 1u;
         g_mvg.sys_vol_pct        = 80u;
-        /* Default OFF for power & uORB sleep hygiene; user can toggle ON in panel */
+        /* Default OFF for power & uORB sleep hygiene; user toggle ON is persisted via MVG_ENABLE_EVENTS_PATH */
         g_mvg.sys_events_enabled        = 0u;
         /* Pure-RAM System Notification -> HyperIsland interception: default ON (zero polling) */
         g_mvg.sys_notify_island_enabled = 1u;
@@ -4037,7 +4055,12 @@ static void mvg_subsys_ensure_init(const struct canopus_context_v1 *ctx)
         /* HyperIsland 2.0 System Status Pop-up (Mute / Volume / Brightness): default ON */
         g_mvg.status_island_enabled     = 1u;
         if (ctx && ctx->fs && ctx->fs->open && ctx->fs->close) {
-            int32_t kfd = ctx->fs->open(ctx, MVG_NO_EVENTS_PATH, CANOPUS_FS_READ);
+            int32_t kfd = ctx->fs->open(ctx, MVG_ENABLE_EVENTS_PATH, CANOPUS_FS_READ);
+            if (kfd >= 0) {
+                (void)ctx->fs->close(ctx, kfd);
+                g_mvg.sys_events_enabled = 1u;
+            }
+            kfd = ctx->fs->open(ctx, MVG_NO_EVENTS_PATH, CANOPUS_FS_READ);
             if (kfd >= 0) {
                 (void)ctx->fs->close(ctx, kfd);
                 g_mvg.sys_events_enabled = 0u;
@@ -4066,6 +4089,23 @@ static void mvg_subsys_ensure_init(const struct canopus_context_v1 *ctx)
         g_mvg.initialized        = 1u;
     }
     g_mvg.ctx = ctx;
+}
+
+static void mvg_set_sys_events_enabled(uint8_t enable)
+{
+    g_mvg.sys_events_enabled = enable ? 1u : 0u;
+    if (enable) {
+        (void)mvg_write_file_all(MVG_ENABLE_EVENTS_PATH, "1\n", 2u);
+        if (g_mvg.ctx && g_mvg.ctx->fs && g_mvg.ctx->fs->remove) {
+            (void)g_mvg.ctx->fs->remove(g_mvg.ctx, MVG_NO_EVENTS_PATH);
+        }
+        mvg_uorb_open_all();
+    } else {
+        if (g_mvg.ctx && g_mvg.ctx->fs && g_mvg.ctx->fs->remove) {
+            (void)g_mvg.ctx->fs->remove(g_mvg.ctx, MVG_ENABLE_EVENTS_PATH);
+        }
+        mvg_uorb_close_all();
+    }
 }
 
 static void mvg_subsys_activate(const struct canopus_context_v1 *ctx)

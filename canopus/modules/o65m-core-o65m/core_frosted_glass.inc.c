@@ -117,6 +117,12 @@
 #ifndef FW_NOTIFY_LIST_PTR
 #define FW_NOTIFY_LIST_PTR             0x61b8bfc4u /* notifications main list_view */
 #endif
+#ifndef FW_NOTIFY_DETAIL_ROOT_PTR
+#define FW_NOTIFY_DETAIL_ROOT_PTR      0x61b8bfa0u /* notification 2nd-level detail page root (set in on_create 0x60a2860e, cleared in on_destroy 0x60a28552) */
+#endif
+#ifndef FW_NOTIFY_DETAIL_ACTIVE_PTR
+#define FW_NOTIFY_DETAIL_ACTIVE_PTR    0x61b8bfa4u /* uint8_t notification detail active flag (0x60a28614 / 0x60a28554) */
+#endif
 #ifndef FW_CV_WIDGET_PAGE_PTR
 #define FW_CV_WIDGET_PAGE_PTR          0x61b895ecu /* *(0x61b895e0 + 0x0c): cross_view Widgets (wfm) root */
 #endif
@@ -437,6 +443,11 @@ typedef struct {
     void                            *notify_bg_img;
     void                            *notify_bg_parent;
     void                            *notify_list_styled;
+    void                            *notify_detail_bg_img;
+    void                            *notify_detail_bg_parent;
+    uint32_t                         notify_detail_styled_cnt;
+    uint8_t                          notify_detail_bg_in_delete;
+    uint8_t                          _pad_ntd[3];
     void                            *cc_status_bar_styled;
     void                            *cc_last_act_scr;
 
@@ -2140,6 +2151,41 @@ static void fg_style_list_cards_rec(void *root, void *skip_img,
     }
 }
 
+static int fg_style_notify_card_node(void *node, void *skip_img, uint32_t depth)
+{
+    uint32_t cnt, i;
+    int32_t x1, y1, x2, y2, w, h;
+    if (!fg_ptr_valid(node) || node == skip_img || depth > 2u) return 0;
+    x1 = *(const int32_t *)((const uint8_t *)node + 0x1cu);
+    y1 = *(const int32_t *)((const uint8_t *)node + 0x20u);
+    x2 = *(const int32_t *)((const uint8_t *)node + 0x24u);
+    y2 = *(const int32_t *)((const uint8_t *)node + 0x28u);
+    w = x2 - x1 + 1;
+    h = y2 - y1 + 1;
+    cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(node);
+    /* Match real notification bubbles (including tall messages up to 560 px;
+     * skip "清除全部" pill header and single-label "共 N 条新消息" footer). */
+    if (w >= 320 && w <= 432 && h >= 72 && h <= 560 && cnt >= 2u) {
+        fg_apply_card_glass_style(node, 36u);
+        return 1;
+    }
+    if (depth < 2u && cnt > 0u && cnt <= 6u) {
+        int styled = 0;
+        for (i = 0u; i < cnt; i++) {
+            void *ch = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(node, (int32_t)i);
+            if (fg_style_notify_card_node(ch, skip_img, depth + 1u)) {
+                styled = 1;
+            }
+        }
+        if (styled) {
+            CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                node, FG_STYLE_BG_OPA, 0u, 0u);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void fg_style_notify_cards(void *notify_list, void *skip_img)
 {
     uint32_t cnt, i;
@@ -2148,9 +2194,7 @@ static void fg_style_notify_cards(void *notify_list, void *skip_img)
     if (cnt > 24u) cnt = 24u;
     for (i = 0u; i < cnt; i++) {
         void *outer = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(notify_list, (int32_t)i);
-        void *inner;
-        uint32_t ocnt, icnt;
-        int32_t x1, y1, x2, y2, w, h;
+        uint32_t ocnt, j;
         if (!fg_ptr_valid(outer) || outer == skip_img) continue;
         /* Keep outer list-item wrapper fully transparent and borderless */
         CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
@@ -2160,19 +2204,10 @@ static void fg_style_notify_cards(void *notify_list, void *skip_img)
         CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
             outer, FG_STYLE_BORDER_OPA, 0u, 0u);
         ocnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(outer);
-        if (ocnt == 0u) continue;
-        inner = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(outer, 0);
-        if (!fg_ptr_valid(inner) || inner == skip_img) continue;
-        x1 = *(const int32_t *)((const uint8_t *)inner + 0x1cu);
-        y1 = *(const int32_t *)((const uint8_t *)inner + 0x20u);
-        x2 = *(const int32_t *)((const uint8_t *)inner + 0x24u);
-        y2 = *(const int32_t *)((const uint8_t *)inner + 0x28u);
-        w = x2 - x1 + 1;
-        h = y2 - y1 + 1;
-        icnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(inner);
-        /* Match real notification cards (skip "清除全部" header and "共 N 条新消息" footer) */
-        if (w >= 340 && w <= 424 && h >= 84 && h <= 380 && icnt >= 2u) {
-            fg_apply_card_glass_style(inner, 36u);
+        if (ocnt > 4u) ocnt = 4u;
+        for (j = 0u; j < ocnt; j++) {
+            void *child = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(outer, (int32_t)j);
+            (void)fg_style_notify_card_node(child, skip_img, 0u);
         }
     }
 }
@@ -2614,8 +2649,13 @@ static void fg_launcher_bg_sync(void *home_scr, void *act_scr)
         }
 
         if (need_style) {
+            /* Only clear bg_parent itself and lroot's own ancestor chain / container.
+             * Never recurse across all fullscreen children of bg_parent (act_scr), or
+             * sibling app pages pushed on the same screen (e.g. white Flashlight screen)
+             * will lose their opaque background and reveal launcher_bg_img behind them. */
             if (!on_home) {
-                fg_make_fullscreen_wrappers_transparent(bg_parent, g_fg.launcher_bg_img);
+                CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                    bg_parent, FG_STYLE_BG_OPA, 0u, 0u);
             }
             fg_clear_ancestor_chain(lroot, bg_parent);
             CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
@@ -2647,8 +2687,31 @@ static void fg_on_notify_bg_delete(void *event)
     g_fg.notify_bg_parent = (void *)0;
 }
 
+static void fg_on_notify_detail_bg_delete(void *event)
+{
+    (void)event;
+    if (g_fg.notify_detail_bg_in_delete) return;
+    g_fg.notify_detail_bg_img     = (void *)0;
+    g_fg.notify_detail_bg_parent  = (void *)0;
+    g_fg.notify_detail_styled_cnt = 0u;
+}
+
+static void fg_notify_detail_bg_detach(void)
+{
+    if (g_fg.notify_detail_bg_img && !g_fg.notify_detail_bg_in_delete) {
+        void *img = g_fg.notify_detail_bg_img;
+        g_fg.notify_detail_bg_in_delete = 1u;
+        g_fg.notify_detail_bg_img       = (void *)0;
+        g_fg.notify_detail_bg_parent    = (void *)0;
+        g_fg.notify_detail_styled_cnt   = 0u;
+        CALL_FW(fn_lv_obj_delete_t, FW_LV_OBJ_DELETE)(img);
+        g_fg.notify_detail_bg_in_delete = 0u;
+    }
+}
+
 static void fg_notify_bg_detach(void)
 {
+    fg_notify_detail_bg_detach();
     if (g_fg.notify_bg_img && !g_fg.notify_bg_in_delete) {
         void *img = g_fg.notify_bg_img;
         g_fg.notify_bg_in_delete = 1u;
@@ -2656,6 +2719,66 @@ static void fg_notify_bg_detach(void)
         g_fg.notify_bg_parent    = (void *)0;
         CALL_FW(fn_lv_obj_delete_t, FW_LV_OBJ_DELETE)(img);
         g_fg.notify_bg_in_delete = 0u;
+    }
+}
+
+static void fg_notify_detail_bg_sync(void *home_scr, void *act_scr)
+{
+    uint8_t active;
+    void *detail_root;
+    void *detail_scr;
+    uint32_t cnt;
+
+    if (!g_fg.notify_blur_enabled || !g_fg.cc_bg_valid || !fg_ptr_valid(act_scr)) {
+        fg_notify_detail_bg_detach();
+        return;
+    }
+
+    active      = *(const uint8_t volatile *)(uintptr_t)FW_NOTIFY_DETAIL_ACTIVE_PTR;
+    detail_root = *(void * volatile *)(uintptr_t)FW_NOTIFY_DETAIL_ROOT_PTR;
+    if (active == 0u || !fg_ptr_valid(detail_root)) {
+        fg_notify_detail_bg_detach();
+        return;
+    }
+
+    detail_scr = CALL_FW(fn_lv_obj_get_screen_t, FW_LV_OBJ_GET_SCREEN)(detail_root);
+    if (detail_scr != act_scr) {
+        fg_notify_detail_bg_detach();
+        return;
+    }
+
+    cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(detail_root);
+    if (g_fg.notify_detail_bg_parent == detail_root && fg_ptr_valid(g_fg.notify_detail_bg_img)) {
+        void *first = (cnt > 0u) ? CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(detail_root, 0) : (void *)0;
+        if (first != g_fg.notify_detail_bg_img) {
+            CALL_FW(fn_lv_obj_move_to_index_t, FW_LV_OBJ_MOVE_TO_INDEX)(g_fg.notify_detail_bg_img, 0);
+        }
+        if (cnt != g_fg.notify_detail_styled_cnt) {
+            fg_make_fullscreen_wrappers_transparent(detail_root, g_fg.notify_detail_bg_img);
+            if (g_fg.notify_card_blur_enabled) {
+                fg_style_list_cards_rec(detail_root, g_fg.notify_detail_bg_img,
+                                        320, 424, 72, 460, 32u, 0u);
+            }
+            g_fg.notify_detail_styled_cnt = cnt;
+        }
+    } else {
+        void *img;
+        fg_notify_detail_bg_detach();
+        img = fg_create_shared_blur_img(detail_root, fg_on_notify_detail_bg_delete, (void *)0);
+        if (!img) return;
+        g_fg.notify_detail_bg_img    = img;
+        g_fg.notify_detail_bg_parent = detail_root;
+        if (act_scr != home_scr) {
+            CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
+                act_scr, FG_STYLE_BG_OPA, 0u, 0u);
+        }
+        fg_clear_ancestor_chain(detail_root, act_scr);
+        fg_make_fullscreen_wrappers_transparent(detail_root, img);
+        if (g_fg.notify_card_blur_enabled) {
+            fg_style_list_cards_rec(detail_root, img, 320, 424, 72, 460, 32u, 0u);
+        }
+        CALL_FW(fn_lv_obj_invalidate_t, FW_LV_OBJ_INVALIDATE)(detail_root);
+        g_fg.notify_detail_styled_cnt = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(detail_root);
     }
 }
 
@@ -2788,6 +2911,10 @@ static int fg_cc_bg_capture_watchface(void)
             CALL_FW(fn_lv_image_set_src_t, FW_LV_IMAGE_SET_SRC)(
                 g_fg.notify_bg_img, &g_fg.cc_bg_dsc[next_slot]);
         }
+        if (fg_ptr_valid(g_fg.notify_detail_bg_img)) {
+            CALL_FW(fn_lv_image_set_src_t, FW_LV_IMAGE_SET_SRC)(
+                g_fg.notify_detail_bg_img, &g_fg.cc_bg_dsc[next_slot]);
+        }
     }
     return 1;
 }
@@ -2830,12 +2957,14 @@ static void fg_cc_bg_tick(void)
     if (act_scr != home_scr) {
         g_fg.cc_last_act_scr = act_scr;
         fg_launcher_bg_sync(home_scr, act_scr);
+        fg_notify_detail_bg_sync(home_scr, act_scr);
         return;
     }
 
     if (g_fg.cc_bg_valid) {
         fg_wg_bg_sync_tiles(home_scr);
         fg_notify_bg_sync_tile(home_scr);
+        fg_notify_detail_bg_sync(home_scr, act_scr);
         fg_launcher_bg_sync(home_scr, act_scr);
     }
 

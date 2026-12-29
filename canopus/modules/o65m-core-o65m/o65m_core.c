@@ -294,13 +294,7 @@ static int32_t core_ui_on_event(const struct canopus_context_v1 *ctx,
         g_fg.last_capture_ms = 0u;
         g_fg.cc_bg_last_ms = 0u;
     } else if (event->event_id == CORE_EV_TOGGLE_SYS_EV) {
-        if (g_mvg.sys_events_enabled) {
-            g_mvg.sys_events_enabled = 0u;
-            mvg_uorb_close_all();
-        } else {
-            g_mvg.sys_events_enabled = 1u;
-            mvg_uorb_open_all();
-        }
+        mvg_set_sys_events_enabled(g_mvg.sys_events_enabled ? 0u : 1u);
     } else if (event->event_id == CORE_EV_DEMO_MORPH) {
         mvg_open_demo(MVG_MODE_LIQUID_PILL);
     } else if (event->event_id == CORE_EV_CLEAR_NOTIFY) {
