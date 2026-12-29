@@ -67,6 +67,11 @@ class TestBuildDocsSite(unittest.TestCase):
             self.assertIn("/api/feedback/upload", fb_html)
             self.assertIn("单文件 ≤ 25 MB", fb_html)
             self.assertIn("/api/feedback/files/", worker_js)
+            self.assertRegex(fb_html, r'accept="[^"]*\.arh(?:,|")')
+            self.assertIn('ephemeris: "星历"', fb_html)
+            self.assertIn('".arh"', worker_js)
+            self.assertIn('[星历样本]', worker_js)
+            self.assertNotIn('[原厂星历]', worker_js)
             self.assertIn("/api/ephemeris", worker_js)
 
 
