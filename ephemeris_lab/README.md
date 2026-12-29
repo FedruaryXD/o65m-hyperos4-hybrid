@@ -67,3 +67,28 @@ python3 -m ephemeris_lab.fit gbm 2026-12-25 replay.json d25.gz d26.gz d27.gz
 ```
 
 这些工具只生成离线研究 JSON，不把拟合值写入手表。没有将未知私有字段猜常量、用占位卫星填补缺口、复用旧钟差或重新标记旧模板的路径。原厂同历元对照和 AG3335M 实机验证仍未完成。任何正式分发均需单独审批。
+
+## 私有运行服务
+
+`pipeline.py` 的两个阶段共享一次性工作目录，每个阶段只读取本次固定时段的原始 SP3，避免重复下载。模型中的来源哈希、GPS 起始时刻必须与轨道批次相同。模型和轨道在单个 R2 对象中条件提交，整批失败不会改动先前可用的 v2。v1 可以独立成功。时效以各响应携带的 GPS 时间为准，不能把 v1、v2 或不同请求的不同批次混合使用。
+
+| 路径 | 鉴权 | 响应 |
+| --- | --- | --- |
+| `/lab/v2/orbits` | GET 只读、PUT 只写 | 完整批次，含原始研究状态向量和通过门限的模型 |
+| `/lab/v2/model` | GET 只读 | 轨道和钟差系数、来源哈希、逐星回测和排除原因 |
+| `/lab/v2/status` | GET 只读 | 数据年龄、覆盖、排除、有效期与前 6 小时统计 |
+| `/lab/v2/now` | GET 只读 | Worker 以当前 GPS 秒求出的卫星 ECEF 坐标（米）和钟差（微秒），不含用户位置 |
+
+前三个六小时段包含终点，末段到 23:55 为止。模型过期后查询返回 410。生成阶段每颗卫星要求上一批与观测段至少 60 对可比较钟差、最大三维偏差不超过 10 米、最大相对钟差偏差不超过 100 ns。当前批次必须有完整钟差，位置拟合残差不超过 1 米、钟差拟合残差不超过 10 ns。缺少任一星座的全部合格模型则拒绝提交。上述门限是实验筛选参数，不代表实机精度或认证标准。
+
+```sh
+work=$(mktemp -d)
+python3 -m ephemeris_lab.pipeline baseline "$work"
+python3 -m ephemeris_lab.pipeline bundle "$work"
+# 线上读取只需本地 READ 凭据
+lab="$HOME/.config/o65m-ephemeris-lab"
+printf 'Authorization: Bearer %s\n' "$(cat "$lab/READ")" |
+  curl -fsS --header @- "$(cat "$lab/url")/lab/v2/status"
+```
+
+Cloudflare Worker 的版本和 GitHub 计算工作流分开部署。更改模型格式时先发布兼容的 Worker，验证测试与权限，再启用默认分支定时写入。正式星历路径在实验域名上始终返回 404。

@@ -17,6 +17,41 @@ function whuSource(epoch) {
     return `ftp://igs.gnsswhu.cn/pub/gnss/products/mgex/${week}/WUM0MGXNRT_${year}${day}${hour}00_02D_05M_ORB.SP3.gz`;
 }
 
+function validModel(data) {
+    const m = data.model;
+    if (m?.schema !== "o65m.fit.lab.v2" || m.experimental !== true ||
+        m.watch_compatible !== false || m.start_gps_s !== data.start_gps_s ||
+        m.interval_s !== 21600 || m.segments !== 4 || m.mode !== "prediction" ||
+        m.last_sample_s !== 86100 || m.source_hashes?.gfz !== data.sources[0].sha256 ||
+        m.source_hashes?.whu !== data.sources[2].sha256 || !m.fits || !m.rejected) return false;
+    const counts = {G:0, R:0, E:0, C:0};
+    const finite = (v,n) => Array.isArray(v) && v.length === n && v.every(Number.isFinite);
+    if (Object.keys(m.fits).length + Object.keys(m.rejected).length !== Object.keys(data.states).length)
+        return false;
+    for (const sv of Object.keys(data.states)) {
+        if (Object.hasOwn(m.rejected,sv)) {
+            if (Object.hasOwn(m.fits,sv) || typeof m.rejected[sv] !== "string") return false;
+            continue;
+        }
+        const blocks = m.fits[sv], score = m.previous?.[sv];
+        if (!score || !Number.isInteger(score.samples) || score.samples < 60 || score.samples > 72 ||
+            !Number.isFinite(score.clock_ns) || score.clock_ns < 0 || score.clock_ns > 100 ||
+            !Number.isFinite(score.pos_m) || score.pos_m < 0 || score.pos_m > 10 ||
+            !Array.isArray(blocks) || blocks.length !== 4) return false;
+        for (const [i, block] of blocks.entries()) {
+            const n = block?.xyz_m?.[0]?.length;
+            if (block?.last_sample_s !== (i === 3 ? 21300 : 21600) ||
+                !Number.isFinite(block.holdout_m) || block.holdout_m < 0 || block.holdout_m > 1 ||
+                !Number.isFinite(block.holdout_ns) || block.holdout_ns < 0 || block.holdout_ns > 10 ||
+                !finite(block.clock_us,3) || !Array.isArray(block.xyz_m) ||
+                ![15,23].includes(n) || block.xyz_m.length !== 3 ||
+                !block.xyz_m.every(axis => finite(axis,n))) return false;
+        }
+        counts[sv[0]]++;
+    }
+    return Object.keys(counts).every(s => counts[s] > 0 && counts[s] === m.coverage?.[s]);
+}
+
 function acceptable(data, version) {
     const multi = version === "v2";
     if (multi && (data?.bds_source !== "WUM0MGXNRT" || data.bds_transport !== "anonymous-ftp" ||
@@ -42,7 +77,34 @@ function acceptable(data, version) {
                 if (!(i === 6 && v[i] === null) && !Number.isFinite(v[i])) return false;
         }
     }
-    return counts.G > 0 && (!multi || (counts.C && counts.E && counts.R)) && Object.keys(counts).every(s => data.coverage[s] === counts[s]);
+    return counts.G > 0 && (!multi || validModel(data)) && Object.keys(counts).every(s => data.coverage[s] === counts[s]);
+}
+
+function currentState(m, gps) {
+    const offset = gps - m.start_gps_s;
+    if (offset < 0 || offset > m.last_sample_s) return reply(410);
+    const index = Math.floor(offset/m.interval_s);
+    const seconds = offset % m.interval_s;
+    const t = 2*seconds/m.interval_s - 1;
+    // Clenshaw recurrence for the same Chebyshev coefficients used by fit.evaluate.
+    function at(a) {
+        let next = 0, second = 0;
+        for (let i=a.length-1; i>0; --i) {
+            const v = 2*t*next - second + a[i];
+            second = next;
+            next = v;
+        }
+        return t*next - second + a[0];
+    }
+    const states = {};
+    for (const [sat, blocks] of Object.entries(m.fits)) {
+        const b = blocks[index];
+        if (!b || seconds > b.last_sample_s) return reply(410);
+        states[sat] = [...b.xyz_m.map(at), at(b.clock_us)];
+    }
+    return Response.json({experimental:true, watch_compatible:false, gps_s:gps,
+        start_gps_s:m.start_gps_s, columns:["x_m","y_m","z_m","clock_us"],
+        frame:"ECEF", states, rejected:m.rejected}, {headers});
 }
 
 async function authorized(request, secret) {
@@ -60,10 +122,14 @@ async function authorized(request, secret) {
 export default {
     async fetch(request, env) {
         const url = new URL(request.url);
+        const state = url.pathname === "/lab/v2/now";
+        const status = url.pathname === "/lab/v2/status";
+        const model = url.pathname === "/lab/v2/model";
         const version = url.pathname === "/lab/v1/orbits" ? "v1" :
-                        url.pathname === "/lab/v2/orbits" ? "v2" : null;
+                        (url.pathname === "/lab/v2/orbits" || status || model || state) ? "v2" : null;
         const key = `lab/${version}/latest.json`;
         const write = request.method === "PUT";
+        if (write && (status || model || state)) return reply(404);
         if (url.protocol !== "https:" || !version || url.search ||
             (!write && request.method !== "GET") || env.LAB_READ === env.LAB_WRITE ||
             !await authorized(request, write ? env.LAB_WRITE : env.LAB_READ)) return reply(404);
@@ -71,7 +137,21 @@ export default {
         if (!write) {
             const obj = await env.LAB.get(key);
             if (!obj) return reply(404);
-            if (!validTime(Number(obj.customMetadata.epoch))) return reply(410);
+            const epoch = Number(obj.customMetadata.epoch);
+            if (!validTime(epoch)) return reply(410);
+            if (model || status || state) {
+                const batch = await new Response(obj.body).json();
+                if (!batch.model || batch.start_gps_s !== epoch) return reply(503);
+                if (nowGPS() > epoch + batch.model.last_sample_s) return reply(410);
+                if (state) return currentState(batch.model, nowGPS());
+                return Response.json(model ? batch.model : {
+                    experimental:true, watch_compatible:false,
+                    start_gps_s:epoch, model_end_gps_s:epoch+batch.model.last_sample_s,
+                    age_s:nowGPS()-epoch, coverage:batch.coverage,
+                    fitted:batch.model.coverage, rejected:batch.model.rejected,
+                    previous_6h:batch.previous_6h, etag:obj.httpEtag,
+                },{headers});
+            }
             return new Response(obj.body, {headers: {...headers, ETag: obj.httpEtag}});
         }
 
