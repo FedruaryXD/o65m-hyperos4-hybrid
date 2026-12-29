@@ -89,7 +89,7 @@ jobs:
 
       - name: Upload 72h ELPO test batch artifact for AG3335M A/B verification
         if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: elpo-lab-test-batch
           path: ${{ runner.temp }}/orbit-job/elpo/
