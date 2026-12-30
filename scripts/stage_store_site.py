@@ -96,7 +96,7 @@ def stage(pages: Path, url: str, repo: str) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         prior_manifest = restore_catalog(tag, repo, Path(tmp), pages)
     restore_ota(firmware, url, pages / "ota")
-    build_site(Path.cwd(), pages, repo, firmware)
+    build_site(Path.cwd(), pages, repo, firmware, firmware_assets=versions[firmware])
     # Block a stale checkout, missing release, or a site that is ahead of GitHub.
     compare_live(pages, url, deployed=False, prior_manifest=prior_manifest)
     print(f"Verified store {tag} and firmware {firmware} against production")

@@ -4,10 +4,22 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.build_docs_site import build_site
+from scripts.build_docs_site import build_site, render_releases_page
 
 
 class TestBuildDocsSite(unittest.TestCase):
+    def test_only_link_existing_tagged_downloads(self):
+        prefix = "https://github.com/owner/project/releases/download/v2.8.0/"
+        plain = "3.110.078_o65m_os4.zip"
+        private = "3.110.078_o65m_os4_private.zip"
+        tagged = plain[:-4] + "_v2.8.0.zip"
+        old = render_releases_page("owner/project", "v2.8.0", {plain,private})
+        self.assertIn(prefix + plain, old)
+        self.assertNotIn(prefix + tagged, old)
+        mixed = render_releases_page("owner/project", "v2.8.0", {plain,private,tagged})
+        self.assertIn(prefix + tagged, mixed)
+        self.assertIn(prefix + private, mixed)
+
     def test_feedback_watch_groups(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as td:
@@ -80,10 +92,10 @@ class TestBuildDocsSite(unittest.TestCase):
             self.assertIn("Coding Agent", agent_html)
             self.assertIn("开发计划与进度", road_html)
             self.assertIn("/releases/tag/v1.2.13", rel_html)
-            self.assertIn("/releases/download/v1.2.13/3.110.078_o65m_os4_v1.2.13.zip", rel_html)
+            self.assertIn("/releases/download/v1.2.13/3.110.078_o65m_os4.zip", rel_html)
             self.assertIn("全量固件包", rel_html)
-            self.assertIn("3.110.078_o65m_os4_v1.2.13.zip", rel_html)
-            self.assertIn("3.110.078_o65m_os4_private_v1.2.13.zip", rel_html)
+            self.assertIn("3.110.078_o65m_os4.zip", rel_html)
+            self.assertIn("3.110.078_o65m_os4_private.zip", rel_html)
             self.assertNotIn("3.110.078_o65m_os4_lab.zip", rel_html)
             self.assertIn("/ota/manifest.json", rel_html)
             self.assertIn("代码和资源的共同适用版本", rel_html)

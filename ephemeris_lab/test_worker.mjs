@@ -192,6 +192,19 @@ test("private /lab/v2/elpo endpoints validate binaries, roles, rollback and expi
     // Reject corrupt checksum and out-of-window epoch.
     assert.equal((await sendBin(write, badCsum, "/lab/v2/elpo/gps")).status, 422);
     assert.equal((await sendBin(write, buildElpoFixture("gps", ghNow + 6), "/lab/v2/elpo/gps")).status, 422);
+    for (const kind of ["gps", "bds", "gal"]) {
+        const bytes = buildElpoFixture(kind, ghNow);
+        for (const field of [0, 3, 20]) {
+            const broken = bytes.slice();
+            const mid = 7 * 72;
+            broken[mid + field] ^= 1;
+            // A valid XOR must not hide a wrong hour or satellite ID.
+            if (field < 4) broken[mid + 68 + field] ^= 1;
+            assert.equal((await sendBin(write, broken, "/lab/v2/elpo/" + kind)).status, 422);
+        }
+    }
+    assert.equal(store.size, 0);
+    assert.equal((await sendBin(write, buildElpoFixture("bds", ghNow), "/lab/v2/elpo/bds")).status, 201);
     // Accept valid GPS and Galileo binaries, idempotent replay -> 204, conflict -> 409.
     assert.equal((await sendBin(write, gpsOk, "/lab/v2/elpo/gps")).status, 201);
     assert.equal((await sendBin(write, gpsOk, "/lab/v2/elpo/gps")).status, 204);

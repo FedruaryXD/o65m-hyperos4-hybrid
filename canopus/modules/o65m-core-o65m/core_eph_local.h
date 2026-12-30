@@ -4,11 +4,11 @@
 /* Private copies are never named *.log or *.txt (the feedback exporter scans those).
  * Backups stay beside each destination so atomic recovery never crosses volumes. */
 typedef struct {
-    const char *api_slug, *live, *backup, *copy, *saved, *label;
+    const char *api_slug, *live, *backup, *copy, *saved, *label, *swap;
 } eph_target_t;
 
 #define EPH_TARGET(key, file, lbl) {key, EPH_DIR_PATH "/" file, EPH_DIR_PATH "/" file ".bak", \
-    "/data/canopus/ep_" key ".arh", "/data/canopus/ep_" key "_bak.arh", lbl}
+    "/data/canopus/ep_" key ".arh", "/data/canopus/ep_" key "_bak.arh", lbl, EPH_DIR_PATH "/" file ".o65m-swap"}
 static const eph_target_t s_eph_targets[] = {
     EPH_TARGET("gps", "elpo_G&R.arh", "GPS+GLO"),
     EPH_TARGET("bds", "elpo_BD.arh",  "北斗"),
@@ -20,16 +20,16 @@ static uint8_t eph_load_auto_pref(void)
 {
     char c = '1';
     int fd = EPH_OPEN(EPH_AUTO_CFG_PATH, EPH_O_RDONLY);
-    if (fd < 0) return 1u; /* default ON */
-    if (canopus_fw_read(fd, &c, 1u) != 1) c = '1';
-    (void)canopus_fw_close(fd);
-    return (c == '0') ? 0u : 1u;
+    if (fd < 0) return gps_read_errno16() == 2; /* default ON only if absent */
+    int ok = canopus_fw_read(fd, &c, 1u) == 1 && c == '1';
+    return canopus_fw_close(fd) == 0 && ok;
 }
 
 static int eph_save_auto_pref(uint8_t enabled)
 {
     char c = enabled ? '1' : '0';
-    int fd = EPH_OPEN(EPH_AUTO_CFG_PATH, EPH_O_WRONLY | EPH_O_CREAT | EPH_O_TRUNC);
+    /* A failed one-byte write must not truncate a saved opt-out. */
+    int fd = EPH_OPEN(EPH_AUTO_CFG_PATH, EPH_O_WRONLY | EPH_O_CREAT);
     if (fd < 0) return 0;
     int ok = canopus_fw_write(fd, &c, 1u) == 1;
     return canopus_fw_close(fd) == 0 && ok;
@@ -56,6 +56,7 @@ static uint8_t eph_check_fd(int fd, unsigned idx, uint32_t now, eph_val_diag_t *
     uint8_t sats[64];
     uint32_t *rec = eph_block[0];
     int64_t size = canopus_fw_lseek(fd, 0, EPH_SEEK_END);
+    if (size < 0) return 4;
     if (size < 72 || size > EPH_MAX_FILE_BYTES) return 2;
     v->fsz = (uint32_t)size;
     if (v->fsz % 72u) return 3;
@@ -114,7 +115,7 @@ static uint8_t eph_inspect_path(const char *path, unsigned idx, uint32_t now, ui
     eph_val_diag_t v;
     gps_memzero(&v, sizeof(v));
     int fd = EPH_OPEN(path, EPH_O_RDONLY);
-    v.rc = fd < 0 ? 1 : eph_check_fd(fd, idx, now, &v, full);
+    v.rc = fd < 0 ? (gps_read_errno16() == 2 ? 1 : 4) : eph_check_fd(fd, idx, now, &v, full);
     if (fd >= 0 && canopus_fw_close(fd) != 0) v.rc = 4;
     if (diag) *diag = v;
     if (rem) *rem = v.rc == 0 ? (uint8_t)(v.gh0 + EPH_VALID_HOURS - now) : 0;
@@ -132,6 +133,7 @@ enum {
     EPH_DEC_UPGRADE          = 1u,
     EPH_DEC_REJECT_DOWNGRADE = 2u,
     EPH_DEC_REJECT_NOT_READY = 3u,
+    EPH_DEC_INVALID          = 4u,
 };
 
 enum {
@@ -156,9 +158,10 @@ static uint8_t eph_decide_replace(const eph_meta_t *local, const eph_meta_t *can
 {
     if (!cand || !cand->valid) {
         if (cand && cand->rc == 12u) return EPH_DEC_REJECT_NOT_READY;
-        return EPH_DEC_REJECT_DOWNGRADE;
+        return EPH_DEC_INVALID;
     }
-    if (cur_gh >= EPH_MIN_GPS_HOUR && cand->gh0 > cur_gh) {
+    if (cur_gh < EPH_MIN_GPS_HOUR || cur_gh > EPH_MAX_GPS_HOUR ||
+        cand->gh0 > cur_gh || (local && (local->rc == 4u || local->rc == 12u || local->rc == 18u))) {
         return EPH_DEC_REJECT_NOT_READY;
     }
     if (!local || !local->valid) {
@@ -199,15 +202,27 @@ static int eph_recover(const char *dst, const char *backup)
     if (saved <= 0) return saved;
     int live = eph_path_state(dst);
     if (live < 0) return -1;
-    /* Both files exist only after the validated replacement was published. */
-    if (live) return canopus_fw_unlink(backup);
+    /* An existing .bak may be an independent stock snapshot. */
+    if (live) return 0;
     return canopus_fw_rename(backup, dst);
+}
+
+static void eph_recover_target(unsigned idx, uint32_t now)
+{
+    const eph_target_t *t = &s_eph_targets[idx];
+    if (eph_recover(t->live, t->swap) != 0) return;
+    if (eph_recover(t->live, t->backup) != 0) return;
+    /* Power loss after rename but before cleanup. Only remove our own
+     * scratch copy once all live records have been read back successfully. */
+    if (eph_path_state(t->swap) == 1 && eph_inspect(idx, now, 0, 0, 1))
+        (void)canopus_fw_unlink(t->swap);
 }
 
 /* Single writer. The staged file must have passed eph_check_fd(..., full=1). */
 static int eph_publish(const char *tmp_path, const char *dst, const char *backup)
 {
-    if (eph_recover(dst, backup) != 0) return -1;
+    /* Never replace an orphan restored after the anti-downgrade decision. */
+    if (eph_path_state(backup) != 0) return -1;
     if (canopus_fw_rename(tmp_path, dst) == 0) return 0;
     /* NuttX EEXIST (17): preserve live file as backup before moving tmp into place. */
     if (gps_read_errno16() != 17 || canopus_fw_rename(dst, backup) != 0) return -1;

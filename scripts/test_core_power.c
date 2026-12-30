@@ -27,6 +27,14 @@ static int sample_clock(uint32_t id, void *out);
 static int realtime_clock(uint32_t id, void *out);
 static void *open_dir(const char *path) { (void)path; ++scans; return NULL; }
 
+static int media_rc;
+static int media_command(const char *target, const char *cmd, const char *arg, char *res, int len)
+{
+    (void)target; (void)arg; (void)res; (void)len;
+    assert(!strcmp(cmd, "volume"));
+    return media_rc;
+}
+#define FW_MEDIA_GRAPH_SEND_CMD media_command
 #define FW_LV_SCREEN_ACTIVE screen_active
 #define FW_LV_OBJ_GET_SCREEN mock_screen
 #define FW_LV_OBJ_GET_PARENT mock_parent
@@ -296,4 +304,10 @@ int main(void)
     test_notifications();
     test_schedule();
     test_power();
+    g_mvg.ctx = NULL;
+    g_mvg.sys_vol_pct = 65;
+    media_rc = -1;
+    assert(mvg_api_set_media_volume(80, 0) < 0 && mvg_api_get_media_volume() == 65);
+    media_rc = 0;
+    assert(!mvg_api_set_media_volume(80, 0) && mvg_api_get_media_volume() == 80);
 }
