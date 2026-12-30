@@ -234,29 +234,78 @@ test('historical cards collapse only in consecutive groups with bounded time spa
   assert.doesNotMatch(await render([a, { ...b, title: 'manual' }, b]), /<details/)
 })
 
-test('ephemeris proxy fetches v2 ELPO, forwards bytes and serves cached HEAD without D1', async t => {
-  const urls = []
-  const cache = new Map()
-  t.mock.method(globalThis, 'fetch', async url => {
-    urls.push(url)
-    return new Response(new Uint8Array(4032).fill(42), { headers: { 'X-ELPO-First-Hour': '123' } })
-  })
+function ephemeris(t) {
   const previous = globalThis.caches
+  const state = { hour: 411846, etag: '"v1"', calls: [], status: 200, cache: new Map() }
   t.after(() => { globalThis.caches = previous })
   globalThis.caches = { default: {
-    match: key => cache.get(key.url),
-    put: async (key, resp) => cache.set(key.url, resp)
+    match: async key => state.cache.get(key.url)?.clone(),
+    put: async (key, resp) => state.cache.set(key.url, resp)
   } }
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const { method, headers } = options
+    assert.equal(headers['Cache-Control'], 'no-cache')
+    assert.match(url, /^https:\/\/o65m-elpo-lab\.kanevincia\.workers\.dev\/v2\/elpo\/(gps|bds|gal)$/)
+    state.calls.push(method)
+    if (state.status !== 200) return new Response(null, { status: state.status })
+    if (method === 'GET') state.onGet?.()
+    const body = new Uint8Array(state.short ? 72 : 4032).fill(state.hour % 256)
+    return new Response(method === 'HEAD' ? null : body, { headers: {
+      'Content-Length': '4032', 'X-ELPO-First-Hour': String(state.hour), ETag: state.etag
+    } })
+  })
+  state.read = (kind, method = 'GET', host = origin) =>
+    worker.fetch(new Request(host + '/api/ephemeris/' + kind, { method }), {}, { waitUntil() {} })
+  return state
+}
+
+test('ephemeris validates each edge hit against the current version without D1', async t => {
+  const s = ephemeris(t)
   for (const kind of ['gps', 'bds', 'gal']) {
-    const url = origin + '/api/ephemeris/' + kind
-    const response = await worker.fetch(new Request(url), {}, { waitUntil() {} })
+    const response = await s.read(kind)
     assert.equal(response.status, 200)
     assert.equal(response.headers.get('X-Ephemeris-Kind'), kind)
-    assert.deepEqual(new Uint8Array(await response.arrayBuffer()), new Uint8Array(4032).fill(42))
-    const head = await worker.fetch(new Request(url, { method: 'HEAD' }), {})
-    assert.equal(head.headers.get('X-ELPO-First-Hour'), '123')
+    assert.equal(response.headers.get('Cache-Control'), 'no-store')
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    assert.deepEqual(bytes, new Uint8Array(4032).fill(s.hour % 256))
+    assert.deepEqual(new Uint8Array(await (await s.read(kind)).arrayBuffer()), bytes)
+    const head = await s.read(kind, 'HEAD')
+    assert.equal(head.headers.get('ETag'), '"v1"')
     assert.equal(head.body, null)
+    assert.deepEqual(s.calls.splice(0), ['HEAD', 'GET', 'HEAD', 'HEAD'])
   }
-  assert.deepEqual(urls, ['gps', 'bds', 'gal'].map(kind =>
-    'https://o65m-elpo-lab.kanevincia.workers.dev/v2/elpo/' + kind))
+  assert.equal(s.cache.size, 3)
+})
+
+test('a new upload is visible on both hosts immediately, including a HEAD/GET race', async t => {
+  const s = ephemeris(t)
+  const hosts = [origin, 'https://other.example']
+  for (const host of hosts) await s.read('gps', 'GET', host)
+  s.hour += 6
+  s.etag = '"v2"'
+  for (const host of hosts) {
+    const resp = await s.read('gps', 'GET', host)
+    assert.equal(resp.headers.get('X-ELPO-First-Hour'), String(s.hour))
+    assert.equal(new Uint8Array(await resp.arrayBuffer())[0], s.hour % 256)
+  }
+  s.etag = '"reissued"'
+  s.onGet = () => { s.hour += 6; s.etag = '"v3"' }
+  const response = await s.read('gps')
+  assert.equal(response.headers.get('ETag'), '"v3"')
+  s.onGet = () => assert.fail('actual version should already be cached')
+  assert.equal((await s.read('gps')).headers.get('ETag'), '"v3"')
+})
+
+test('no stale ELPO on expired or failed origin, no caching truncated data', async t => {
+  const s = ephemeris(t)
+  await s.read('bds')
+  s.status = 410
+  assert.equal((await s.read('bds')).status, 410)
+  s.status = 503
+  assert.equal((await s.read('bds')).status, 502)
+  s.status = 200
+  s.short = true
+  s.hour += 6
+  assert.equal((await s.read('bds')).status, 502)
+  assert.equal(s.cache.size, 1)
 })

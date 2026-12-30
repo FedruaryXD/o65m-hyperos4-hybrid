@@ -46,14 +46,15 @@ python3 -m ephemeris_lab.pipeline elpo "$work"
 - **GitHub Actions（`.github/workflows/ephemeris-lab.yml`）**：每天 UTC `04:23`、`10:23`、`16:23`、`22:23`（及手动 `workflow_dispatch`）运行：
   1. 执行 `baseline`（GFZ）与 `bundle`（WHU 北斗 + 切比雪夫质量门限），并将研究 JSON 写入私密 R2 桶；
   2. 执行 `elpo` 阶段，复用已验哈希的 GFZ + WHU SP3 合成当期 72 小时 `elpo_G&R.arh`、`elpo_GAL.arh`、`elpo_BD.arh` 及 `manifest.json`，输出精度/连续性摘要表并上传 7 天有效期的 `elpo-lab-test-batch` artifact；
-  3. 通过 `LAB_WRITE` Bearer 密钥将三份 `.arh` 原子上传至私密 R2 路径 `/lab/v2/elpo/{gps,gal,bds}`。
+  3. 通过 `LAB_WRITE` 将本批次生成的 `.arh` 逐个写入 `/lab/v2/elpo/{gps,gal,bds}`。每个对象独立更新，无北斗数据时不覆盖上一批北斗文件。
+  4. 新写入（201）和相同内容重放（204）均执行 `python3 -m ephemeris_lab.verify_distribution "$RUNNER_TEMP/orbit-job/elpo/manifest.json"`。该步骤不使用写密钥，按清单并行访问正式站和国内代理，核对起始 GPS 小时、字节数及 SHA-256。每个地址最多尝试三次。若验证失败，工作流报错，已写入的 R2 对象保持不变。
 - **Cloudflare Worker（`ephemeris_lab/worker.mjs`）**：使用独立 R2 桶 `o65m-elpo-lab`（绑定 `LAB`），区分写密钥 `LAB_WRITE` 与读密钥 `LAB_READ`：
 
 | 路径 | 鉴权 | 说明 |
 | :--- | :--- | :--- |
 | `/lab/v1/orbits` | `GET` 读 / `PUT` 写 | GFZ 24h 研究状态向量 JSON（上限 2 MiB） |
 | `/lab/v2/orbits`、`/model`、`/status`、`/now` | `GET` 读 / `PUT` 写（仅 `orbits`） | 四系统研究批次、ETag 范围读取模型、状态摘要与实时 ECEF 计算（上限 4 MiB） |
-| `/lab/v2/elpo/{gps,bds,gal}` | `GET` 读 / `PUT` 写 | 私有 72h ELPO 二进制暂存：写入强制校验 72B 对齐、头魔数/星位图、首尾 XOR、`gh_tail == gh0 + 66`、单调不回滚（`409`）与 72h 过期拦截（`410`） |
-| `/v2/elpo/{gps,bds,gal}` | 仅 `GET`（只读分发） | 供商店 Pages/反代（`/api/ephemeris/{gps,bds,gal}`）回源拉取经完整校验的 72h ELPO 二进制，过期自动返回 `410` |
+| `/lab/v2/elpo/{gps,bds,gal}` | `GET` 读 / `PUT` 写 | 私有 72h ELPO 二进制暂存：写入强制校验 72B 对齐、头魔数/星位图、逐条 XOR、卫星顺序和历元、`gh_tail == gh0 + 66`、单调不回滚（`409`）与 72h 过期拦截（`410`） |
+| `/v2/elpo/{gps,bds,gal}` | `GET` / `HEAD`（只读分发） | 供商店 Pages/反代（`/api/ephemeris/{gps,bds,gal}`）回源拉取经完整校验的 72h ELPO 二进制，过期自动返回 `410` |
 
 > 不要将密钥、原厂星历附件或临时计算产物提交进仓库。

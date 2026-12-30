@@ -552,48 +552,66 @@ async function saveWatchUpload(db, file) {
 
 const EPH_UPSTREAM_BASE = "https://o65m-elpo-lab.kanevincia.workers.dev/v2/elpo/";
 
+// Only cache immutable versions internally. The stable URL must revalidate
+// against the R2-backed Worker on every request, including other edge sites.
+function ephVersion(response, origin, kind) {
+  const hour = response.headers.get("X-ELPO-First-Hour");
+  const etag = response.headers.get("ETag");
+  const size = Number(response.headers.get("Content-Length"));
+  if (!/^\d{6}$/.test(hour || "") || Number(hour) % 6 || !etag ||
+      !Number.isInteger(size) || size < 4032 || size > 131072 || size % 72) return null;
+  const key = new Request(origin + "/api/ephemeris/" + kind + "/" + hour + "/" + encodeURIComponent(etag));
+  const headers = {
+    ...CORS_HEADERS,
+    "Content-Type": "application/octet-stream",
+    "Content-Length": String(size),
+    "Cache-Control": "no-store",
+    "X-Ephemeris-Kind": kind,
+    "X-ELPO-First-Hour": hour,
+    "ETag": etag,
+  };
+  return { key, headers, size, hour: Number(hour) };
+}
+
 async function handleEphemerisProxy(request, url, ctx) {
   const m = url.pathname.match(/^\/api\/ephemeris\/(gps|bds|gal)$/);
   if (!m) {
     return jsonResp({ error: "INVALID_TYPE", message: "type must be gps, bds, or gal" }, 400);
   }
   const kind = m[1];
-  const isHead = request.method === "HEAD";
-  const cache = caches.default;
-  const cacheKey = new Request(url.origin + "/api/ephemeris/" + kind, { method: "GET" });
-  const cached = await cache.match(cacheKey);
-  if (cached) {
-    return isHead ? new Response(null, { status: cached.status, headers: cached.headers }) : cached;
-  }
+  const signal = AbortSignal.timeout(15000);
+  const upstream = method => fetch(EPH_UPSTREAM_BASE + kind, {
+    method, signal,
+    headers: { "User-Agent": "o65m-canopus-ephemeris/2.1", "Cache-Control": "no-cache" },
+  });
+  const failed = status => jsonResp({ error: "UPSTREAM_ERROR", status }, status === 410 ? 410 : 502);
   try {
-    const upResp = await fetch(EPH_UPSTREAM_BASE + kind, {
-      headers: { "User-Agent": "o65m-canopus-ephemeris/2.0" },
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!upResp.ok) {
-      return jsonResp({ error: "UPSTREAM_ERROR", status: upResp.status }, upResp.status === 410 ? 410 : 502);
+    const head = await upstream("HEAD");
+    if (head.status !== 200) return failed(head.status);
+    const current = ephVersion(head, url.origin, kind);
+    if (!current) return failed(502);
+    if (request.method === "HEAD") return new Response(null, { headers: current.headers });
+
+    const cache = caches.default;
+    const cached = await cache.match(current.key).catch(() => null);
+    if (cached && cached.status === 200 && cached.headers.get("ETag") === current.headers.ETag &&
+        Number(cached.headers.get("Content-Length")) === current.size) {
+      return new Response(cached.body, { headers: current.headers });
     }
-    const buf = await upResp.arrayBuffer();
-    const len = buf.byteLength;
-    if (len < 4032 || len > 131072 || (len % 72) !== 0) {
-      return jsonResp({ error: "INVALID_ELPO_SIZE", size: len }, 502);
-    }
-    const respHeaders = {
-      "Content-Type": "application/octet-stream",
-      "Content-Length": String(len),
-      "Cache-Control": "public, max-age=1800",
-      "X-Ephemeris-Kind": kind,
-      ...CORS_HEADERS,
-    };
-    const firstHour = upResp.headers.get("X-ELPO-First-Hour");
-    if (firstHour) respHeaders["X-ELPO-First-Hour"] = firstHour;
-    const etag = upResp.headers.get("ETag");
-    if (etag) respHeaders["ETag"] = etag;
-    const resp = new Response(buf, { status: 200, headers: respHeaders });
+
+    const file = await upstream("GET");
+    if (file.status !== 200) return failed(file.status);
+    // A publish can happen between HEAD and GET. Store the actual GET version
+    // under its own key, never the key observed before the download.
+    const actual = ephVersion(file, url.origin, kind);
+    if (!actual || actual.hour < current.hour) return failed(502);
+    const buf = await file.arrayBuffer();
+    if (buf.byteLength !== actual.size) return jsonResp({ error: "INVALID_ELPO_SIZE" }, 502);
     if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+      const copy = new Response(buf, { headers: { ...actual.headers, "Cache-Control": "public, max-age=21600" } });
+      ctx.waitUntil(cache.put(actual.key, copy).catch(() => {}));
     }
-    return isHead ? new Response(null, { status: 200, headers: respHeaders }) : resp;
+    return new Response(buf, { headers: actual.headers });
   } catch (err) {
     return jsonResp({ error: "UPSTREAM_FETCH_FAILED", detail: String(err) }, 502);
   }
