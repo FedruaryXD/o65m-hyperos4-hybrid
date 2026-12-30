@@ -169,6 +169,7 @@
 #define MVG_NO_SPRING_ANIM_PATH        "/data/no_spring_anim"
 #define MVG_NO_MEDIA_ISLAND_PATH       "/data/no_media_island"
 #define MVG_NO_STATUS_ISLAND_PATH      "/data/no_status_island"
+#define MVG_SYS_VOL_PATH               "/data/o65m_sys_vol"
 #ifndef FW_LV_IMAGE_SET_INNER_ALIGN
 #define FW_LV_IMAGE_SET_INNER_ALIGN    0x60aa2fb9u /* lv_image_set_inner_align */
 #endif
@@ -1103,9 +1104,9 @@ static void mvg_island_apply_layout(int32_t w, int32_t h, int32_t y)
 
     if (expanded) {
         int local_media_prog = (g_mvg.pill_is_media_mode && g_mvg.pill_media_is_local && show_prog);
-        int32_t scroll_h = g_mvg.pill_is_long_text ? 142 : (local_media_prog ? 60 : 48);
-        int32_t scroll_y = local_media_prog ? 52 : 54;
-        int32_t prog_y = local_media_prog ? 122 : 96;
+        int32_t scroll_h = g_mvg.pill_is_long_text ? 142 : (local_media_prog ? 60 : (show_prog ? 56 : 48));
+        int32_t scroll_y = local_media_prog ? 52 : (show_prog ? 50 : 54);
+        int32_t prog_y = local_media_prog ? 122 : (show_prog ? 112 : 96);
         if (child_align_changed) {
             if (g_mvg.pill_badge) {
                 CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(g_mvg.pill_badge, MVG_ALIGN_TOP_LEFT, 18, 16);
@@ -1124,7 +1125,7 @@ static void mvg_island_apply_layout(int32_t w, int32_t h, int32_t y)
         mvg_obj_set_visible(g_mvg.pill_body_scroll, g_mvg.pill_sub_buf[0] != '\0');
         if (g_mvg.pill_body_scroll) {
             int32_t sw = (iw > 48) ? (iw - 48) : 24;
-            if (!local_media_prog && show_prog && scroll_h > 40) scroll_h = 38;
+            if (!local_media_prog && show_prog && scroll_h > 56) scroll_h = 56;
             CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(g_mvg.pill_body_scroll, sw, scroll_h);
             CALL_FW(fn_lv_obj_align_t, FW_LV_OBJ_ALIGN)(g_mvg.pill_body_scroll, MVG_ALIGN_TOP_LEFT, 24, scroll_y);
             if (g_mvg.pill_sub_label) {
@@ -1240,7 +1241,7 @@ static void mvg_island_set_state(uint32_t next_state)
         th = g_mvg.pill_is_long_text ? 268.0f :
              ((g_mvg.pill_is_media_mode && g_mvg.pill_media_is_local && g_mvg.pill_media_vol_valid) ? 258.0f :
               ((g_mvg.pill_is_media_mode && g_mvg.pill_media_is_local && g_mvg.pill_progress >= 0) ? 212.0f :
-               (g_mvg.pill_is_media_mode ? (g_mvg.pill_progress >= 0 ? 196.0f : 186.0f) : 172.0f)));
+               (g_mvg.pill_is_media_mode ? (g_mvg.pill_progress >= 0 ? 196.0f : 186.0f) : (g_mvg.pill_progress >= 0 ? 184.0f : 172.0f))));
         ty = 24.0f;
         g_mvg.pill_closing = 0u;
         if (g_mvg.pill_label && g_mvg.pill_header_buf[0]) {
@@ -2417,8 +2418,10 @@ static void mvg_on_sys_notify_event(void *ev)
     g_mvg.notify_in_cb = 0u;
 
     if (rc > 0) {
-        /* Wake screen cleanly & free msg_list via exact stock sequence (zero leak) */
+        /* Wake screen, restore haptic feedback suppressed by skipping orig(ev),
+         * and free msg_list via exact stock sequence (zero leak). */
         (void)CALL_FW(fn_mvg_screen_turn_on_t, FW_SCREEN_TURN_ON)("o65m_island", 26u);
+        mvg_fire_haptic(CANOPUS_HAPTIC_DOUBLE_CLICK);
         CALL_FW(fn_lv_ll_clear_t, FW_LV_LL_CLEAR)(msg_list, (void *)(uintptr_t)FW_NOTIFY_FREE_NODE_STRINGS);
         CALL_FW(fn_lv_ll_clear_t, FW_LV_LL_CLEAR)(msg_list, (void *)0);
         CALL_FW(fn_lv_free_t, FW_LV_FREE)(msg_list);
@@ -3330,7 +3333,14 @@ static int32_t mvg_api_set_media_volume(uint32_t pct, uint32_t node_mask)
     }
 
     if ((node_mask & O65M_VOL_MASK_ALL_MEDIA) != 0u) {
+        char vb[8];
+        uint32_t vp = mvg_append_u32(vb, 0u, (uint32_t)sizeof(vb), pct);
+        if (vp + 1u < (uint32_t)sizeof(vb)) {
+            vb[vp++] = '\n';
+            vb[vp] = '\0';
+        }
         g_mvg.sys_vol_pct = (uint8_t)pct;
+        (void)mvg_write_file_all(MVG_SYS_VOL_PATH, vb, vp);
     }
     return rc;
 }
@@ -4188,7 +4198,7 @@ static void mvg_poll_sys_events(void)
                 pos = mvg_append_u32(chg_msg, pos, sizeof(chg_msg), (uint32_t)lvl);
                 (void)mvg_append_str(chg_msg, pos, sizeof(chg_msg), "%");
             }
-            if (mvg_show_island(chg_msg, "HyperOS 超级岛 · 5秒后自动收起", 5000u, 0x34D399u,
+            if (mvg_show_island(chg_msg, "5秒后自动收起", 5000u, 0x34D399u,
                                 lvl, 0u, (o65m_mvg_pill_cb_t)0, (void *)0) > 0) {
                 g_mvg.sys_pill_count++;
             }
@@ -4358,6 +4368,25 @@ static void mvg_subsys_ensure_init(const struct canopus_context_v1 *ctx)
             if (kfd >= 0) {
                 (void)ctx->fs->close(ctx, kfd);
                 g_mvg.status_island_enabled = 0u;
+            }
+            kfd = ctx->fs->open(ctx, MVG_SYS_VOL_PATH, CANOPUS_FS_READ);
+            if (kfd >= 0) {
+                char vb[16];
+                int32_t vn = ctx->fs->read(ctx, kfd, vb, (uint32_t)(sizeof(vb) - 1u));
+                (void)ctx->fs->close(ctx, kfd);
+                if (vn > 0) {
+                    int32_t i = 0;
+                    uint32_t val = 0u, digits = 0u;
+                    vb[vn] = '\0';
+                    while (vb[i] == ' ' || vb[i] == '\t' || vb[i] == '\r' || vb[i] == '\n') i++;
+                    while (vb[i] >= '0' && vb[i] <= '9') {
+                        val = val * 10u + (uint32_t)(vb[i] - '0');
+                        digits++;
+                        if (val > 100u) val = 100u;
+                        i++;
+                    }
+                    if (digits > 0u) g_mvg.sys_vol_pct = (uint8_t)val;
+                }
             }
         }
         g_mvg.initialized        = 1u;

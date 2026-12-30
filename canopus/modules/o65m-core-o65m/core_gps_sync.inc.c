@@ -902,7 +902,7 @@ static void gps_sync_apply_time(uint64_t utc_sec, uint32_t utc_nsec,
         g_gps.last_source    = source;
         gps_sync_stop(GPS_ST_OK);
 
-        pos = fg_append_str(msg, pos, sizeof(msg), "时钟偏差 ");
+        pos = fg_append_str(msg, pos, sizeof(msg), "偏差 ");
         pos = gps_append_signed_delta(msg, pos, sizeof(msg), delta32);
         if (source == GPS_SRC_GPS && sats > 0u) {
             pos = fg_append_str(msg, pos, sizeof(msg), " · ");
@@ -911,7 +911,7 @@ static void gps_sync_apply_time(uint64_t utc_sec, uint32_t utc_nsec,
         } else if (source == GPS_SRC_NTP) {
             (void)fg_append_str(msg, pos, sizeof(msg), " · 阿里云NTP");
         }
-        (void)mvg_show_island((source == GPS_SRC_NTP) ? "阿里云 NTP 对时成功" : "GPS 对时成功",
+        (void)mvg_show_island((source == GPS_SRC_NTP) ? "NTP 对时成功" : "GPS 对时成功",
                               msg,
                               3500u, 0x34D399u, 100, 0u,
                               (o65m_mvg_pill_cb_t)0, (void *)0);

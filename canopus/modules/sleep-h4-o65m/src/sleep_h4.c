@@ -26,7 +26,7 @@
 #include "../../motion-vg-o65m/o65m_motion_vg.h"
 
 #define SLEEP_H4_MODULE_ID      "sleep_h4"
-#define SLEEP_H4_MODULE_VERSION "2.2.3"
+#define SLEEP_H4_MODULE_VERSION "2.2.4"
 
 /* Verified NuttX VFS open() flag on o65m (NOT Linux). */
 #define NUTTX_O_RDONLY 0x0001
@@ -163,7 +163,8 @@ typedef void  (*fn_lvx_style_apply_t)(void *, const void *, uint32_t, uint32_t);
 
 #define OS4_CALL_FW(type, addr) ((type)(uintptr_t)(addr))
 
-static uint8_t s_view_buf[4096];
+static uint8_t s_view_buf[4088]; /* 146 * 28B O65M_SLEEP_REC_SIZE */
+static uint8_t s_sleep_diag_code = 0u; /* 0=ok 1=missing 2=short 3=parse_empty */
 static uint8_t s_stage_buf[O65M_SLEEP_STAGE_BLK_SIZE];
 static char    s_hrv_buf[640];
 static char    s_hist_chunk[2048];
@@ -266,6 +267,59 @@ static uint32_t parse_u32_simple(const char *s, uint32_t len)
         i++;
     }
     return v;
+}
+
+static int32_t read_file_raw(const struct canopus_context_v1 *ctx,
+                             const char *path, void *buf, uint32_t cap);
+
+static int32_t read_file_tail_aligned(const struct canopus_context_v1 *ctx,
+                                      const char *path, uint8_t *buf,
+                                      uint32_t cap, uint32_t rec_size,
+                                      uint32_t *total_bytes_out)
+{
+    uint32_t cap_aligned = (rec_size > 0u) ? ((cap / rec_size) * rec_size) : cap;
+    uint32_t pos = 0u;
+    uint32_t total = 0u;
+    uint8_t chunk[224]; /* 8 * 28B */
+
+    if (total_bytes_out != 0) *total_bytes_out = 0u;
+    if (path == 0 || buf == 0 || cap_aligned == 0u) return -1;
+
+    if (ctx != 0 && ctx->fs != 0 && ctx->fs->open != 0 &&
+        ctx->fs->read != 0 && ctx->fs->close != 0) {
+        int32_t fd = ctx->fs->open(ctx, path, CANOPUS_FS_READ);
+        if (fd < 0) return -1;
+        for (;;) {
+            int32_t n = ctx->fs->read(ctx, fd, chunk, sizeof(chunk));
+            if (n <= 0) break;
+            total += (uint32_t)n;
+            if (pos + (uint32_t)n <= cap_aligned) {
+                for (int32_t i = 0; i < n; i++) buf[pos + (uint32_t)i] = chunk[i];
+                pos += (uint32_t)n;
+            } else {
+                uint32_t overflow = (pos + (uint32_t)n) - cap_aligned;
+                uint32_t drop = (rec_size > 0u)
+                    ? (((overflow + rec_size - 1u) / rec_size) * rec_size)
+                    : overflow;
+                if (drop >= pos) {
+                    uint32_t keep = ((uint32_t)n <= cap_aligned) ? (uint32_t)n : cap_aligned;
+                    uint32_t src_off = (uint32_t)n - keep;
+                    for (uint32_t i = 0u; i < keep; i++) buf[i] = chunk[src_off + i];
+                    pos = keep;
+                } else {
+                    uint32_t rem = pos - drop;
+                    for (uint32_t i = 0u; i < rem; i++) buf[i] = buf[drop + i];
+                    for (int32_t i = 0; i < n; i++) buf[rem + (uint32_t)i] = chunk[i];
+                    pos = rem + (uint32_t)n;
+                }
+            }
+        }
+        (void)ctx->fs->close(ctx, fd);
+        if (total_bytes_out != 0) *total_bytes_out = total;
+        return (int32_t)pos;
+    }
+
+    return read_file_raw(ctx, path, buf, cap_aligned);
 }
 
 static int32_t read_file_raw(const struct canopus_context_v1 *ctx,
@@ -541,10 +595,22 @@ static void refresh_sleep_data(const struct canopus_context_v1 *ctx)
     s_history.avg_min = 0u;
     s_hrv.valid = 0u;
 
-    n = read_file_raw(ctx, PATH_SLEEP_VIEW, s_view_buf, sizeof(s_view_buf));
-    if (n >= (int32_t)O65M_SLEEP_REC_SIZE) {
-        (void)sleep_h4_parse_view_file(s_view_buf, (uint32_t)n, &s_sleep);
-        (void)sleep_h4_parse_view_history(s_view_buf, (uint32_t)n, &s_history);
+    s_sleep_diag_code = 0u;
+    {
+        uint32_t total_sz = 0u;
+        n = read_file_tail_aligned(ctx, PATH_SLEEP_VIEW, s_view_buf,
+                                   sizeof(s_view_buf), O65M_SLEEP_REC_SIZE, &total_sz);
+        if (n < 0) {
+            s_sleep_diag_code = 1u; /* file missing or unreadable */
+        } else if (n < (int32_t)O65M_SLEEP_REC_SIZE) {
+            s_sleep_diag_code = 2u; /* fewer than 1 record */
+        } else {
+            (void)sleep_h4_parse_view_file(s_view_buf, (uint32_t)n, &s_sleep);
+            (void)sleep_h4_parse_view_history(s_view_buf, (uint32_t)n, &s_history);
+            if (!s_sleep.has_data) {
+                s_sleep_diag_code = 3u; /* records read, none matched parser guards */
+            }
+        }
     }
 
     if (s_sleep.has_data && s_sleep.date_yyyymmdd > 0u) {
@@ -1306,9 +1372,16 @@ static int32_t render_main(const struct canopus_context_v1 *ctx,
             rc = ctx->ui->text(tree, 4u, &t);
         }
         if (rc == CANOPUS_UI_OK) {
+            const char *desc = "佩戴手表入睡后将自动读取原生分期并融合夜间 HRV";
+            if (s_sleep_diag_code == 1u) {
+                desc = "未找到原厂睡眠文件 (view_sleep_v1)，请确认系统已生成睡眠记录";
+            } else if (s_sleep_diag_code == 2u) {
+                desc = "原厂睡眠文件为空或不足 1 条记录";
+            } else if (s_sleep_diag_code == 3u) {
+                desc = "已读取睡眠文件但未匹配到有效记录，建议上传诊断日志";
+            }
             struct canopus_ui_text_props_v1 t = {
-                sizeof(t), "佩戴手表入睡后将自动读取原生分期并融合夜间 HRV",
-                str_len("佩戴手表入睡后将自动读取原生分期并融合夜间 HRV"),
+                sizeof(t), desc, str_len(desc),
                 CANOPUS_UI_TEXT_DESCRIPTION
             };
             rc = ctx->ui->text(tree, 5u, &t);

@@ -88,11 +88,7 @@ static void test_positive_all_11_families(void)
         "S:/resource/app/timer/widget_bg.bin",
         "S:/resource/app/timer/widget_bg_rtl.bin",
         "S:/resource/app/timer/widget_bg_ltr.bin",
-        /* 11. Payments & Phone */
-        "S:/resource/app/alipay/widget_bg.bin",
-        "S:/resource/app/alipay/widget_rtl.bin",
-        "S:/resource/app/wxpay/widget_bg.bin",
-        "S:/resource/app/wxpay/widget_ltr.bin",
+        /* 11. Phone (alipay/wxpay excluded to prevent black border artifacts) */
         "S:/resource/app/phone/icon/widget_bg.bin",
         "S:/resource/app/phone/icon/widget_bg_rtl.bin",
     };
@@ -119,6 +115,10 @@ static void test_negative_paths(void)
         "S:/resource/app/settings/settings_bg.bin",
         "S:/resource/app/calendar/icon.bin",
         "S:/resource/app/phone/icon/call_btn.bin",
+        "S:/resource/app/alipay/widget_bg.bin",
+        "S:/resource/app/alipay/widget_rtl.bin",
+        "S:/resource/app/wxpay/widget_bg.bin",
+        "S:/resource/app/wxpay/widget_ltr.bin",
     };
     const size_t n = sizeof(k_negative_paths) / sizeof(k_negative_paths[0]);
 

@@ -310,6 +310,12 @@ jobs:
           cp in_rpk/*.rpk release_assets/
           cp in_store_rpk/*.rpk release_assets/
           cp in_canopus_modules/*.canopus release_assets/
+          SAFE_TAG="${TAG//[^a-zA-Z0-9._-]/-}"
+          for base in 3.110.078_o65m_os4 3.110.078_o65m_os4_private 3.110.078_o65m_os4_code_slim 3.110.078_o65m_os4_private_code_slim; do
+            if [ -f "release_assets/${base}.zip" ]; then
+              cp "release_assets/${base}.zip" "release_assets/${base}_${SAFE_TAG}.zip"
+            fi
+          done
 
       - name: Download Debug Bridge RPK artifact
         if: env.TAG != ''
@@ -346,6 +352,13 @@ jobs:
           # Remove the 5 loose WASM files from top-level release_assets/ (bundled into o65m_dev_runtime.zip)
           for src, _ in bundle_files[:5]:
               src.unlink()
+          import os, re, shutil
+          raw_tag = os.environ.get("TAG", "").strip()
+          if raw_tag:
+              safe_tag = re.sub(r"[^a-zA-Z0-9._-]", "-", raw_tag)
+              tagged_zip = Path(f"release_assets/o65m_dev_runtime_{safe_tag}.zip")
+              shutil.copy2(out_zip, tagged_zip)
+              print(f"Copied tag-versioned runtime bundle: {tagged_zip}")
           print(f"Bundled {len(bundle_files)} dev runtime files into {out_zip} ({out_zip.stat().st_size} bytes)")
           PY
           CPU_FREQ_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("canopus/modules/cpu-freq-o65m/Canopus.toml", "rb"))["module"]["version"])')

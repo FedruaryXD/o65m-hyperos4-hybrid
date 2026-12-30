@@ -775,9 +775,48 @@ static void hc_subsys_deactivate(const struct canopus_context_v1 *ctx)
     g_hc.enabled = 0u;
 }
 
+static void *hc_find_icon_container(void *lroot, void *lsub)
+{
+    void *best = (void *)0;
+    uint32_t best_n = 0u;
+    if (fg_ptr_valid(lsub)) {
+        uint32_t n = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
+        if (n >= 6u) return lsub;
+    }
+    if (fg_ptr_valid(lroot)) {
+        uint32_t rn = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lroot);
+        if (rn > 8u) rn = 8u;
+        for (uint32_t i = 0u; i < rn; ++i) {
+            void *ch = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(lroot, (int32_t)i);
+            uint32_t cn;
+            if (!fg_ptr_valid(ch)) continue;
+            cn = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(ch);
+            if (cn >= 6u && cn > best_n) {
+                best = ch;
+                best_n = cn;
+            }
+            if (cn > 0u && cn <= 6u) {
+                for (uint32_t j = 0u; j < cn; ++j) {
+                    void *gc = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(ch, (int32_t)j);
+                    uint32_t gcn;
+                    if (!fg_ptr_valid(gc)) continue;
+                    gcn = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(gc);
+                    if (gcn >= 6u && gcn > best_n) {
+                        best = gc;
+                        best_n = gcn;
+                    }
+                }
+            }
+        }
+    }
+    return best;
+}
+
 static void hc_subsys_tick(const struct canopus_context_v1 *ctx)
 {
+    void *lroot;
     void *lsub;
+    void *target;
     /* Fast path when disabled: zero overhead, zero intervention */
     if (!g_hc.enabled) {
         if (g_hc.attached) hc_detach_lsub();
@@ -789,8 +828,10 @@ static void hc_subsys_tick(const struct canopus_context_v1 *ctx)
         hc_poll_cmd_file(ctx);
         if (!g_hc.enabled) return; /* off detached the launcher */
     }
-    lsub = *(void * volatile *)(uintptr_t)FW_LAUNCHER_SUB_PTR;
-    if (!fg_ptr_valid(lsub)) {
+    lroot = *(void * volatile *)(uintptr_t)FW_LAUNCHER_ROOT_PTR;
+    lsub  = *(void * volatile *)(uintptr_t)FW_LAUNCHER_SUB_PTR;
+    target = hc_find_icon_container(lroot, lsub);
+    if (!fg_ptr_valid(target)) {
         if (g_hc.attached) {
             hc_stop_anim_timer();
             g_hc.attached = 0u;
@@ -799,8 +840,8 @@ static void hc_subsys_tick(const struct canopus_context_v1 *ctx)
         return;
     }
 
-    if (!g_hc.attached || g_hc.attached_lsub != lsub) {
-        hc_attach_lsub(lsub);
+    if (!g_hc.attached || g_hc.attached_lsub != target) {
+        hc_attach_lsub(target);
         if (g_hc.attached && !g_hc.auto_diag_done) {
             g_hc.auto_diag_done = 1u;
             hc_dump_diag(ctx, "auto_attach");

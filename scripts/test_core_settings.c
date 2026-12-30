@@ -5,7 +5,7 @@
 #include "canopus_services.h"
 #include "canopus_ui.h"
 
-#define O65M_CORE_MODULE_VERSION "1.5.32"
+#define O65M_CORE_MODULE_VERSION "1.5.34"
 #define fg_strlen strlen
 #define fg_append_str(b, o, c, v) (snprintf((b) + (o), (c) - (o), "%s", (v)) + (o))
 #define fg_append_u32(b, o, c, v) (snprintf((b) + (o), (c) - (o), "%u", (unsigned)(v)) + (o))
