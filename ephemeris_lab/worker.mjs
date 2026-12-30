@@ -27,10 +27,10 @@ function validateElpoBinary(body, kind) {
     if (body.byteLength < 72 || body.byteLength > ELPO_MAX_BYTES || body.byteLength % 72 !== 0)
         return null;
     const view = new DataView(body);
-    let nsat = 0;
+    const slots = [];
     let firstRecOff = 0;
     if (kind === "gps") {
-        nsat = 56;
+        for (let i = 0; i < 56; ++i) slots.push(i < 32 ? i + 1 : i + 33);
         if (body.byteLength !== 12 * 56 * 72) return null;
     } else {
         if (!xorRecordOk(view, 0)) return null;
@@ -42,17 +42,23 @@ function validateElpoBinary(body, kind) {
             const bit = ((i < 32 ? w1 : w4) >>> (i % 32)) & 1;
             if (bit) {
                 if (i >= lim) return null;
-                nsat++;
+                slots.push((kind === "bds" ? 201 : 101) + i);
             }
         }
-        if (!nsat || body.byteLength !== (1 + 12 * nsat) * 72) return null;
+        if (!slots.length || body.byteLength !== (1 + 12 * slots.length) * 72) return null;
         firstRecOff = 72;
     }
-    const lastRecOff = body.byteLength - 72;
-    if (!xorRecordOk(view, firstRecOff) || !xorRecordOk(view, lastRecOff)) return null;
+    const nsat = slots.length;
     const gh0 = view.getUint32(firstRecOff, true) & 0xffffff;
-    const ghTail = view.getUint32(lastRecOff, true) & 0xffffff;
-    if (gh0 < 350000 || gh0 > 600000 || gh0 % 6 !== 0 || ghTail !== gh0 + 66) return null;
+    if (gh0 < 350000 || gh0 > 600000 || gh0 % 6 !== 0) return null;
+    // Match the watch's full check before replacing the last usable R2 object.
+    for (let i = 0; i < 12 * nsat; ++i) {
+        const offset = firstRecOff + i * 72;
+        const word = view.getUint32(offset, true);
+        if ((word >>> 24) !== slots[i % nsat] ||
+            (word & 0xffffff) !== gh0 + 6 * Math.floor(i / nsat) ||
+            !xorRecordOk(view, offset)) return null;
+    }
     const epoch = gh0 * 3600;
     if (!validTime(epoch)) return null;
     return {gh0, epoch, nsat};
@@ -235,12 +241,16 @@ async function handleElpo(request, env, kind, isPublic = false) {
         if (!obj) return reply(404);
         const epoch = Number(obj.customMetadata?.epoch);
         const gh0 = Number(obj.customMetadata?.first_hour);
-        if (!Number.isSafeInteger(epoch) || nowGPS() >= epoch + 72 * 3600) return reply(410);
+        const now = nowGPS();
+        const remaining = epoch + 72 * 3600 - now;
+        if (!Number.isSafeInteger(epoch) || epoch > now || remaining <= 0 ||
+            !Number.isInteger(gh0) || gh0 * 3600 !== epoch) return reply(410);
         const respHeaders = {
             ...(isPublic ? publicBinHeaders : binHeaders),
             ETag: obj.httpEtag,
             "X-ELPO-First-Hour": String(gh0),
         };
+        if (isPublic) respHeaders["Cache-Control"] = `public, max-age=${Math.min(1800, remaining)}`;
         if (Number.isSafeInteger(obj.size)) respHeaders["Content-Length"] = String(obj.size);
         return new Response(request.method === "HEAD" ? null : obj.body, {headers: respHeaders});
     }

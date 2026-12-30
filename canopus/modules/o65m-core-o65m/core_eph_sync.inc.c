@@ -23,7 +23,7 @@ typedef int (*fn_eph_open_t)(const char *path, int oflags, int mode);
 
 #define EPH_CURL_TASK_PRIO          60
 #define EPH_CURL_TASK_STACK         16384
-#define EPH_FILE_TIMEOUT_TICKS      48u     /* 48 * 500 ms = 24 s per file hard cap */
+#define EPH_FILE_TIMEOUT_TICKS      48u     /* 48 * 500 ms = discard late results, reap writer before reuse */
 #define EPH_BOOT_SETTLE_S           90u     /* 90 s after activate before auto-check */
 #define EPH_AUTO_CHECK_INTERVAL_S   21600u  /* 6 h */
 #define EPH_AUTO_FAIL_COOLDOWN_S    3600u   /* 1 h cooldown after failed auto-sync */
@@ -89,7 +89,7 @@ static uint32_t eph_now_gps_hour(void)
     if (ts.tv_sec < (EPH_GPS_EPOCH_UNIX + 1260000000LL)) {
         return 0u; /* clock not yet synced (< ~2019-12) */
     }
-    diff = ts.tv_sec - EPH_GPS_EPOCH_UNIX;
+    diff = ts.tv_sec - EPH_GPS_EPOCH_UNIX + 18LL; /* Same GPS-UTC offset as Worker. */
     if (diff <= 0 || diff > 4200000000LL) {
         return 0u;
     }
@@ -219,7 +219,7 @@ static int eph_launch_current_file(void)
     char *argv_curl[16];
     uint32_t pos = 0u;
     int pid;
-    const char *base = g_eph.using_fallback ? EPH_FALLBACK_BASE_URL : EPH_PRIMARY_BASE_URL;
+    const char *base;
 
     while (g_eph.cur_idx < 3u) {
         if (eph_should_skip_local(g_eph.cur_idx)) {
@@ -239,6 +239,7 @@ static int eph_launch_current_file(void)
     (void)canopus_fw_mkdir(EPH_DIR_PATH, 0755u);
     (void)canopus_fw_unlink(EPH_TMP_PATH);
 
+    base = g_eph.using_fallback ? EPH_FALLBACK_BASE_URL : EPH_PRIMARY_BASE_URL;
     g_eph.cur_url[0] = '\0';
     pos = fg_append_str(g_eph.cur_url, 0u, (uint32_t)sizeof(g_eph.cur_url), base);
     (void)fg_append_str(g_eph.cur_url, pos, (uint32_t)sizeof(g_eph.cur_url),
@@ -347,7 +348,7 @@ static void eph_sync_finish(uint8_t final_state)
             (void)mvg_show_island("星历部分完成", sub, 3000u, 0xFBBF24u, -1, 0u,
                                   (o65m_mvg_pill_cb_t)0, (void *)0);
         }
-    } else if (final_state == EPH_ST_ERROR || outcome == EPH_RES_FAIL) {
+    } else if (final_state == EPH_ST_ERROR || (final_state == EPH_ST_DONE && outcome == EPH_RES_FAIL)) {
         g_eph.state = EPH_ST_ERROR;
         g_eph.fail_cooldown_s = EPH_AUTO_FAIL_COOLDOWN_S;
         if (!g_eph.is_auto_run) {
@@ -425,7 +426,12 @@ static void eph_sync_toggle_auto(void)
 {
     g_eph.auto_enabled = g_eph.auto_enabled ? 0u : 1u;
     (void)canopus_fw_mkdir("/data/canopus", 0755u);
-    (void)eph_save_auto_pref(g_eph.auto_enabled);
+    if (!g_eph.auto_enabled && g_eph.is_auto_run && g_eph.state == EPH_ST_RUNNING)
+        g_eph.state = EPH_ST_CANCEL;
+    if (!eph_save_auto_pref(g_eph.auto_enabled)) {
+        (void)mvg_show_island("星历设置保存失败", "仅本次运行生效，重启后请复查",
+                              3000u, 0xFBBF24u, -1, 0u, (o65m_mvg_pill_cb_t)0, (void *)0);
+    }
 }
 
 /* The boot/renew interval and the failure guard elapse concurrently.
@@ -463,13 +469,17 @@ static void eph_sync_subsys_tick(const struct canopus_context_v1 *ctx, uint32_t 
                     eph_val_diag_t cvd, lvd;
                     uint8_t crem = 0u, lrem = 0u;
                     uint8_t cvalid = 0u, lvalid = 0u;
-                    uint8_t dec = EPH_DEC_REJECT_DOWNGRADE;
+                    uint8_t dec = EPH_DEC_INVALID;
                     int rrc = -99;
 
                     gps_memzero(&cvd, sizeof(cvd));
                     gps_memzero(&lvd, sizeof(lvd));
-                    if (status == 0) {
+                    if (status == 0 && g_eph.file_ticks < EPH_FILE_TIMEOUT_TICKS) {
                         cvalid = eph_inspect_path(EPH_TMP_PATH, g_eph.cur_idx, cur_gh, &crem, &cvd, 1u);
+                        if (cvalid && cvd.gh0 % 6u) {
+                            cvalid = 0u;
+                            cvd.rc = 16u;
+                        }
                         lvalid = eph_inspect(g_eph.cur_idx, cur_gh, &lrem, &lvd, 1u);
                         {
                             eph_meta_t lm = { lvalid, lrem, lvd.rc, lvd.nsat, lvd.gh0, lvd.gh_tail };
@@ -477,14 +487,14 @@ static void eph_sync_subsys_tick(const struct canopus_context_v1 *ctx, uint32_t 
                             dec = eph_decide_replace(&lm, &cm, cur_gh);
                         }
                         if (dec == EPH_DEC_UPGRADE) {
-                            rrc = eph_publish(EPH_TMP_PATH, target->live, target->backup);
+                            rrc = eph_publish(EPH_TMP_PATH, target->live, target->swap);
                             if (rrc == 0) {
                                 g_eph.ok_count++;
                                 advance = 1u;
                             } else {
                                 (void)canopus_fw_unlink(EPH_TMP_PATH);
                             }
-                        } else if (dec == EPH_DEC_SKIP || (dec == EPH_DEC_REJECT_DOWNGRADE && lvalid)) {
+                        } else if (dec == EPH_DEC_SKIP || (dec == EPH_DEC_REJECT_DOWNGRADE && cvalid && lvalid)) {
                             (void)canopus_fw_unlink(EPH_TMP_PATH);
                             g_eph.skipped_count++;
                             rrc = 2;
@@ -642,9 +652,8 @@ static void eph_sync_subsys_activate(const struct canopus_context_v1 *ctx)
     g_eph.curl_pid = -1;
     g_eph.check_in_s = EPH_BOOT_SETTLE_S;
     g_eph.fail_cooldown_s = 0u;
-    for (i = 0u; i < 3u; i++) {
-        (void)eph_recover(s_eph_targets[i].live, s_eph_targets[i].backup);
-    }
+    uint32_t now = eph_now_gps_hour();
+    for (i = 0u; i < 3u; i++) eph_recover_target(i, now);
     g_eph.auto_enabled = eph_load_auto_pref();
     eph_scan_local_status(0u);
     eph_diag_dump_snapshot("activate");

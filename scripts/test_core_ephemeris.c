@@ -36,7 +36,7 @@ static const char *leaf(const char *s) { return strrchr(s, '/') + 1; }
 static int EPH_OPEN(const char *p, int f)
 {
     if (bad_pref && !strcmp(p, EPH_AUTO_CFG_PATH)) { errno = EIO; return -1; }
-    return open(leaf(p), f == EPH_O_RDONLY ? O_RDONLY : O_WRONLY|O_CREAT|O_TRUNC, 0600);
+    return open(leaf(p), f == EPH_O_RDONLY ? O_RDONLY : O_WRONLY|O_CREAT|((f & EPH_O_TRUNC) ? O_TRUNC : 0), 0600);
 }
 static int canopus_fw_write(int fd, const void *src, int len)
 {
@@ -107,10 +107,13 @@ int main(void)
     assert(eph_load_auto_pref() == 1u);
     assert(eph_save_auto_pref(0u) == 1);
     assert(eph_load_auto_pref() == 0u);
+    bad_write = 1;
+    assert(!eph_save_auto_pref(1u) && !eph_load_auto_pref());
+    bad_write = 0;
     assert(eph_save_auto_pref(1u) == 1);
     assert(eph_load_auto_pref() == 1u);
     bad_pref = 1;
-    assert(eph_save_auto_pref(0u) == 0);
+    assert(!eph_load_auto_pref() && eph_save_auto_pref(0u) == 0);
     bad_pref = 0;
 
     /* Strict full per-record validation (XOR, PRN, continuity, freshness). */
@@ -146,6 +149,11 @@ int main(void)
     assert(eph_decide_replace(&local, &more,  411846) == EPH_DEC_UPGRADE);
     assert(eph_decide_replace(&local, &fut,   411846) == EPH_DEC_REJECT_NOT_READY);
     assert(eph_decide_replace(&miss,  &newer, 411846) == EPH_DEC_UPGRADE);
+    assert(eph_decide_replace(&local, &miss, 411846) == EPH_DEC_INVALID);
+    assert(eph_decide_replace(&fut, &newer, 411846) == EPH_DEC_REJECT_NOT_READY);
+    assert(eph_decide_replace(&miss, &newer, 0) == EPH_DEC_REJECT_NOT_READY);
+    miss.rc = 4;
+    assert(eph_decide_replace(&miss, &newer, 411846) == EPH_DEC_REJECT_NOT_READY);
     assert(eph_classify_finish(3, 0, 0) == EPH_RES_ALL_OK);
     assert(eph_classify_finish(0, 3, 0) == EPH_RES_ALL_SKIP);
     assert(eph_classify_finish(1, 1, 1) == EPH_RES_PARTIAL);
@@ -155,10 +163,10 @@ int main(void)
     fixture_at(EPH_TMP_PATH, 1, 411828u, 0);
     sim_eexist = 1;
     fail_second_rename = 1;
-    assert(eph_publish(EPH_TMP_PATH, b->live, b->backup) == -1);
+    assert(eph_publish(EPH_TMP_PATH, b->live, b->swap) == -1);
     assert(inspect(1, 411828, 0) == 66); /* rolled back intact to gh0=411822 */
     fail_second_rename = 0;
-    assert(eph_publish(EPH_TMP_PATH, b->live, b->backup) == 0);
+    assert(eph_publish(EPH_TMP_PATH, b->live, b->swap) == 0);
     assert(inspect(1, 411828, 0) == 72); /* atomically upgraded to gh0=411828 */
     assert(access(leaf(b->backup), F_OK) != 0);
     sim_eexist = 0;
@@ -168,6 +176,20 @@ int main(void)
     assert(eph_recover(b->live, b->backup) == 0);
     assert(inspect(1, 411828, 0) == 72);
     assert(access(leaf(b->backup), F_OK) != 0);
+
+    /* Never drop an unrelated backup or clean up a swap beside corrupt data. */
+    fixture_at(b->swap, 1, 411828u, 0);
+    fixture_at(b->backup, 1, 411822u, 0);
+    fixture(1, 3);
+    eph_recover_target(1, 411828u);
+    assert(!access(leaf(b->backup), F_OK) && !access(leaf(b->swap), F_OK));
+    assert(eph_publish(EPH_TMP_PATH, b->live, b->swap) == -1);
+    assert(!unlink(leaf(b->live)));
+    eph_recover_target(1, 411828u);
+    assert(inspect(1, 411828, 0) == 72 && !access(leaf(b->backup), F_OK));
+    fixture_at(b->swap, 1, 411822u, 0);
+    eph_recover_target(1, 411828u);
+    assert(access(leaf(b->swap), F_OK) && !unlink(leaf(b->backup)));
 
     /* Export snapshot still works and preserves originals. */
     fixture(1, 0);
@@ -192,4 +214,5 @@ int main(void)
     }
     unlink(leaf(b->saved)); unlink(leaf(b->backup)); unlink(leaf(EPH_AUTO_CFG_PATH));
     assert(!chdir("/") && !rmdir(dir));
+    return 0;
 }
