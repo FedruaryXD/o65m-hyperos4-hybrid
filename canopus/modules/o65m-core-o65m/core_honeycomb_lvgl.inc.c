@@ -31,12 +31,16 @@ static hc_orig_rect_t *hc_saved_rect(void *child, void *parent)
     return empty;
 }
 
+#if FW_LV_IMAGE_SET_SCALE != 0u
+typedef void (*fn_hc_img_scale_t)(void *obj, uint32_t scale);
+#endif
+
 static void hc_apply_layout_to_lsub(void *lsub)
 {
     uint32_t n, i;
     if (!fg_ptr_valid(lsub)) return;
     n = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
-    if (n > HC_MAX_ITEMS) n = HC_MAX_ITEMS;
+    if (n > HC_MAX_ITEMS) return;
     if (n != g_hc.item_count) {
         hc_gen_hex_cluster(&g_hc, n);
         hc_compute_layout(&g_hc);
@@ -61,10 +65,9 @@ static void hc_apply_layout_to_lsub(void *lsub)
             ch, FG_STYLE_IMAGE_OPA, (uint32_t)it->opa, 0u);
 
 #if FW_LV_IMAGE_SET_SCALE != 0u
-        {
-            typedef void (*fn_img_scale_t)(void *obj, uint32_t scale);
+        if (fg_image_class && *(const uintptr_t *)ch == fg_image_class) {
             uint32_t lv_scale = (uint32_t)hc_round_i32(it->scale * 256.0f);
-            CALL_FW(fn_img_scale_t, FW_LV_IMAGE_SET_SCALE)(ch, lv_scale);
+            CALL_FW(fn_hc_img_scale_t, FW_LV_IMAGE_SET_SCALE)(ch, lv_scale);
         }
 #elif FW_LV_OBJ_SET_STYLE_TRANSFORM_SCALE != 0u
         {
@@ -92,9 +95,8 @@ static void hc_restore_lsub_layout(void *lsub)
         CALL_FW(fn_lv_obj_set_local_style_prop_t, FW_LV_OBJ_SET_LOCAL_STYLE_PROP)(
             ch, FG_STYLE_IMAGE_OPA, 255u, 0u);
 #if FW_LV_IMAGE_SET_SCALE != 0u
-        {
-            typedef void (*fn_img_scale_t)(void *obj, uint32_t scale);
-            CALL_FW(fn_img_scale_t, FW_LV_IMAGE_SET_SCALE)(ch, 256u);
+        if (fg_image_class && *(const uintptr_t *)ch == fg_image_class) {
+            CALL_FW(fn_hc_img_scale_t, FW_LV_IMAGE_SET_SCALE)(ch, 256u);
         }
 #elif FW_LV_OBJ_SET_STYLE_TRANSFORM_SCALE != 0u
         typedef void (*fn_xform_scale_t)(void *, int32_t, uint32_t);
@@ -105,10 +107,57 @@ static void hc_restore_lsub_layout(void *lsub)
     CALL_FW(fn_lv_obj_invalidate_t, FW_LV_OBJ_INVALIDATE)(lsub);
 }
 
+/* During teardown check membership even if the child count has shrunk.
+ * Only traverse live roots, never dereference a cached target to validate it. */
+static void *hc_find_icon_container(void *lroot, void *lsub, void *wanted)
+{
+    void *best = (void *)0;
+    uint32_t best_n = 0u;
+    if (wanted && wanted == lsub) return wanted;
+    if (!wanted && fg_ptr_valid(lsub)) {
+        uint32_t n = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
+        if (n >= 6u && n <= HC_MAX_ITEMS) return lsub;
+    }
+    if (fg_ptr_valid(lroot)) {
+        uint32_t rn = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lroot);
+        if (rn > 8u) rn = 8u;
+        for (uint32_t i = 0u; i < rn; ++i) {
+            void *ch = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(lroot, (int32_t)i);
+            uint32_t cn;
+            if (!fg_ptr_valid(ch)) continue;
+            if (wanted && ch == wanted) return ch;
+            cn = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(ch);
+            if (!wanted && cn >= 6u && cn <= HC_MAX_ITEMS && cn > best_n) {
+                best = ch;
+                best_n = cn;
+            }
+            if (cn > 0u && (cn <= 6u || wanted)) {
+                for (uint32_t j = 0u; j < cn && j < 6u; ++j) {
+                    void *gc = CALL_FW(fn_lv_obj_get_child_t, FW_LV_OBJ_GET_CHILD)(ch, (int32_t)j);
+                    uint32_t gcn;
+                    if (!fg_ptr_valid(gc)) continue;
+                    if (wanted) {
+                        if (gc == wanted) return gc;
+                        continue;
+                    }
+                    gcn = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(gc);
+                    if (gcn >= 6u && gcn <= HC_MAX_ITEMS && gcn > best_n) {
+                        best = gc;
+                        best_n = gcn;
+                    }
+                }
+            }
+        }
+    }
+    return best;
+}
+
 static int hc_container_current(void)
 {
     return g_hc.attached && fg_ptr_valid(g_hc.attached_lsub) &&
-        g_hc.attached_lsub == *(void * volatile *)(uintptr_t)FW_LAUNCHER_SUB_PTR;
+        hc_find_icon_container(*(void * volatile *)(uintptr_t)FW_LAUNCHER_ROOT_PTR,
+                               *(void * volatile *)(uintptr_t)FW_LAUNCHER_SUB_PTR,
+                               g_hc.attached_lsub) != 0;
 }
 
 static void hc_anim_timer_cb(void *timer)
@@ -116,7 +165,7 @@ static void hc_anim_timer_cb(void *timer)
     uint32_t now = fg_now_ms();
     float dt = HC_FRAME_DT_DEFAULT;
     int active;
-    (void)timer;
+    if (!timer || timer != g_hc.anim_timer) return;
 
     if (!g_hc.enabled || !hc_container_current()) {
         hc_stop_anim_timer();
@@ -162,6 +211,7 @@ static void hc_on_lsub_event(void *event)
     code = CALL_FW(fn_lv_event_get_code_t, FW_LV_EVENT_GET_CODE)(event);
     if (code == FG_EVENT_DELETE) {
         hc_stop_anim_timer();
+        g_hc.dragging = 0u;
         g_hc.attached = 0u;
         g_hc.attached_lsub = (void *)0;
         return;
@@ -201,6 +251,7 @@ static void hc_on_lsub_event(void *event)
 static void hc_detach_lsub(void)
 {
     hc_stop_anim_timer();
+    g_hc.dragging = 0u;
     if (hc_container_current()) {
         CALL_FW(fn_lv_obj_remove_event_cb_t, FW_LV_OBJ_REMOVE_EVENT_CB)(
             g_hc.attached_lsub, (void *)hc_on_lsub_event);
@@ -218,7 +269,7 @@ static void hc_attach_lsub(void *lsub)
     if (g_hc.attached) hc_detach_lsub();
 
     n = CALL_FW(fn_lv_obj_get_child_cnt_t, FW_LV_OBJ_GET_CHILD_COUNT)(lsub);
-    if (n == 0u) return;
+    if (n == 0u || n > HC_MAX_ITEMS) return;
     hc_engine_init(&g_hc, n);
     hc_compute_layout(&g_hc);
 

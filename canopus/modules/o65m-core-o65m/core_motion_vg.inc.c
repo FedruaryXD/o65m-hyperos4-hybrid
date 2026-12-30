@@ -2032,7 +2032,7 @@ static int32_t mvg_show_island_ex(const char *banner_text, const char *expanded_
         inner, mvg_island_on_body_click, MVG_PILL_LV_EVENT_CLICKED, (void *)0);
 
     if (g_mvg.pill_blur_allocated) {
-        void *bimg = CALL_FW(fn_lv_image_create_t, FW_LV_IMAGE_CREATE)(inner, (const void *)0);
+        void *bimg = fg_create_image(inner);
         if (bimg) {
             g_mvg.pill_blur_img = bimg;
             CALL_FW(fn_lv_obj_remove_style_all_t, FW_LV_OBJ_REMOVE_STYLE_ALL)(bimg);
@@ -2304,6 +2304,13 @@ static uint32_t mvg_notify_accent_rgb(const char *app_id, const char *app_name)
         return 0xFB7185u; /* Alert Rose */
     }
     return 0x38BDF8u; /* Default HyperOS Cyan */
+}
+
+static void mvg_fire_haptic(uint32_t preset)
+{
+    if (g_mvg.ctx && g_mvg.ctx->haptics && g_mvg.ctx->haptics->vibrate_preset) {
+        (void)g_mvg.ctx->haptics->vibrate_preset(g_mvg.ctx, preset);
+    }
 }
 
 static void mvg_on_sys_notify_event(void *ev)
@@ -3332,7 +3339,7 @@ static int32_t mvg_api_set_media_volume(uint32_t pct, uint32_t node_mask)
         if (r < 0 && rc == 0) rc = (int32_t)r;
     }
 
-    if ((node_mask & O65M_VOL_MASK_ALL_MEDIA) != 0u) {
+    if (rc == 0 && (node_mask & O65M_VOL_MASK_ALL_MEDIA) != 0u && pct != g_mvg.sys_vol_pct) {
         char vb[8];
         uint32_t vp = mvg_append_u32(vb, 0u, (uint32_t)sizeof(vb), pct);
         if (vp + 1u < (uint32_t)sizeof(vb)) {
@@ -3668,13 +3675,6 @@ static void mvg_breath_update_label(void)
     CALL_FW(fn_lv_label_set_text_t, FW_LV_LABEL_SET_TEXT)(g_mvg.overlay_lbl, b_lbl);
 }
 
-static void mvg_fire_haptic(uint32_t preset)
-{
-    if (g_mvg.ctx && g_mvg.ctx->haptics && g_mvg.ctx->haptics->vibrate_preset) {
-        (void)g_mvg.ctx->haptics->vibrate_preset(g_mvg.ctx, preset);
-    }
-}
-
 static void mvg_demo_tick(void *timer)
 {
     uint32_t now = mvg_now_ms();
@@ -3925,7 +3925,7 @@ static void mvg_open_demo(uint32_t mode)
             g_mvg.backdrop_dsc.stride    = (uint16_t)g_mvg.backdrop_buf.stride;
             g_mvg.backdrop_dsc.data_size = (uint32_t)g_mvg.backdrop_buf.stride * MVG_SCREEN_H;
             g_mvg.backdrop_dsc.data      = (const uint8_t *)g_mvg.backdrop_buf.memory;
-            bimg = CALL_FW(fn_lv_image_create_t, FW_LV_IMAGE_CREATE)(root, (const void *)0);
+            bimg = fg_create_image(root);
             if (bimg) {
                 g_mvg.backdrop_img = bimg;
                 CALL_FW(fn_lv_image_set_src_t, FW_LV_IMAGE_SET_SRC)(bimg, &g_mvg.backdrop_dsc);
@@ -3934,7 +3934,7 @@ static void mvg_open_demo(uint32_t mode)
         }
     }
 
-    img = CALL_FW(fn_lv_image_create_t, FW_LV_IMAGE_CREATE)(root, (const void *)0);
+    img = fg_create_image(root);
     if (!img) { mvg_close_demo(); return; }
     {
         g_mvg.overlay_img = img;
@@ -4369,7 +4369,7 @@ static void mvg_subsys_ensure_init(const struct canopus_context_v1 *ctx)
                 (void)ctx->fs->close(ctx, kfd);
                 g_mvg.status_island_enabled = 0u;
             }
-            kfd = ctx->fs->open(ctx, MVG_SYS_VOL_PATH, CANOPUS_FS_READ);
+            kfd = ctx->fs->read ? ctx->fs->open(ctx, MVG_SYS_VOL_PATH, CANOPUS_FS_READ) : -1;
             if (kfd >= 0) {
                 char vb[16];
                 int32_t vn = ctx->fs->read(ctx, kfd, vb, (uint32_t)(sizeof(vb) - 1u));

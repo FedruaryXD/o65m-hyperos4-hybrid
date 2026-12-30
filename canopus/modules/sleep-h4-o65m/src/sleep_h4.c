@@ -269,57 +269,63 @@ static uint32_t parse_u32_simple(const char *s, uint32_t len)
     return v;
 }
 
-static int32_t read_file_raw(const struct canopus_context_v1 *ctx,
-                             const char *path, void *buf, uint32_t cap);
-
+/* Snapshot the last complete records. Ignore a writer's unfinished tail
+ * and never interpret a short read or a truncated snapshot as an older night. */
 static int32_t read_file_tail_aligned(const struct canopus_context_v1 *ctx,
                                       const char *path, uint8_t *buf,
-                                      uint32_t cap, uint32_t rec_size,
-                                      uint32_t *total_bytes_out)
+                                      uint32_t cap, uint32_t rec_size)
 {
-    uint32_t cap_aligned = (rec_size > 0u) ? ((cap / rec_size) * rec_size) : cap;
-    uint32_t pos = 0u;
-    uint32_t total = 0u;
-    uint8_t chunk[224]; /* 8 * 28B */
-
-    if (total_bytes_out != 0) *total_bytes_out = 0u;
-    if (path == 0 || buf == 0 || cap_aligned == 0u) return -1;
-
-    if (ctx != 0 && ctx->fs != 0 && ctx->fs->open != 0 &&
-        ctx->fs->read != 0 && ctx->fs->close != 0) {
-        int32_t fd = ctx->fs->open(ctx, path, CANOPUS_FS_READ);
-        if (fd < 0) return -1;
-        for (;;) {
-            int32_t n = ctx->fs->read(ctx, fd, chunk, sizeof(chunk));
-            if (n <= 0) break;
-            total += (uint32_t)n;
-            if (pos + (uint32_t)n <= cap_aligned) {
-                for (int32_t i = 0; i < n; i++) buf[pos + (uint32_t)i] = chunk[i];
-                pos += (uint32_t)n;
-            } else {
-                uint32_t overflow = (pos + (uint32_t)n) - cap_aligned;
-                uint32_t drop = (rec_size > 0u)
-                    ? (((overflow + rec_size - 1u) / rec_size) * rec_size)
-                    : overflow;
-                if (drop >= pos) {
-                    uint32_t keep = ((uint32_t)n <= cap_aligned) ? (uint32_t)n : cap_aligned;
-                    uint32_t src_off = (uint32_t)n - keep;
-                    for (uint32_t i = 0u; i < keep; i++) buf[i] = chunk[src_off + i];
-                    pos = keep;
-                } else {
-                    uint32_t rem = pos - drop;
-                    for (uint32_t i = 0u; i < rem; i++) buf[i] = buf[drop + i];
-                    for (int32_t i = 0; i < n; i++) buf[rem + (uint32_t)i] = chunk[i];
-                    pos = rem + (uint32_t)n;
-                }
-            }
+    const struct canopus_fs_obj *fs = ctx ? ctx->fs : 0;
+    if (!path || !buf || !rec_size || cap < rec_size) return -1;
+    cap -= cap % rec_size;
+    if (fs && (!fs->open || !fs->read || !fs->close)) return -1;
+    nuttx_open_fn raw_open = (nuttx_open_fn)(uintptr_t)CANOPUS_SUP_NUTTX_OPEN;
+    int32_t fd = fs ? fs->open(ctx, path, CANOPUS_FS_READ) : raw_open(path, NUTTX_O_RDONLY, 0);
+    if (fd < 0) return -1;
+    int32_t result = -1;
+    int64_t end = fs ? (fs->seek ? fs->seek(ctx, fd, 0, CANOPUS_FS_SEEK_END)
+                                 : CANOPUS_SVC_ERR_UNSUPPORTED)
+                     : canopus_fw_lseek(fd, 0, CANOPUS_FS_SEEK_END);
+    if (end >= 0 && end <= 0x7fffffff) {
+        uint32_t full = (uint32_t)end - (uint32_t)end % rec_size;
+        uint32_t start = full > cap ? full - cap : 0u;
+        int64_t at = fs ? fs->seek(ctx, fd, start, CANOPUS_FS_SEEK_SET)
+                        : canopus_fw_lseek(fd, start, CANOPUS_FS_SEEK_SET);
+        if (at != start) goto done;
+        uint32_t pos = 0u;
+        while (pos < full - start) {
+            uint32_t left = full - start - pos;
+            int32_t n = fs ? fs->read(ctx, fd, buf + pos, left) : canopus_fw_read(fd, buf + pos, left);
+            if (n <= 0 || (uint32_t)n > left) goto done;
+            pos += (uint32_t)n;
         }
-        (void)ctx->fs->close(ctx, fd);
-        if (total_bytes_out != 0) *total_bytes_out = total;
-        return (int32_t)pos;
+        result = (int32_t)pos;
+    } else if (fs && end == CANOPUS_SVC_ERR_UNSUPPORTED) {
+        /* Older supervisors may only support sequential reads. Carry partial
+         * records between chunks so they never evict complete records. */
+        uint8_t chunk[224];
+        uint32_t pos = 0u, carry = 0u;
+        if (rec_size > sizeof(chunk)) goto done;
+        for (;;) {
+            int32_t n = fs->read(ctx, fd, chunk + carry, sizeof(chunk) - carry);
+            if (n < 0 || (uint32_t)n > sizeof(chunk) - carry) goto done;
+            if (!n) break;
+            uint32_t used = carry + (uint32_t)n;
+            carry = used % rec_size;
+            uint32_t full = used - carry;
+            uint32_t take = full > cap ? cap : full;
+            uint32_t keep = pos > cap - take ? cap - take : pos;
+            if (keep < pos)
+                for (uint32_t i = 0; i < keep; ++i) buf[i] = buf[pos - keep + i];
+            for (uint32_t i = 0; i < take; ++i) buf[keep + i] = chunk[full - take + i];
+            pos = keep + take;
+            for (uint32_t i = 0; i < carry; ++i) chunk[i] = chunk[full + i];
+        }
+        result = (int32_t)pos;
     }
-
-    return read_file_raw(ctx, path, buf, cap_aligned);
+done:
+    if ((fs ? fs->close(ctx, fd) : canopus_fw_close(fd)) != 0) return -1;
+    return result;
 }
 
 static int32_t read_file_raw(const struct canopus_context_v1 *ctx,
@@ -597,9 +603,8 @@ static void refresh_sleep_data(const struct canopus_context_v1 *ctx)
 
     s_sleep_diag_code = 0u;
     {
-        uint32_t total_sz = 0u;
         n = read_file_tail_aligned(ctx, PATH_SLEEP_VIEW, s_view_buf,
-                                   sizeof(s_view_buf), O65M_SLEEP_REC_SIZE, &total_sz);
+                                   sizeof(s_view_buf), O65M_SLEEP_REC_SIZE);
         if (n < 0) {
             s_sleep_diag_code = 1u; /* file missing or unreadable */
         } else if (n < (int32_t)O65M_SLEEP_REC_SIZE) {

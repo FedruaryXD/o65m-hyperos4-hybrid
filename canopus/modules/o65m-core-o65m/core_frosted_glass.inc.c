@@ -319,6 +319,16 @@ typedef void  (*fn_lv_obj_set_local_style_prop_t)(void *, uint32_t, uint32_t, ui
 typedef void  (*fn_lv_obj_remove_style_all_t)(void *);
 typedef void  (*fn_lv_obj_invalidate_t)(void *);
 typedef void *(*fn_lv_image_create_t)(void *, const void *);
+/* Cache the class descriptor, never the image object. Mixed launcher trees
+ * can contain labels and buttons which cannot accept lv_image_set_scale. */
+static uintptr_t fg_image_class;
+static void *fg_create_image(void *parent)
+{
+    void *img = CALL_FW(fn_lv_image_create_t, FW_LV_IMAGE_CREATE)(parent, (const void *)0);
+    if (img && !fg_image_class) fg_image_class = *(const uintptr_t *)img;
+    return img;
+}
+
 typedef void  (*fn_lv_image_set_src_t)(void *, const void *);
 typedef void *(*fn_lv_screen_active_t)(void *);
 typedef void *(*fn_lv_obj_get_screen_t)(const void *);
@@ -1421,7 +1431,7 @@ static void fg_open_preview(void)
         CALL_FW(fn_lv_obj_add_event_cb_t, FW_LV_OBJ_ADD_EVENT_CB)(
             card, (void *)fg_on_preview_click, FG_EVENT_CLICKED, (void *)0);
 
-        img = CALL_FW(fn_lv_image_create_t, FW_LV_IMAGE_CREATE)(card, (const void *)0);
+        img = fg_create_image(card);
         if (img) {
             CALL_FW(fn_lv_image_set_src_t, FW_LV_IMAGE_SET_SRC)(img, &g_fg.preview_dsc);
             CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(img, 324, 384);
@@ -2058,7 +2068,7 @@ static int fg_cc_bg_ensure_attached(void *cc_cont, void *cc_page)
         fg_cc_bg_init_dsc(0u);
     }
 
-    img = CALL_FW(fn_lv_image_create_t, FW_LV_IMAGE_CREATE)(cc_page, (const void *)0);
+    img = fg_create_image(cc_page);
     if (!img) return 0;
 
     CALL_FW(fn_lv_obj_remove_style_all_t, FW_LV_OBJ_REMOVE_STYLE_ALL)(img);
@@ -2310,7 +2320,7 @@ static int fg_is_descendant(void *root, void *node)
 
 static void *fg_create_shared_blur_img(void *parent, void (*on_del_cb)(void *), void *ud)
 {
-    void *img = CALL_FW(fn_lv_image_create_t, FW_LV_IMAGE_CREATE)(parent, (const void *)0);
+    void *img = fg_create_image(parent);
     if (!img) return (void *)0;
     CALL_FW(fn_lv_obj_remove_style_all_t, FW_LV_OBJ_REMOVE_STYLE_ALL)(img);
     CALL_FW(fn_lv_obj_set_size_t, FW_LV_OBJ_SET_SIZE)(img, (int32_t)FG_SCREEN_W, (int32_t)FG_SCREEN_H);
