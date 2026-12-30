@@ -28,7 +28,7 @@ jobs:
       - name: Test parser, clock handling, access isolation and rollback guards
         run: |
           python3 -m unittest discover -s ephemeris_lab -t .
-          node --test ephemeris_lab/test_worker.mjs
+          node --test ephemeris_lab/test_worker.mjs scripts/test_feedback_worker.mjs
       - name: Compute 24h GPS-time state vectors and evaluate previous prediction
         if: github.event_name != 'pull_request'
         run: python3 -m ephemeris_lab.pipeline baseline "$RUNNER_TEMP/orbit-job"
@@ -95,7 +95,7 @@ jobs:
           path: ${{ runner.temp }}/orbit-job/elpo/
           retention-days: 7
 
-      - name: Stage private ELPO binaries to lab R2 (when Worker route is deployed)
+      - name: Publish validated ELPO binaries to R2
         if: github.repository == 'xxvinciaxx/o65m-hyperos4-hybrid' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           URL: ${{ vars.ELPO_LAB_URL }}
@@ -106,15 +106,18 @@ jobs:
           for pair in "gps:elpo_G&R.arh" "gal:elpo_GAL.arh" "bds:elpo_BD.arh"; do
             slug="${pair%%:*}"
             file="$RUNNER_TEMP/orbit-job/elpo/${pair#*:}"
-            [ -f "$file" ] || continue
+            if [ ! -f "$file" ]; then
+              test "$slug" = "bds" || exit 1
+              continue
+            fi
             code=$(curl --silent --show-error --max-time 40 --retry 2 \
               --request PUT --header "Authorization: Bearer $WRITE_KEY" \
               --header "Content-Type: application/octet-stream" --data-binary "@$file" \
               --output /dev/null --write-out '%{http_code}' "$URL/lab/v2/elpo/$slug")
             echo "ELPO $slug -> HTTP $code"
-            if [ "$code" = "404" ]; then
-              echo "::notice::Deploy updated ephemeris_lab/worker.mjs to enable private R2 ELPO staging (/lab/v2/elpo/$slug)"
-              break
-            fi
             test "$code" = "201" -o "$code" = "204"
           done
+
+      - name: Warm and verify both public ELPO download routes
+        if: github.repository == 'xxvinciaxx/o65m-hyperos4-hybrid' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: python3 -m ephemeris_lab.verify_distribution "$RUNNER_TEMP/orbit-job/elpo/manifest.json"

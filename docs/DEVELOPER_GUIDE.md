@@ -12,6 +12,12 @@
 - 表端使用独立的 `.o65m-swap` 回滚文件。启动恢复优先处理该文件，目标仍缺失时才恢复旧 `.bak`。目标和旧备份并存时保留旧备份。若目标深检失败且交换文件仍在，暂停替换，先导出两份文件核对。
 - 运行 `bash scripts/test_module_regressions.sh` 覆盖嵌套蜂窝容器的拖动与还原、混合控件缩放、睡眠短读及星历中断恢复。运行 `node --test ephemeris_lab/test_worker.mjs` 覆盖中段损坏与卫星错位。
 
+### 星历缓存与预热
+
+正式站和国内代理共用 Pages 的 `/api/ephemeris/{gps,bds,gal}`。每次请求先向 Worker 发送 `HEAD`，由 Worker 检查 R2 当前对象和有效期。边缘缓存按域名、星座、起始 GPS 小时和 ETag 分开保存，最长 6 小时。命中时只需读取元数据，未命中时再下载正文，并以正文实际版本写入。固定 URL 返回 `Cache-Control: no-store`，避免下游缓存上一批。上游过期或不可用时不会回退到旧缓存。
+
+星历 Actions 上传结束后访问两个公开入口并与本批清单比对。预热仅覆盖请求经过的节点，其他节点在首次访问时按当前版本读取。排查时可下载对应运行的 `elpo-lab-test-batch`，对最新批次执行 `python3 -m ephemeris_lab.verify_distribution /path/to/manifest.json`。若有更新批次发布，旧清单会报不匹配。
+
 ## 独立更新反馈站
 
 手表批次按 `client_hash`、固件和核心版本、标题前缀匹配，仅合并创建后 15 分钟内仍为 `open` 的手表反馈。`client_hash` 由请求 IP 派生，共用出口的手表可能归入同组。D1 沿用原表，新增附件的 R2 键包含内容 SHA-256，以区分同名同大小的不同文件。历史卡片只在页面折叠。
