@@ -1614,7 +1614,7 @@ def render_feedback_page(github_repo: str) -> str:
   }})();
   </script>"""
 
-def render_releases_page(github_repo: str, ver: str) -> str:
+def render_releases_page(github_repo: str, ver: str, firmware_assets: set[str] | None = None) -> str:
     # GitHub Latest may contain only Canopus modules.
     release_path = f"tag/{ver}" if ver.startswith("v") else "latest"
     gh_latest = html.escape(f"https://github.com/{github_repo}/releases/{release_path}", quote=True)
@@ -1638,6 +1638,10 @@ def render_releases_page(github_repo: str, ver: str) -> str:
     ]
     full_cards = []
     for title, fname, desc in full_items:
+        # Older releases have no tagged aliases. Never synthesize a download
+        # link unless that exact alias exists in the firmware release.
+        if tag_suffix and (not firmware_assets or fname not in firmware_assets):
+            fname = fname.removesuffix(tag_suffix + ".zip") + ".zip"
         dl_url = html.escape(
             f"{gh_dl_base}/{fname}" if ver.startswith("v") else gh_latest,
             quote=True,
@@ -1808,7 +1812,8 @@ def render_releases_page(github_repo: str, ver: str) -> str:
   </script>"""
 
 
-def build_site(repo_root: Path, out_dir: Path, github_repo: str, version: str | None = None) -> None:
+def build_site(repo_root: Path, out_dir: Path, github_repo: str, version: str | None = None,
+               *, firmware_assets: set[str] | None = None) -> None:
     ver = detect_version(repo_root, version)
     user_md = (repo_root / "docs/USER_GUIDE.md").read_text(encoding="utf-8")
     dev_md = (repo_root / "docs/DEVELOPER_GUIDE.md").read_text(encoding="utf-8")
@@ -1940,7 +1945,7 @@ def build_site(repo_root: Path, out_dir: Path, github_repo: str, version: str | 
             "固件与增量包下载 · REDMI Watch 5 eSIM (o65m)",
             "releases",
             ver,
-            render_releases_page(github_repo, ver),
+            render_releases_page(github_repo, ver, firmware_assets),
             github_repo,
         ),
         encoding="utf-8",
@@ -1964,8 +1969,11 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=Path("docs_site_dist"))
     parser.add_argument("--github-repo", default=DEFAULT_GITHUB_REPO)
     parser.add_argument("--version", default=None)
+    parser.add_argument("--firmware-assets-dir", type=Path)
     args = parser.parse_args()
-    build_site(args.repo_root.resolve(), args.out_dir.resolve(), args.github_repo, args.version)
+    assets = {p.name for p in args.firmware_assets_dir.glob("*.zip")} if args.firmware_assets_dir else None
+    build_site(args.repo_root.resolve(), args.out_dir.resolve(), args.github_repo, args.version,
+               firmware_assets=assets)
     print(f"Built Cloudflare Pages docs site in {args.out_dir}")
     return 0
 

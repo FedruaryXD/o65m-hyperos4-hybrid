@@ -401,7 +401,7 @@ jobs:
             --repo-root . \
             --out-dir pages_dist \
             --github-repo "${GITHUB_REPOSITORY}" \
-            --version "$TAG"
+            --version "$TAG" --firmware-assets-dir release_assets
           python3 scripts/stage_pages_ota.py \
             --resource-report ota_resources.json \
             --ota-dir release_assets \
