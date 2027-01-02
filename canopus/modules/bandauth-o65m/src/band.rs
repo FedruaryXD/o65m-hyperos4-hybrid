@@ -427,6 +427,11 @@ struct State {
     /// Super-island refresh toast switch (settings page), persisted
     /// in the module data directory; default off.
     pill_enabled: bool,
+    /// Switch flipped since the last settings save. The toggle event
+    /// only flips state and redraws; the file write is deferred to
+    /// the next tick (or pause/close) so no filesystem work blocks
+    /// the native switch slide animation on the UI thread.
+    pill_dirty: bool,
     clock: Clock,
     receiver: SyncReceiver,
     icon_upload: Option<Upload>,
@@ -451,6 +456,7 @@ impl State {
             home_icons: 0,
             last_period: None,
             pill_enabled: false,
+            pill_dirty: false,
             clock: Clock::new(),
             receiver: SyncReceiver::new(),
             icon_upload: None,
@@ -543,6 +549,19 @@ impl State {
         let count = self.receiver.vault().len();
         let pages = count.div_ceil(PAGE_SIZE).max(1);
         self.home_page = self.home_page.min(pages - 1);
+    }
+
+    /// Persists a pending switch flip. Called from the 1 s tick and
+    /// on pause/close, never from the toggle event itself: the host
+    /// dispatches VALUE_CHANGED synchronously while the native
+    /// switch is sliding, so filesystem work there stalls the
+    /// animation (v1.3.2 also re-read every provider icon file in
+    /// the same handler, which was the visible hitch).
+    fn flush_pill_setting(&mut self) {
+        if self.pill_dirty {
+            self.pill_dirty = false;
+            let _ = storage::save_pill_enabled(self.context.cast(), self.pill_enabled);
+        }
     }
 
     /// Redraws if visible and the displayed content changed since the
@@ -1175,7 +1194,11 @@ fn build_home(builder: &mut TreeBuilder<'_>, unix_ms: Option<u64>) {
     builder.section("更多");
     if pages > 1 {
         if home_page > 0 {
-            builder.action("上一页", "", EV_PREV_PAGE);
+            builder.action_fmt(
+                "上一页",
+                format_args!("第 {} / {} 页", home_page + 1, pages),
+                EV_PREV_PAGE,
+            );
         }
         if home_page + 1 < pages {
             builder.action_fmt(
@@ -1287,11 +1310,8 @@ fn build_settings(builder: &mut TreeBuilder<'_>) {
     let enabled = builder.state.pill_enabled;
     builder.switch_row(
         "超级岛刷新提示",
-        if enabled {
-            "已开启 · 刷新时弹出提示"
-        } else {
-            "已关闭 · 刷新时不弹出提示"
-        },
+        // Short state line: the long form truncated on watch.
+        if enabled { "已开启" } else { "已关闭" },
         EV_PILL_TOGGLE,
         enabled,
     );
@@ -1550,6 +1570,7 @@ unsafe extern "C" fn expire_sync(ctx: *const ContextV1, timer: i32, _user: *mut 
 unsafe extern "C" fn tick(ctx: *const ContextV1, timer: i32, _user: *mut c_void) {
     let _ = with_state(|state| {
         if state.context == ctx && state.timer == timer && state.visible {
+            state.flush_pill_setting();
             // Super-island toast on the 30 s refresh boundary, only
             // while the app is open (the tick timer stops on
             // pause/close). First tick after opening only sets the
@@ -1639,6 +1660,7 @@ unsafe extern "C" fn on_pause(ctx: *const ContextV1, _route: u32, _user_data: *m
         if state.context != ctx {
             return;
         }
+        state.flush_pill_setting();
         state.visible = false;
         state.last_period = None;
         state.ui_ctx = null_mut();
@@ -1656,6 +1678,7 @@ unsafe extern "C" fn on_close(ctx: *const ContextV1, _user_data: *mut c_void) {
         if state.context != ctx {
             return;
         }
+        state.flush_pill_setting();
         state.visible = false;
         state.last_period = None;
         state.ui_ctx = null_mut();
@@ -1692,13 +1715,13 @@ unsafe extern "C" fn on_event(
             EV_ABOUT => state.page = Page::About,
             EV_SETTINGS => state.page = Page::Settings,
             EV_PILL_TOGGLE => {
+                // Flip + redraw only. No icon re-read and no file
+                // write here: both ran synchronously inside the
+                // switch's VALUE_CHANGED dispatch in v1.3.2 and
+                // stalled its slide animation. Persistence is
+                // deferred to the tick / pause / close flush.
                 state.pill_enabled = !state.pill_enabled;
-                // Persist immediately; a failed save still applies
-                // for this session and the switch shows the state.
-                let _ = storage::save_pill_enabled(
-                    state.context.cast(),
-                    state.pill_enabled,
-                );
+                state.pill_dirty = true;
             }
             EV_DELETE => {
                 if let Page::Detail(index) = state.page {
@@ -1727,7 +1750,9 @@ unsafe extern "C" fn on_event(
             }
             _ => return UI_OK,
         }
-        state.refresh_icon_presence();
+        if event_id != EV_PILL_TOGGLE {
+            state.refresh_icon_presence();
+        }
         state.render(true)
     })
     .unwrap_or(UI_OK)
