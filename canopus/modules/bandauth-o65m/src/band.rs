@@ -5,8 +5,11 @@
 //! - The 1 s timer only runs while the page is visible.
 //! - A tick rebuilds the declarative tree only when the displayed content
 //!   actually changed (see `signature`): on the home/detail pages that is
-//!   once per second for the countdown, on static pages (about/delete)
-//!   never. Sync arrivals redraw immediately when visible.
+//!   once per second for the countdown text/bar (list rows themselves
+//!   show no code), on static pages (about/delete) never. Sync arrivals
+//!   redraw immediately when visible. While visible, crossing a 30 s
+//!   period boundary also pops the o65m_core super-island toast
+//!   (see `pill`) when the settings switch enables it (default off).
 
 use bandtotp_core::{
     sync::{SyncReceiver, TRANSACTION_TIMEOUT_MS},
@@ -15,8 +18,9 @@ use bandtotp_core::{
 use canopus_abi::{
     AppEntryV1, CanopusContext, CanopusTimeObj, ContextV1, ModuleDescriptorV1, StatusWriterV1,
     UiActionRowPropsV1, UiEntryV1, UiEventV1, UiNavigationPagePropsV1, UiSectionPropsV1,
-    UiStatusRowPropsV1, UiVisualV1, ABI_MAJOR, ABI_MINOR, CONNECT_BINARY, CONNECT_DATA_MAX,
-    SVC_CONNECT, SVC_FS, SVC_LAUNCHER, SVC_TIME, UI_EVENT_ACTIVATE, UI_OK,
+    UiStatusRowPropsV1, UiSwitchRowPropsV1, UiVisualV1, ABI_MAJOR, ABI_MINOR, CONNECT_BINARY,
+    CONNECT_DATA_MAX, SVC_CONNECT, SVC_FS, SVC_LAUNCHER, SVC_TIME, UI_EVENT_ACTIVATE,
+    UI_EVENT_VALUE_CHANGED, UI_OK,
 };
 use canopus_runtime::connect;
 use core::{
@@ -29,6 +33,7 @@ use core::{
 
 use crate::{
     icons::{self, Upload},
+    pill,
     services::services_has,
     storage,
 };
@@ -43,10 +48,33 @@ const LAUNCHER_ICON: &core::ffi::CStr = c"/data/canopus/m.bandauth/bandauth_laun
 /// Declarative trees are capped at 32 nodes / 1536 string bytes
 /// (`CANOPUS_UI_MAX_NODES` / `CANOPUS_UI_STRING_CAPACITY`), so the entry
 /// list is paged instead of rendering all 32 entries at once. Each home
-/// entry is a single action row, so a page is 8 entries (the v1.2.0
-/// horizontal icon+row list was rolled back after on-device feedback;
-/// provider icons are shown on the detail page only).
-const PAGE_SIZE: usize = 8;
+/// entry is a horizontal section (52x52 provider icon or spacer + an
+/// action row with issuer/account, no code — codes live on the detail
+/// page), 3 nodes per entry. Worst-case home tree: page + section +
+/// status + countdown bar (track+fill) + notice + 6 entries x 3 +
+/// section + prev/next + settings + about = 29 nodes. String bytes stay well
+/// under the cap with title/account truncation below.
+const PAGE_SIZE: usize = 6;
+/// Home list row geometry: one rounded card (416 wide inside the 432
+/// content width) holding the 52x52 icon and the issuer/account action
+/// row, so the icon sits inside the same box as the text (v1.3.0 had
+/// it outside the row card). The card is the outer section painted
+/// with a background + corner radius; the action row inside is made
+/// transparent so only one box shows, keeping its tap target and
+/// chevron. 16 px card padding + 52 icon + 12 gap + 320 row = 416.
+const LIST_ICON_SIZE: i16 = 52;
+const LIST_CARD_WIDTH: i16 = 416;
+const LIST_CARD_PADDING: i16 = 16;
+const LIST_ROW_WIDTH: i16 = 320;
+const LIST_ROW_GAP: i16 = 12;
+const LIST_CARD_RADIUS: i16 = 28;
+const LIST_CARD_RGB: u32 = 0x0023_232B;
+/// `CANOPUS_UI_COLOR_TRANSPARENT`: host sets background opacity 0.
+const UI_COLOR_TRANSPARENT: u16 = 10;
+/// Home countdown bar period: the common TOTP period. Entries with a
+/// custom period still show their own remaining time on the detail
+/// page; the home bar/status track the soonest refresh over 30 s.
+const HOME_PERIOD_SECS: u32 = 30;
 
 const EV_ABOUT: u32 = 2;
 const EV_DELETE: u32 = 3;
@@ -54,6 +82,8 @@ const EV_CONFIRM_DELETE: u32 = 4;
 const EV_CANCEL_DELETE: u32 = 5;
 const EV_PREV_PAGE: u32 = 6;
 const EV_NEXT_PAGE: u32 = 7;
+const EV_SETTINGS: u32 = 8;
+const EV_PILL_TOGGLE: u32 = 9;
 const EV_ENTRY_BASE: u32 = 100;
 
 // `struct canopus_ui_component_props_v1` / `struct canopus_ui_layout_v1` /
@@ -62,6 +92,7 @@ const EV_ENTRY_BASE: u32 = 100;
 const UI_NODE_IMAGE: u16 = 12;
 const UI_NODE_FLAG_VISIBLE: u32 = 1 << 4;
 const UI_ALIGN_START: u8 = 1;
+const UI_AXIS_HORIZONTAL: u8 = 1;
 const UI_ALIGN_CENTER: u8 = 2;
 /// `enum canopus_ui_text_style`: BODY is MiSans Medium 24, TITLE is 28
 /// (host_label_style in canopus_ui_host.c).
@@ -244,6 +275,13 @@ struct UiStyleV1 {
 }
 
 impl UiStyleV1 {
+    /// Transparent background (the list action row inside its card).
+    const fn transparent() -> Self {
+        let mut style = Self::rounded(-1);
+        style.background = UI_COLOR_TRANSPARENT;
+        style
+    }
+
     const fn rounded(corner_radius: i16) -> Self {
         Self {
             variant: 0,
@@ -312,6 +350,7 @@ enum Page {
     Detail(usize),
     DeleteConfirm(usize),
     About,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -378,6 +417,16 @@ struct State {
     /// Detail-page provider icon presence, refreshed on open/sync/page
     /// change (not per tick: the check reads the icon file).
     icon_present: bool,
+    /// Per-entry home-list icon presence (bit per vault index), same
+    /// refresh points as `icon_present`.
+    home_icons: u32,
+    /// Last observed 30 s period index while visible, for the
+    /// super-island refresh toast. `None` until the first tick after
+    /// opening, so opening the app never toasts.
+    last_period: Option<u64>,
+    /// Super-island refresh toast switch (settings page), persisted
+    /// in the module data directory; default off.
+    pill_enabled: bool,
     clock: Clock,
     receiver: SyncReceiver,
     icon_upload: Option<Upload>,
@@ -399,6 +448,9 @@ impl State {
             notice: Notice::None,
             last_signature: None,
             icon_present: false,
+            home_icons: 0,
+            last_period: None,
+            pill_enabled: false,
             clock: Clock::new(),
             receiver: SyncReceiver::new(),
             icon_upload: None,
@@ -427,6 +479,7 @@ impl State {
             Page::Detail(index) => (1, index),
             Page::DeleteConfirm(index) => (2, index),
             Page::About => (3, 0),
+            Page::Settings => (4, 0),
         };
         mix(page_tag);
         mix(selected as u64);
@@ -436,6 +489,8 @@ impl State {
         mix(u64::from(self.receiver.transaction_activity_ms().is_some()));
         mix(self.notice as u64);
         mix(u64::from(self.icon_present));
+        mix(u64::from(self.home_icons));
+        mix(u64::from(self.pill_enabled));
         // Codes and countdowns derive from the wall-clock second; static
         // pages and an empty list do not depend on it.
         let time_dependent = matches!(self.page, Page::Home | Page::Detail(_))
@@ -453,6 +508,29 @@ impl State {
                 &bandtotp_core::icons::path(entry.issuer.as_str()),
             )
         };
+        // Home-list icons: check each distinct issuer once (entries
+        // sharing a provider share one icon file).
+        let mut home_icons: u32 = 0;
+        let mut checked: heapless::Vec<[u8; 43], { bandtotp_core::MAX_ENTRIES }> =
+            heapless::Vec::new();
+        let mut present: heapless::Vec<bool, { bandtotp_core::MAX_ENTRIES }> =
+            heapless::Vec::new();
+        for (index, entry) in self.receiver.vault().iter().enumerate() {
+            let path = bandtotp_core::icons::path(entry.issuer.as_str());
+            let has = match checked.iter().position(|seen| *seen == path) {
+                Some(slot) => present[slot],
+                None => {
+                    let has = icons::cached(self.context.cast(), &path);
+                    let _ = checked.push(path);
+                    let _ = present.push(has);
+                    has
+                }
+            };
+            if has {
+                home_icons |= 1u32 << index;
+            }
+        }
+        self.home_icons = home_icons;
         self.icon_present = match self.page {
             Page::Detail(index) => self
                 .receiver
@@ -532,6 +610,22 @@ fn entry_title(entry: &Entry) -> &str {
     } else {
         entry.issuer.as_str()
     }
+}
+
+/// Account as shown in the home list: some issuers sync the account
+/// as `Issuer:account` (e.g. `Microsoft:user@example.com`), which
+/// duplicates the issuer line above it, so the list shows only the
+/// part after the issuer prefix. Display-only; stored/synced data
+/// and the detail page keep the full account string.
+fn display_account(entry: &Entry) -> &str {
+    let account = entry.account.as_str();
+    let issuer = entry.issuer.trim();
+    if let Some((prefix, rest)) = account.split_once(':') {
+        if !issuer.is_empty() && prefix.trim().eq_ignore_ascii_case(issuer) && !rest.is_empty() {
+            return rest;
+        }
+    }
+    account
 }
 
 fn grouped_code(entry: &Entry, unix_ms: Option<u64>) -> heapless::String<16> {
@@ -690,6 +784,20 @@ impl TreeBuilder<'_> {
         digit_per_mille: u32,
         slack: i16,
     ) {
+        self.centered_text_spaced(text, style, digit_per_mille, slack, 0);
+    }
+
+    /// `margin_top` adds breathing room above the line (detail page:
+    /// account line and remaining-seconds line sat on top of each
+    /// other on device).
+    fn centered_text_spaced(
+        &mut self,
+        text: &str,
+        style: u32,
+        digit_per_mille: u32,
+        slack: i16,
+        margin_top: i16,
+    ) {
         if self.rc != UI_OK {
             return;
         }
@@ -714,6 +822,7 @@ impl TreeBuilder<'_> {
         let slack = slack.min(((420 - width) / 2).max(0));
         let mut layout = UiLayoutV1::centered(width + slack, -1);
         layout.margin_left = slack;
+        layout.margin_top = margin_top;
         self.set_layout(key, &layout);
     }
 
@@ -800,6 +909,7 @@ impl TreeBuilder<'_> {
         &mut self,
         style: u32,
         slack: i16,
+        margin_top: i16,
         value: core::fmt::Arguments<'_>,
     ) {
         if self.rc != UI_OK {
@@ -807,7 +917,7 @@ impl TreeBuilder<'_> {
         }
         let mut buf = heapless::String::<104>::new();
         let _ = buf.write_fmt(value);
-        self.centered_text_digits(&buf, style, 640, slack);
+        self.centered_text_spaced(&buf, style, 640, slack, margin_top);
     }
 
     fn action(&mut self, label: &str, detail: &str, event_id: u32) -> u32 {
@@ -843,6 +953,77 @@ impl TreeBuilder<'_> {
         let mut buf = heapless::String::<104>::new();
         let _ = buf.write_fmt(detail);
         self.action(label, &buf, event_id);
+    }
+
+    /// Stock switch row (o65m_core settings-page precedent): label,
+    /// detail line under it, blue switch on the trailing edge. Taps
+    /// arrive as UI_EVENT_VALUE_CHANGED with `event_id`.
+    fn switch_row(&mut self, label: &str, detail: &str, event_id: u32, checked: bool) {
+        if self.rc != UI_OK {
+            return;
+        }
+        let (label_ptr, label_len) = self.state.text.put(label);
+        let (detail_ptr, detail_len) = self.state.text.put(detail);
+        let props = UiSwitchRowPropsV1 {
+            struct_size: size_of::<UiSwitchRowPropsV1>() as u32,
+            label: label_ptr,
+            label_len,
+            detail: detail_ptr,
+            detail_len,
+            event_id,
+            checked: u32::from(checked),
+            enabled: 1,
+        };
+        let key = self.next_key();
+        self.rc =
+            unsafe { (self.ui.switch_row)(self.tree, key, &props as *const _ as *const c_void) };
+    }
+
+    /// One home-list entry: a rounded card section holding the 52x52
+    /// provider icon (or a same-size spacer when the icon has not
+    /// synced) and the issuer/account action row inside the same box.
+    /// No code in the list; tapping the row opens the detail page.
+    fn entry_row(&mut self, entry: &Entry, index: usize, title: &str, detail: &str) {
+        if self.rc != UI_OK {
+            return;
+        }
+        let row = self.section("");
+        let mut layout = UiLayoutV1::default();
+        layout.axis = UI_AXIS_HORIZONTAL;
+        layout.gap = LIST_ROW_GAP;
+        layout.align = UI_ALIGN_CENTER;
+        layout.width = LIST_CARD_WIDTH;
+        layout.padding_left = LIST_CARD_PADDING;
+        layout.padding_right = LIST_CARD_PADDING;
+        self.set_layout(row, &layout);
+        self.set_style(row, &UiStyleV1::rounded(LIST_CARD_RADIUS));
+        self.set_visual(
+            row,
+            &UiVisualV1 {
+                flags: UI_VISUAL_FLAG_BACKGROUND_RGB,
+                background_rgb: LIST_CARD_RGB,
+                ..UiVisualV1::default()
+            },
+        );
+        if self.state.home_icons & (1u32 << index) != 0 {
+            self.icon_node(entry, LIST_ICON_SIZE);
+        } else {
+            let spacer = self.section("");
+            let mut spacer_layout = UiLayoutV1::default();
+            spacer_layout.width = LIST_ICON_SIZE;
+            spacer_layout.height = LIST_ICON_SIZE;
+            spacer_layout.align = UI_ALIGN_CENTER;
+            self.set_layout(spacer, &spacer_layout);
+            self.end();
+        }
+        let key = self.action(title, detail, EV_ENTRY_BASE + index as u32);
+        // Transparent so the card section behind is the only box.
+        self.set_style(key, &UiStyleV1::transparent());
+        let mut action_layout = UiLayoutV1::default();
+        action_layout.width = LIST_ROW_WIDTH;
+        action_layout.align = UI_ALIGN_CENTER;
+        self.set_layout(key, &action_layout);
+        self.end();
     }
 
     /// Provider icon synced by the AstroBox plugin: a 52x52 LVGL `.bin`
@@ -924,6 +1105,7 @@ fn build_tree(state: &mut State, unix_ms: Option<u64>) -> i32 {
         Page::Detail(index) => build_detail(&mut builder, index, unix_ms),
         Page::DeleteConfirm(index) => build_delete_confirm(&mut builder, index),
         Page::About => build_about(&mut builder),
+        Page::Settings => build_settings(&mut builder),
     }
     if builder.rc != UI_OK {
         let rc = builder.rc;
@@ -957,6 +1139,9 @@ fn build_home(builder: &mut TreeBuilder<'_>, unix_ms: Option<u64>) {
             "状态",
             format_args!("{count} 条 · {soonest} 秒后刷新"),
         );
+        // Same self-drawn white pill bar as the detail page, over the
+        // common 30 s period; refills when the codes refresh.
+        builder.remaining_bar(soonest, HOME_PERIOD_SECS);
     } else {
         builder.status_fmt("状态", format_args!("{count} 条 · 时间未同步"));
     }
@@ -971,26 +1156,19 @@ fn build_home(builder: &mut TreeBuilder<'_>, unix_ms: Option<u64>) {
     for index in start..(start + PAGE_SIZE).min(count) {
         // Copy the row text out of the vault before borrowing the arena.
         // Title/detail are capped so a full page of long issuer/account
-        // names stays inside the 1536-byte string arena.
-        let (title, detail) = {
+        // names (plus icon paths) stays inside the 1536-byte string
+        // arena; the row itself ellipsizes what does not fit its width.
+        let (entry, title, detail) = {
             let entry = builder.state.receiver.vault()[index].clone();
             let mut title = heapless::String::<48>::new();
             let _ = title.push_str(truncate_bytes(entry_title(&entry), 40));
-            let code = grouped_code(&entry, unix_ms);
             let mut detail = heapless::String::<72>::new();
-            if entry.account.trim().is_empty() || entry.issuer.trim().is_empty() {
-                let _ = detail.push_str(&code);
-            } else {
-                let _ = write!(
-                    detail,
-                    "{} · {}",
-                    truncate_bytes(entry.account.as_str(), 48),
-                    code
-                );
+            if !entry.account.trim().is_empty() && !entry.issuer.trim().is_empty() {
+                let _ = detail.push_str(truncate_bytes(display_account(&entry), 60));
             }
-            (title, detail)
+            (entry, title, detail)
         };
-        builder.action(&title, &detail, EV_ENTRY_BASE + index as u32);
+        builder.entry_row(&entry, index, &title, &detail);
     }
     builder.end();
 
@@ -1007,6 +1185,7 @@ fn build_home(builder: &mut TreeBuilder<'_>, unix_ms: Option<u64>) {
             );
         }
     }
+    builder.action("设置", "点击进入设置", EV_SETTINGS);
     builder.action("关于", concat!("版本 ", env!("CARGO_PKG_VERSION")), EV_ABOUT);
     builder.end();
     builder.end();
@@ -1049,11 +1228,12 @@ fn build_detail(builder: &mut TreeBuilder<'_>, index: usize, unix_ms: Option<u64
             builder.centered_text_fmt(
                 UI_TEXT_BODY,
                 36,
+                12,
                 format_args!("剩余 {} 秒 / {} 秒周期", remaining, entry.period),
             );
             builder.remaining_bar(remaining, u32::from(entry.period));
         }
-        None => builder.centered_text("剩余 · 时间未同步", UI_TEXT_BODY),
+        None => builder.centered_text_spaced("剩余 · 时间未同步", UI_TEXT_BODY, 640, 0, 12),
     }
     let kind = match entry.algorithm {
         Algorithm::Steam => "Steam Guard",
@@ -1096,6 +1276,25 @@ fn build_about(builder: &mut TreeBuilder<'_>) {
     builder.status("存储", "密钥明文保存在手表");
     builder.status("开发者", "其核（qihe114514）");
     builder.status("特别感谢", "安龙");
+    builder.status("项目移植", "FedruaryXD");
+    builder.end();
+    builder.end();
+}
+
+fn build_settings(builder: &mut TreeBuilder<'_>) {
+    builder.page("设置");
+    builder.section("功能开关");
+    let enabled = builder.state.pill_enabled;
+    builder.switch_row(
+        "超级岛刷新提示",
+        if enabled {
+            "已开启 · 刷新时弹出提示"
+        } else {
+            "已关闭 · 刷新时不弹出提示"
+        },
+        EV_PILL_TOGGLE,
+        enabled,
+    );
     builder.end();
     builder.end();
 }
@@ -1143,6 +1342,7 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
         state.storage_error = !state
             .receiver
             .load(|vault| storage::load(context, vault).is_ok());
+        state.pill_enabled = storage::load_pill_enabled(context);
         state.context = ctx;
         state.timer = timer;
         state.expiry_timer = expiry_timer;
@@ -1150,6 +1350,7 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
         state.page = Page::Home;
         state.home_page = 0;
         state.visible = false;
+        state.last_period = None;
         state.ui_ctx = null_mut();
         state.last_signature = None;
         if sync_available {
@@ -1349,6 +1550,26 @@ unsafe extern "C" fn expire_sync(ctx: *const ContextV1, timer: i32, _user: *mut 
 unsafe extern "C" fn tick(ctx: *const ContextV1, timer: i32, _user: *mut c_void) {
     let _ = with_state(|state| {
         if state.context == ctx && state.timer == timer && state.visible {
+            // Super-island toast on the 30 s refresh boundary, only
+            // while the app is open (the tick timer stops on
+            // pause/close). First tick after opening only sets the
+            // baseline. Missing o65m_core degrades silently in pill.
+            if state.pill_enabled && !state.receiver.vault().is_empty() {
+                if let Some(time) = time(state.context) {
+                    if let Some(ms) = state.unix_ms(time) {
+                        let period = ms / (u64::from(HOME_PERIOD_SECS) * 1_000);
+                        if let Some(last) = state.last_period.replace(period) {
+                            if period != last {
+                                pill::show_pill(
+                                    state.context.cast(),
+                                    c"验证码已刷新",
+                                    1_500,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             state.render(false);
         }
     });
@@ -1371,6 +1592,7 @@ static UI_ENTRY: UiEntryV1 = UiEntryV1 {
 fn open_page(state: &mut State, ui: *mut c_void) -> i32 {
     state.ui_ctx = ui;
     state.visible = true;
+    state.last_period = None;
     state.last_signature = None;
     state.refresh_icon_presence();
     if let Some(time) = time(state.context) {
@@ -1418,6 +1640,7 @@ unsafe extern "C" fn on_pause(ctx: *const ContextV1, _route: u32, _user_data: *m
             return;
         }
         state.visible = false;
+        state.last_period = None;
         state.ui_ctx = null_mut();
         state.last_signature = None;
         if let Some(time) = time(state.context) {
@@ -1434,6 +1657,7 @@ unsafe extern "C" fn on_close(ctx: *const ContextV1, _user_data: *mut c_void) {
             return;
         }
         state.visible = false;
+        state.last_period = None;
         state.ui_ctx = null_mut();
         state.page = Page::Home;
         state.last_signature = None;
@@ -1454,7 +1678,7 @@ unsafe extern "C" fn on_event(
     let Some(event) = (unsafe { event.as_ref() }) else {
         return UI_OK;
     };
-    if event.type_ != UI_EVENT_ACTIVATE {
+    if event.type_ != UI_EVENT_ACTIVATE && event.type_ != UI_EVENT_VALUE_CHANGED {
         return UI_OK;
     }
     let event_id = event.event_id;
@@ -1466,6 +1690,16 @@ unsafe extern "C" fn on_event(
         state.visible = true;
         match event_id {
             EV_ABOUT => state.page = Page::About,
+            EV_SETTINGS => state.page = Page::Settings,
+            EV_PILL_TOGGLE => {
+                state.pill_enabled = !state.pill_enabled;
+                // Persist immediately; a failed save still applies
+                // for this session and the switch shows the state.
+                let _ = storage::save_pill_enabled(
+                    state.context.cast(),
+                    state.pill_enabled,
+                );
+            }
             EV_DELETE => {
                 if let Page::Detail(index) = state.page {
                     state.page = Page::DeleteConfirm(index);
@@ -1536,7 +1770,7 @@ unsafe extern "C" fn on_back(
         state.visible = true;
         match state.page {
             Page::Home => 1,
-            Page::Detail(_) | Page::About => {
+            Page::Detail(_) | Page::About | Page::Settings => {
                 state.page = Page::Home;
                 state.notice = Notice::None;
                 state.refresh_icon_presence();

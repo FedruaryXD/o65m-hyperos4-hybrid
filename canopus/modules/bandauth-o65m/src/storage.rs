@@ -93,3 +93,37 @@ pub(crate) fn write_all(file: &mut File, mut input: &[u8]) -> Result<(), i32> {
     }
     Ok(())
 }
+
+const SETTINGS_PATH: &str = "settings-v1.bin";
+const SETTINGS_STAGING_PATH: &str = "settings-v1.tmp";
+const SETTINGS_MAGIC: &[u8; 4] = b"BAS1";
+
+/// Super-island refresh-toast switch, persisted in the module data
+/// directory so it survives reboot and overwrite installs. Missing
+/// or unreadable settings mean the default: off.
+pub fn load_pill_enabled(context: *const CanopusContext) -> bool {
+    let Ok(mut file) = File::open(context, SETTINGS_PATH, FS_READ) else {
+        return false;
+    };
+    let mut buf = [0; 5];
+    read_exact(&mut file, &mut buf).is_ok() && &buf[..4] == SETTINGS_MAGIC && buf[4] != 0
+}
+
+pub fn save_pill_enabled(context: *const CanopusContext, enabled: bool) -> Result<(), i32> {
+    let staged = (|| {
+        let mut file = File::open(
+            context,
+            SETTINGS_STAGING_PATH,
+            FS_WRITE | FS_CREATE | FS_TRUNC,
+        )?;
+        write_all(&mut file, SETTINGS_MAGIC)?;
+        write_all(&mut file, &[u8::from(enabled)])?;
+        let _ = file.sync();
+        Ok(())
+    })();
+    let result = staged.and_then(|()| fs::rename(context, SETTINGS_STAGING_PATH, SETTINGS_PATH));
+    if result.is_err() {
+        let _ = fs::remove(context, SETTINGS_STAGING_PATH);
+    }
+    result
+}

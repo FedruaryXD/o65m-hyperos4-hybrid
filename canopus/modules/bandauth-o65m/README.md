@@ -10,7 +10,14 @@ BandAuth 管理器插件里导入和管理。模块 id 保持 `bandauth`、同�
 上游一致，管理器插件无需修改即可连接本模块。
 
 界面是纯 Canopus Managed UI 声明式模式（`src/band.rs`）：首页分页条目
-列表（每页 8 条，声明式树有 32 节点上限）、详情页、删除确认页、关于页。
+列表（每页 6 条，声明式树有 32 节点上限；每行一个圆角卡片，框内左侧
+52×52 提供商图标、右侧服务名与账号，账号的「服务名:」前缀不显示，
+不显示验证码，点进详情页看码）、详情页、删除确认页、设置页、关于页。
+首页状态行下有 30 秒周期倒计时白条（与详情页同款自绘小条）；
+设置页有「超级岛刷新提示」开关（默认关闭，状态存模块数据目录）：
+开启后应用打开期间验证码每 30 秒刷新时，经 o65m_core 的超级岛接口
+（`/tmp/motion_vg.abi`，见 `src/pill.rs`）弹「验证码已刷新」胶囊，
+未装 o65m_core 时静默跳过。
 注册方式照 `sleep-h4-o65m`：`activate()` 里先 `ctx->ui->set_entry()`
 注册 Managed UI 入口，再 `ctx->launcher->register_app()`
 （`pages = NULL, page_count = 0`）注册主屏幕图标，启动器图标为
@@ -28,10 +35,12 @@ v1.1.0 已整体移除。
 到达时若页面可见立即刷新。
 
 提供商图标：AstroBox 插件补传的服务图标（52×52 LVGL `.bin`，落盘为
-模块数据目录下的 `brand-<hash>.bin`）同步链路完整保留，详情页顶部以
-80×80 显示（`resource_id` 按服务名稳定赋值，倒计时重绘不会重载
-图片）。v1.2.0 曾在首页列表每条前面横排显示小图标，真机反馈不行，
-v1.2.1 已回滚为纯行列表（每页 8 条）。真机上图标曾在最后一包被
+模块数据目录下的 `brand-<hash>.bin`）同步链路完整保留，首页列表每行
+左侧 52×52、详情页顶部 80×80 显示（`resource_id` 按服务名稳定赋值，
+倒计时重绘不会重载图片；图标存在性在打开/同步时按服务去重检查并缓存，
+不逐秒读文件）。v1.2.0 曾试首页横排图标，因当时图标传不到手表回滚；
+v1.2.1 修复图标传输后，v1.3.0 恢复列表图标并改为图标+服务名+账号行，
+v1.3.1 把图标移进卡片框内。真机上图标曾在最后一包被
 拒绝（已保存 0）：v1.2.1 起图标收尾不再依赖可能失败的单步——
 `sync` 改为尽力而为、发布走 rename → 删旧目标重试 rename → 复制
 兜底、是否已保存改为读回文件校验（文件头 + 精确长度）而不是
@@ -72,13 +81,13 @@ CANOPUS_WERROR=1 "$CANOPUS_ROOT/target/release/canopus" build \
   --manifest canopus/modules/bandauth-o65m/Canopus.toml
 "$CANOPUS_ROOT/target/release/canopus" package \
   --manifest canopus/modules/bandauth-o65m/Canopus.toml \
-  --output out_canopus/bandauth-1.2.7.canopus
+  --output out_canopus/bandauth-1.3.2.canopus
 "$CANOPUS_ROOT/target/release/canopus" package verify \
-  out_canopus/bandauth-1.2.7.canopus
+  out_canopus/bandauth-1.3.2.canopus
 ```
 
 ## 许可证与署名
 
 - BandAuth 自有代码（`src/`、`core/`）：GPL-3.0-or-later，见 `LICENSE`。
-  原作者：其核（qihe114514），特别感谢安龙。品牌图标的授权与署名见
+  原作者：其核（qihe114514），特别感谢安龙；o65m 移植：FedruaryXD。品牌图标的授权与署名见
   上游仓库 `companion/ATTRIBUTION.md`。

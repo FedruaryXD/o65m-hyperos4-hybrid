@@ -4,8 +4,8 @@
 //! watch, entries managed from the AstroBox BandAuth plugin over the same
 //! CanopusConnect sync protocol and module id (`bandauth`) as upstream.
 //! The UI is pure Canopus Managed UI (declarative rows, home-screen
-//! launcher entry); provider icons synced by the plugin are shown on the
-//! detail page through the declarative IMAGE node.
+//! launcher entry); provider icons synced by the plugin are shown in the
+//! home list and on the detail page through the declarative IMAGE node.
 #![cfg_attr(all(feature = "device", target_os = "none"), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -13,6 +13,8 @@
 mod band;
 #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
 mod icons;
+#[cfg(all(feature = "device", not(target_arch = "wasm32")))]
+mod pill;
 #[cfg(any(test, all(feature = "device", not(target_arch = "wasm32"))))]
 mod services;
 #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
